@@ -137,6 +137,17 @@ pub async fn create_port(
         .await;
     st.metrics.inc_ovn();
 
+    if !p.binding_host_id.is_empty()
+        && !p.device_id.is_empty()
+        && p.device_owner.starts_with("compute:")
+    {
+        crate::nova_notifier::spawn_vif_plugged_notifier(
+            st.clone(),
+            p.id.clone(),
+            p.device_id.clone(),
+        );
+    }
+
     Ok((
         StatusCode::CREATED,
         standard_headers(),
@@ -210,6 +221,17 @@ pub async fn update_port(
         })
         .await;
     st.metrics.inc_ovn();
+
+    if !p.binding_host_id.is_empty()
+        && !p.device_id.is_empty()
+        && p.device_owner.starts_with("compute:")
+    {
+        crate::nova_notifier::spawn_vif_plugged_notifier(
+            st.clone(),
+            p.id.clone(),
+            p.device_id.clone(),
+        );
+    }
 
     Ok((
         StatusCode::OK,

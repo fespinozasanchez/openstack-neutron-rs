@@ -232,7 +232,17 @@ pub fn build_router(state: SharedState) -> Router {
             "/v2.0/trunks/{id}/get_subports",
             get(handlers::qos_trunk::get_subports),
         )
-        // RBAC Policies
+        // RBAC Policies (canonical /v2.0/rbac-policies + /v2.0/policies alias)
+        .route(
+            "/v2.0/rbac-policies",
+            get(handlers::admin_vpn::list_rbac_policies)
+                .post(handlers::admin_vpn::create_rbac_policy),
+        )
+        .route(
+            "/v2.0/rbac-policies/{id}",
+            get(handlers::admin_vpn::get_rbac_policy)
+                .delete(handlers::admin_vpn::delete_rbac_policy),
+        )
         .route(
             "/v2.0/policies",
             get(handlers::admin_vpn::list_rbac_policies)
@@ -242,6 +252,23 @@ pub fn build_router(state: SharedState) -> Router {
             "/v2.0/policies/{id}",
             get(handlers::admin_vpn::get_rbac_policy)
                 .delete(handlers::admin_vpn::delete_rbac_policy),
+        )
+        // DHCP & L3 Agent Scheduler routes (used by Horizon Admin Networks / Routers)
+        .route(
+            "/v2.0/networks/{id}/dhcp-agents",
+            get(handlers::admin_vpn::list_network_dhcp_agents),
+        )
+        .route(
+            "/v2.0/agents/{id}/dhcp-networks",
+            get(handlers::admin_vpn::list_agent_dhcp_networks),
+        )
+        .route(
+            "/v2.0/routers/{id}/l3-agents",
+            get(handlers::admin_vpn::list_router_l3_agents),
+        )
+        .route(
+            "/v2.0/agents/{id}/l3-routers",
+            get(handlers::admin_vpn::list_agent_l3_routers),
         )
         // Quotas
         .route("/v2.0/quotas", get(handlers::admin_vpn::list_quotas))

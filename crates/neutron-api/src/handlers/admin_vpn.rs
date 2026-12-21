@@ -311,6 +311,44 @@ pub async fn get_agent(
     Err(ApiError::not_found(format!("Agent {id}")))
 }
 
+// --- DHCP & L3 Agent Scheduler endpoints (OVN handles DHCP & L3 natively) ---
+
+pub async fn list_network_dhcp_agents(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(_network_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "get_agent", &PolicyTarget::default()).await?;
+    Ok((StatusCode::OK, standard_headers(), Json(json!({ "agents": [] }))))
+}
+
+pub async fn list_agent_dhcp_networks(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(_agent_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "get_agent", &PolicyTarget::default()).await?;
+    Ok((StatusCode::OK, standard_headers(), Json(json!({ "networks": [] }))))
+}
+
+pub async fn list_router_l3_agents(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(_router_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "get_agent", &PolicyTarget::default()).await?;
+    Ok((StatusCode::OK, standard_headers(), Json(json!({ "agents": [] }))))
+}
+
+pub async fn list_agent_l3_routers(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(_agent_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "get_agent", &PolicyTarget::default()).await?;
+    Ok((StatusCode::OK, standard_headers(), Json(json!({ "routers": [] }))))
+}
+
 // --- Service Providers, Flavors, Service Profiles ---
 
 pub async fn list_service_providers(

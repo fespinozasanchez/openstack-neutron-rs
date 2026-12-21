@@ -20,6 +20,7 @@ neutron-config = { path = "../neutron-config" }
 neutron-db = { path = "../neutron-db" }
 neutron-ovn = { path = "../neutron-ovn" }
 neutron-policy = { path = "../neutron-policy" }
+reqwest.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true

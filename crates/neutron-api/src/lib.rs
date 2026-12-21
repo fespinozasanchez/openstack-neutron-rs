@@ -2,6 +2,7 @@ pub mod authz;
 pub mod error;
 pub mod extensions;
 pub mod handlers;
+pub mod nova_notifier;
 pub mod router;
 pub mod state;
 pub mod views;
