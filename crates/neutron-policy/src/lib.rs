@@ -97,6 +97,8 @@ impl Default for PolicyEnforcer {
             "delete_metering_label",
             "create_metering_label_rule",
             "delete_metering_label_rule",
+            "create_default_security_group_rule",
+            "delete_default_security_group_rule",
             "create_network:provider:network_type",
             "create_network:router:external",
             "update_port:binding:host_id",
@@ -184,6 +186,7 @@ impl Default for PolicyEnforcer {
             "create_firewall_rule",
             "update_firewall_rule",
             "delete_firewall_rule",
+            "delete_auto_allocated_topology",
             "update_tag",
             "delete_tag",
         ] {

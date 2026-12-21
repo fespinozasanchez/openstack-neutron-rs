@@ -30,3 +30,65 @@ fn enforces_admin_member_and_reader_rbac_rules() {
     assert!(enforcer.enforce("create_network", &reader, &PolicyTarget::default().with("project_id", "p-1")).is_err());
     assert!(enforcer.enforce("get_network", &reader, &PolicyTarget::default().with("project_id", "p-1")).is_ok());
 }
+
+#[test]
+fn enforces_owner_mismatch_and_service_role_bypass() {
+    let enforcer = PolicyEnforcer::default();
+
+    let service = PolicyContext {
+        user_id: "u-nova".into(),
+        project_id: Some("p-service".into()),
+        roles: vec!["service".into()],
+        ..Default::default()
+    };
+    let member = PolicyContext {
+        user_id: "u-mem".into(),
+        project_id: Some("p-1".into()),
+        roles: vec!["member".into()],
+        ..Default::default()
+    };
+    let reader = PolicyContext {
+        user_id: "u-read".into(),
+        project_id: Some("p-1".into()),
+        roles: vec!["reader".into()],
+        ..Default::default()
+    };
+
+    // Service role can perform admin-only and cross-project operations
+    assert!(enforcer.enforce("update_port:binding:host_id", &service, &PolicyTarget::default()).is_ok());
+    assert!(enforcer.enforce("delete_agent", &service, &PolicyTarget::default()).is_ok());
+    assert!(
+        enforcer
+            .enforce("delete_network", &service, &PolicyTarget::default().with("project_id", "p-other"))
+            .is_ok()
+    );
+
+    // Member & reader cannot act on another project's resources
+    assert!(
+        enforcer
+            .enforce("update_subnet", &member, &PolicyTarget::default().with("project_id", "p-2"))
+            .is_err()
+    );
+    assert!(
+        enforcer
+            .enforce("delete_vpnservice", &member, &PolicyTarget::default().with("project_id", "p-2"))
+            .is_err()
+    );
+    assert!(
+        enforcer
+            .enforce("get_router", &reader, &PolicyTarget::default().with("project_id", "p-2"))
+            .is_err()
+    );
+
+    // Admin-only default security group rule mutations denied for member
+    assert!(
+        enforcer
+            .enforce("create_default_security_group_rule", &member, &PolicyTarget::default())
+            .is_err()
+    );
+    assert!(
+        enforcer
+            .enforce("delete_default_security_group_rule", &member, &PolicyTarget::default())
+            .is_err()
+    );
+}
