@@ -1232,6 +1232,7 @@ dependencies = [
  "neutron-db",
  "neutron-ovn",
  "neutron-policy",
+ "reqwest",
  "rustls",
  "serde",
  "serde_json",
