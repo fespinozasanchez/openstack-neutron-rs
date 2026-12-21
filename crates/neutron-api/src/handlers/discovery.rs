@@ -87,6 +87,7 @@ pub async fn v2_root(
         ("log", "log/logs"),
         ("loggable_resource", "log/loggable-resources"),
         ("metering_label", "metering/metering-labels"),
+        ("metering_label_rule", "metering/metering-label-rules"),
         ("bgp_speaker", "bgp-speakers"),
         ("bgp_peer", "bgp-peers"),
         ("firewall_group", "fwaas/firewall_groups"),

@@ -2,7 +2,7 @@ use crate::{
     authz::{authenticate_and_enforce, standard_headers},
     error::ApiError,
     state::SharedState,
-    views::{db_agent_json, filter_json_list, ovn_agent_json, rbac_json},
+    views::{db_agent_json, filter_json_list, network_json, ovn_agent_json, rbac_json, router_json},
 };
 use axum::{
     Json,
@@ -353,42 +353,134 @@ pub async fn delete_agent(
     Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
 
-// --- DHCP & L3 Agent Scheduler endpoints (OVN handles DHCP & L3 natively) ---
+// --- DHCP & L3 Agent Scheduler endpoints ---
 
 pub async fn list_network_dhcp_agents(
     State(st): State<SharedState>,
     headers: HeaderMap,
-    Path(_network_id): Path<String>,
+    Path(network_id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let _ = authenticate_and_enforce(&st, &headers, "get_agent", &PolicyTarget::default()).await?;
-    Ok((StatusCode::OK, standard_headers(), Json(json!({ "agents": [] }))))
+    let mut out = Vec::new();
+    if let Ok(db) = st.db() {
+        let ids = db.list_network_dhcp_agent_ids(&network_id).await.unwrap_or_default();
+        if !ids.is_empty() {
+            for a in db.list_db_agents().await.unwrap_or_default() {
+                if ids.iter().any(|x| x == &a.id) {
+                    out.push(db_agent_json(&a));
+                }
+            }
+        }
+    }
+    Ok((StatusCode::OK, standard_headers(), Json(json!({ "agents": out }))))
 }
 
 pub async fn list_agent_dhcp_networks(
     State(st): State<SharedState>,
     headers: HeaderMap,
-    Path(_agent_id): Path<String>,
+    Path(agent_id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let _ = authenticate_and_enforce(&st, &headers, "get_agent", &PolicyTarget::default()).await?;
-    Ok((StatusCode::OK, standard_headers(), Json(json!({ "networks": [] }))))
+    let mut out = Vec::new();
+    if let Ok(db) = st.db() {
+        let ids = db.list_agent_dhcp_network_ids(&agent_id).await.unwrap_or_default();
+        if !ids.is_empty() {
+            for n in db.list_networks().await.unwrap_or_default() {
+                if ids.iter().any(|x| x == &n.id) {
+                    out.push(network_json(&n, &st.cfg.default_availability_zones));
+                }
+            }
+        }
+    }
+    Ok((StatusCode::OK, standard_headers(), Json(json!({ "networks": out }))))
+}
+
+pub async fn add_network_to_dhcp_agent(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(agent_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "create_dhcp-network", &PolicyTarget::default()).await?;
+    let network_id = body["network_id"]
+        .as_str()
+        .ok_or_else(|| ApiError::bad_request("Missing 'network_id'"))?;
+    st.db()?.add_network_to_dhcp_agent(&agent_id, network_id).await?;
+    Ok((StatusCode::CREATED, standard_headers(), Json(json!({}))))
+}
+
+pub async fn remove_network_from_dhcp_agent(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path((agent_id, network_id)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "delete_dhcp-network", &PolicyTarget::default()).await?;
+    st.db()?.remove_network_from_dhcp_agent(&agent_id, &network_id).await?;
+    Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
 
 pub async fn list_router_l3_agents(
     State(st): State<SharedState>,
     headers: HeaderMap,
-    Path(_router_id): Path<String>,
+    Path(router_id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let _ = authenticate_and_enforce(&st, &headers, "get_agent", &PolicyTarget::default()).await?;
-    Ok((StatusCode::OK, standard_headers(), Json(json!({ "agents": [] }))))
+    let mut out = Vec::new();
+    if let Ok(db) = st.db() {
+        let ids = db.list_router_l3_agent_ids(&router_id).await.unwrap_or_default();
+        if !ids.is_empty() {
+            for a in db.list_db_agents().await.unwrap_or_default() {
+                if ids.iter().any(|x| x == &a.id) {
+                    out.push(db_agent_json(&a));
+                }
+            }
+        }
+    }
+    Ok((StatusCode::OK, standard_headers(), Json(json!({ "agents": out }))))
 }
 
 pub async fn list_agent_l3_routers(
     State(st): State<SharedState>,
     headers: HeaderMap,
-    Path(_agent_id): Path<String>,
+    Path(agent_id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let _ = authenticate_and_enforce(&st, &headers, "get_agent", &PolicyTarget::default()).await?;
-    Ok((StatusCode::OK, standard_headers(), Json(json!({ "routers": [] }))))
+    let mut out = Vec::new();
+    if let Ok(db) = st.db() {
+        let ids = db.list_agent_l3_router_ids(&agent_id).await.unwrap_or_default();
+        if !ids.is_empty() {
+            for r in db.list_routers().await.unwrap_or_default() {
+                if ids.iter().any(|x| x == &r.id) {
+                    out.push(router_json(&r, &st.cfg.default_availability_zones));
+                }
+            }
+        }
+    }
+    Ok((StatusCode::OK, standard_headers(), Json(json!({ "routers": out }))))
+}
+
+pub async fn add_router_to_l3_agent(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(agent_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "create_l3-router", &PolicyTarget::default()).await?;
+    let router_id = body["router_id"]
+        .as_str()
+        .ok_or_else(|| ApiError::bad_request("Missing 'router_id'"))?;
+    st.db()?.add_router_to_l3_agent(&agent_id, router_id).await?;
+    Ok((StatusCode::CREATED, standard_headers(), Json(json!({}))))
+}
+
+pub async fn remove_router_from_l3_agent(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path((agent_id, router_id)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "delete_l3-router", &PolicyTarget::default()).await?;
+    st.db()?.remove_router_from_l3_agent(&agent_id, &router_id).await?;
+    Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
 
 // --- Service Providers, Flavors, Service Profiles ---
@@ -1248,6 +1340,87 @@ pub async fn delete_local_ip(
     Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
 
+// --- Local IP Port Associations ---
+
+pub async fn list_local_ip_associations(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(local_ip_id): Path<String>,
+    Query(params): Query<Vec<(String, String)>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "get_local_ip", &PolicyTarget::default()).await?;
+    let parent = st.db()?.get_local_ip(&local_ip_id).await?;
+    if !json_owner_matches(&auth, &parent) {
+        return Err(ApiError::not_found(format!("LocalIP {local_ip_id}")));
+    }
+    let list = st.db()?.list_local_ip_associations(&local_ip_id).await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "port_associations": filter_json_list(list, &params) })),
+    ))
+}
+
+pub async fn get_local_ip_association(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path((local_ip_id, fixed_port_id)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "get_local_ip", &PolicyTarget::default()).await?;
+    let parent = st.db()?.get_local_ip(&local_ip_id).await?;
+    if !json_owner_matches(&auth, &parent) {
+        return Err(ApiError::not_found(format!("LocalIP {local_ip_id}")));
+    }
+    let assoc = st.db()?.get_local_ip_association(&local_ip_id, &fixed_port_id).await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "port_association": assoc })),
+    ))
+}
+
+pub async fn create_local_ip_association(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(local_ip_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "create_local_ip_association", &PolicyTarget::default()).await?;
+    let parent = st.db()?.get_local_ip(&local_ip_id).await?;
+    if !json_owner_matches(&auth, &parent) {
+        return Err(ApiError::forbidden("Not allowed to associate port with Local IP"));
+    }
+    let req = body
+        .get("port_association")
+        .ok_or_else(|| ApiError::bad_request("Missing 'port_association' body"))?;
+    let fixed_port_id = req["fixed_port_id"]
+        .as_str()
+        .ok_or_else(|| ApiError::bad_request("Missing port_association.fixed_port_id"))?;
+    let assoc = st
+        .db()?
+        .create_local_ip_association(&local_ip_id, fixed_port_id, req["fixed_ip"].as_str())
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        standard_headers(),
+        Json(json!({ "port_association": assoc })),
+    ))
+}
+
+pub async fn delete_local_ip_association(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path((local_ip_id, fixed_port_id)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "delete_local_ip_association", &PolicyTarget::default()).await?;
+    let parent = st.db()?.get_local_ip(&local_ip_id).await?;
+    if !json_owner_matches(&auth, &parent) {
+        return Err(ApiError::forbidden("Not allowed to disassociate port from Local IP"));
+    }
+    st.db()?.delete_local_ip_association(&local_ip_id, &fixed_port_id).await?;
+    Ok((StatusCode::NO_CONTENT, standard_headers()))
+}
+
 pub async fn list_ndp_proxies(
     State(st): State<SharedState>,
     headers: HeaderMap,
@@ -1514,6 +1687,74 @@ pub async fn delete_metering_label(
     Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
 
+// --- Metering Label Rules ---
+
+pub async fn list_metering_label_rules(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Query(params): Query<Vec<(String, String)>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "get_metering_label_rule", &PolicyTarget::default()).await?;
+    let list = st.db()?.list_metering_label_rules().await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "metering_label_rules": filter_json_list(list, &params) })),
+    ))
+}
+
+pub async fn get_metering_label_rule(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "get_metering_label_rule", &PolicyTarget::default()).await?;
+    let v = st.db()?.get_metering_label_rule(&id).await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "metering_label_rule": v })),
+    ))
+}
+
+pub async fn create_metering_label_rule(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "create_metering_label_rule", &PolicyTarget::default()).await?;
+    let req = body
+        .get("metering_label_rule")
+        .ok_or_else(|| ApiError::bad_request("Missing 'metering_label_rule' body"))?;
+    let label_id = req["metering_label_id"]
+        .as_str()
+        .ok_or_else(|| ApiError::bad_request("Missing metering_label_rule.metering_label_id"))?;
+    let remote_ip_prefix = req["remote_ip_prefix"]
+        .as_str()
+        .ok_or_else(|| ApiError::bad_request("Missing metering_label_rule.remote_ip_prefix"))?;
+    let direction = req["direction"].as_str().unwrap_or("ingress");
+    let excluded = req["excluded"].as_bool().unwrap_or(false);
+    let v = st
+        .db()?
+        .create_metering_label_rule(label_id, direction, remote_ip_prefix, excluded)
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        standard_headers(),
+        Json(json!({ "metering_label_rule": v })),
+    ))
+}
+
+pub async fn delete_metering_label_rule(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "delete_metering_label_rule", &PolicyTarget::default()).await?;
+    st.db()?.delete_metering_label_rule(&id).await?;
+    Ok((StatusCode::NO_CONTENT, standard_headers()))
+}
+
 pub async fn list_bgp_speakers(
     State(st): State<SharedState>,
     headers: HeaderMap,
@@ -1595,6 +1836,86 @@ pub async fn delete_bgp_speaker(
     let _ = authenticate_and_enforce(&st, &headers, "delete_bgp_speaker", &PolicyTarget::default()).await?;
     st.db()?.delete_bgp_speaker(&id).await?;
     Ok((StatusCode::NO_CONTENT, standard_headers()))
+}
+
+// --- BGP Speaker Member Actions ---
+
+pub async fn add_bgp_peer(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "add_bgp_peer", &PolicyTarget::default()).await?;
+    let peer_id = body["bgp_peer_id"]
+        .as_str()
+        .ok_or_else(|| ApiError::bad_request("Missing 'bgp_peer_id'"))?;
+    st.db()?.add_bgp_peer_to_speaker(&id, peer_id).await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "bgp_peer_id": peer_id })),
+    ))
+}
+
+pub async fn remove_bgp_peer(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "remove_bgp_peer", &PolicyTarget::default()).await?;
+    let peer_id = body["bgp_peer_id"]
+        .as_str()
+        .ok_or_else(|| ApiError::bad_request("Missing 'bgp_peer_id'"))?;
+    st.db()?.remove_bgp_peer_from_speaker(&id, peer_id).await?;
+    Ok((StatusCode::OK, standard_headers(), Json(json!({}))))
+}
+
+pub async fn add_gateway_network(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "add_gateway_network", &PolicyTarget::default()).await?;
+    let network_id = body["network_id"]
+        .as_str()
+        .ok_or_else(|| ApiError::bad_request("Missing 'network_id'"))?;
+    st.db()?.add_gateway_network_to_speaker(&id, network_id).await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "network_id": network_id })),
+    ))
+}
+
+pub async fn remove_gateway_network(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "remove_gateway_network", &PolicyTarget::default()).await?;
+    let network_id = body["network_id"]
+        .as_str()
+        .ok_or_else(|| ApiError::bad_request("Missing 'network_id'"))?;
+    st.db()?.remove_gateway_network_from_speaker(&id, network_id).await?;
+    Ok((StatusCode::OK, standard_headers(), Json(json!({}))))
+}
+
+pub async fn get_advertised_routes(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "get_bgp_speaker", &PolicyTarget::default()).await?;
+    let routes = st.db()?.get_bgp_speaker_advertised_routes(&id).await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "advertised_routes": routes })),
+    ))
 }
 
 pub async fn list_bgp_peers(

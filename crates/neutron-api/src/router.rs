@@ -2,7 +2,7 @@ use crate::{handlers, state::SharedState};
 use axum::{
     Router,
     http::{HeaderValue, Method},
-    routing::{get, put},
+    routing::{delete, get, put},
 };
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
@@ -91,6 +91,18 @@ pub fn build_router(state: SharedState) -> Router {
                 .delete(handlers::subnets::delete_subnetpool),
         )
         .route(
+            "/v2.0/subnetpools/{id}/add_prefixes",
+            put(handlers::subnets::add_subnetpool_prefixes),
+        )
+        .route(
+            "/v2.0/subnetpools/{id}/remove_prefixes",
+            put(handlers::subnets::remove_subnetpool_prefixes),
+        )
+        .route(
+            "/v2.0/subnetpools/{id}/onboard_network_subnets",
+            put(handlers::subnets::onboard_network_subnets),
+        )
+        .route(
             "/v2.0/address-scopes",
             get(handlers::subnets::list_address_scopes)
                 .post(handlers::subnets::create_address_scope),
@@ -114,7 +126,15 @@ pub fn build_router(state: SharedState) -> Router {
         )
         .route(
             "/v2.0/ports/{id}/bindings",
-            get(handlers::ports::list_port_bindings),
+            get(handlers::ports::list_port_bindings).post(handlers::ports::create_port_binding),
+        )
+        .route(
+            "/v2.0/ports/{id}/bindings/{host}",
+            get(handlers::ports::get_port_binding).delete(handlers::ports::delete_port_binding),
+        )
+        .route(
+            "/v2.0/ports/{id}/bindings/{host}/activate",
+            put(handlers::ports::activate_port_binding),
         )
         // Security Groups, Rules, Default Security Group Rules, Address Groups
         .route(
@@ -292,6 +312,63 @@ pub fn build_router(state: SharedState) -> Router {
                 .put(handlers::qos_trunk::update_qos_dscp_rule)
                 .delete(handlers::qos_trunk::delete_qos_dscp_rule),
         )
+        .route(
+            "/v2.0/qos/policies/{policy_id}/minimum_bandwidth_rules",
+            get(handlers::qos_trunk::list_qos_minimum_bandwidth_rules)
+                .post(handlers::qos_trunk::create_qos_minimum_bandwidth_rule),
+        )
+        .route(
+            "/v2.0/qos/policies/{policy_id}/minimum_bandwidth_rules/{rule_id}",
+            get(handlers::qos_trunk::get_qos_minimum_bandwidth_rule)
+                .put(handlers::qos_trunk::update_qos_minimum_bandwidth_rule)
+                .delete(handlers::qos_trunk::delete_qos_minimum_bandwidth_rule),
+        )
+        .route(
+            "/v2.0/qos/policies/{policy_id}/minimum_packet_rate_rules",
+            get(handlers::qos_trunk::list_qos_minimum_packet_rate_rules)
+                .post(handlers::qos_trunk::create_qos_minimum_packet_rate_rule),
+        )
+        .route(
+            "/v2.0/qos/policies/{policy_id}/minimum_packet_rate_rules/{rule_id}",
+            get(handlers::qos_trunk::get_qos_minimum_packet_rate_rule)
+                .put(handlers::qos_trunk::update_qos_minimum_packet_rate_rule)
+                .delete(handlers::qos_trunk::delete_qos_minimum_packet_rate_rule),
+        )
+        .route(
+            "/v2.0/qos/policies/{policy_id}/packet_rate_limit_rules",
+            get(handlers::qos_trunk::list_qos_packet_rate_limit_rules)
+                .post(handlers::qos_trunk::create_qos_packet_rate_limit_rule),
+        )
+        .route(
+            "/v2.0/qos/policies/{policy_id}/packet_rate_limit_rules/{rule_id}",
+            get(handlers::qos_trunk::get_qos_packet_rate_limit_rule)
+                .put(handlers::qos_trunk::update_qos_packet_rate_limit_rule)
+                .delete(handlers::qos_trunk::delete_qos_packet_rate_limit_rule),
+        )
+        .route(
+            "/v2.0/qos/alias-bandwidth-limit-rules/{rule_id}",
+            get(handlers::qos_trunk::get_qos_alias_bandwidth_rule)
+                .put(handlers::qos_trunk::update_qos_alias_bandwidth_rule)
+                .delete(handlers::qos_trunk::delete_qos_alias_bandwidth_rule),
+        )
+        .route(
+            "/v2.0/qos/alias-dscp-marking-rules/{rule_id}",
+            get(handlers::qos_trunk::get_qos_alias_dscp_rule)
+                .put(handlers::qos_trunk::update_qos_alias_dscp_rule)
+                .delete(handlers::qos_trunk::delete_qos_alias_dscp_rule),
+        )
+        .route(
+            "/v2.0/qos/alias-minimum-bandwidth-rules/{rule_id}",
+            get(handlers::qos_trunk::get_qos_alias_minimum_bandwidth_rule)
+                .put(handlers::qos_trunk::update_qos_alias_minimum_bandwidth_rule)
+                .delete(handlers::qos_trunk::delete_qos_alias_minimum_bandwidth_rule),
+        )
+        .route(
+            "/v2.0/qos/alias-minimum-packet-rate-rules/{rule_id}",
+            get(handlers::qos_trunk::get_qos_alias_minimum_packet_rate_rule)
+                .put(handlers::qos_trunk::update_qos_alias_minimum_packet_rate_rule)
+                .delete(handlers::qos_trunk::delete_qos_alias_minimum_packet_rate_rule),
+        )
         // Trunks & Subports
         .route(
             "/v2.0/trunks",
@@ -345,7 +422,12 @@ pub fn build_router(state: SharedState) -> Router {
         )
         .route(
             "/v2.0/agents/{id}/dhcp-networks",
-            get(handlers::admin_vpn::list_agent_dhcp_networks),
+            get(handlers::admin_vpn::list_agent_dhcp_networks)
+                .post(handlers::admin_vpn::add_network_to_dhcp_agent),
+        )
+        .route(
+            "/v2.0/agents/{id}/dhcp-networks/{network_id}",
+            delete(handlers::admin_vpn::remove_network_from_dhcp_agent),
         )
         .route(
             "/v2.0/routers/{id}/l3-agents",
@@ -353,7 +435,12 @@ pub fn build_router(state: SharedState) -> Router {
         )
         .route(
             "/v2.0/agents/{id}/l3-routers",
-            get(handlers::admin_vpn::list_agent_l3_routers),
+            get(handlers::admin_vpn::list_agent_l3_routers)
+                .post(handlers::admin_vpn::add_router_to_l3_agent),
+        )
+        .route(
+            "/v2.0/agents/{id}/l3-routers/{router_id}",
+            delete(handlers::admin_vpn::remove_router_from_l3_agent),
         )
         // Quotas
         .route("/v2.0/quotas", get(handlers::admin_vpn::list_quotas))
@@ -472,6 +559,16 @@ pub fn build_router(state: SharedState) -> Router {
                 .delete(handlers::admin_vpn::delete_local_ip),
         )
         .route(
+            "/v2.0/local_ips/{id}/port_associations",
+            get(handlers::admin_vpn::list_local_ip_associations)
+                .post(handlers::admin_vpn::create_local_ip_association),
+        )
+        .route(
+            "/v2.0/local_ips/{id}/port_associations/{fixed_port_id}",
+            get(handlers::admin_vpn::get_local_ip_association)
+                .delete(handlers::admin_vpn::delete_local_ip_association),
+        )
+        .route(
             "/v2.0/ndp_proxies",
             get(handlers::admin_vpn::list_ndp_proxies)
                 .post(handlers::admin_vpn::create_ndp_proxy),
@@ -507,6 +604,16 @@ pub fn build_router(state: SharedState) -> Router {
                 .delete(handlers::admin_vpn::delete_metering_label),
         )
         .route(
+            "/v2.0/metering/metering-label-rules",
+            get(handlers::admin_vpn::list_metering_label_rules)
+                .post(handlers::admin_vpn::create_metering_label_rule),
+        )
+        .route(
+            "/v2.0/metering/metering-label-rules/{id}",
+            get(handlers::admin_vpn::get_metering_label_rule)
+                .delete(handlers::admin_vpn::delete_metering_label_rule),
+        )
+        .route(
             "/v2.0/bgp-speakers",
             get(handlers::admin_vpn::list_bgp_speakers)
                 .post(handlers::admin_vpn::create_bgp_speaker),
@@ -516,6 +623,26 @@ pub fn build_router(state: SharedState) -> Router {
             get(handlers::admin_vpn::get_bgp_speaker)
                 .put(handlers::admin_vpn::update_bgp_speaker)
                 .delete(handlers::admin_vpn::delete_bgp_speaker),
+        )
+        .route(
+            "/v2.0/bgp-speakers/{id}/add_bgp_peer",
+            put(handlers::admin_vpn::add_bgp_peer),
+        )
+        .route(
+            "/v2.0/bgp-speakers/{id}/remove_bgp_peer",
+            put(handlers::admin_vpn::remove_bgp_peer),
+        )
+        .route(
+            "/v2.0/bgp-speakers/{id}/add_gateway_network",
+            put(handlers::admin_vpn::add_gateway_network),
+        )
+        .route(
+            "/v2.0/bgp-speakers/{id}/remove_gateway_network",
+            put(handlers::admin_vpn::remove_gateway_network),
+        )
+        .route(
+            "/v2.0/bgp-speakers/{id}/get_advertised_routes",
+            get(handlers::admin_vpn::get_advertised_routes),
         )
         .route(
             "/v2.0/bgp-peers",

@@ -375,6 +375,606 @@ pub async fn delete_qos_dscp_rule(
     Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
 
+// --- QoS Minimum Bandwidth Rules ---
+
+pub async fn list_qos_minimum_bandwidth_rules(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(policy_id): Path<String>,
+    Query(params): Query<Vec<(String, String)>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "get_policy", &PolicyTarget::default()).await?;
+    let pol = st.db()?.get_qos_policy(&policy_id).await?;
+    if !auth.is_owner(&pol.project_id) && !pol.shared {
+        return Err(ApiError::not_found(format!("QoS policy {policy_id}")));
+    }
+    let list = st.db()?.list_qos_minimum_bandwidth_rules(&policy_id).await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "minimum_bandwidth_rules": filter_json_list(list, &params) })),
+    ))
+}
+
+pub async fn get_qos_minimum_bandwidth_rule(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path((policy_id, rule_id)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "get_policy", &PolicyTarget::default()).await?;
+    let pol = st.db()?.get_qos_policy(&policy_id).await?;
+    if !auth.is_owner(&pol.project_id) && !pol.shared {
+        return Err(ApiError::not_found(format!("QoS policy {policy_id}")));
+    }
+    let r = st.db()?.get_qos_minimum_bandwidth_rule(&policy_id, &rule_id).await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "minimum_bandwidth_rule": r })),
+    ))
+}
+
+pub async fn create_qos_minimum_bandwidth_rule(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(policy_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_qos_policy", &PolicyTarget::default()).await?;
+    let pol = st.db()?.get_qos_policy(&policy_id).await?;
+    if !auth.is_owner(&pol.project_id) {
+        return Err(ApiError::forbidden("Not allowed to modify QoS policy"));
+    }
+    let req = body
+        .get("minimum_bandwidth_rule")
+        .ok_or_else(|| ApiError::bad_request("Missing 'minimum_bandwidth_rule'"))?;
+    let r = st
+        .db()?
+        .create_qos_minimum_bandwidth_rule(
+            &policy_id,
+            req["min_kbps"].as_i64().unwrap_or(0) as i32,
+            req["direction"].as_str().unwrap_or("egress"),
+        )
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        standard_headers(),
+        Json(json!({ "minimum_bandwidth_rule": r })),
+    ))
+}
+
+pub async fn update_qos_minimum_bandwidth_rule(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path((policy_id, rule_id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_qos_policy", &PolicyTarget::default()).await?;
+    let pol = st.db()?.get_qos_policy(&policy_id).await?;
+    if !auth.is_owner(&pol.project_id) {
+        return Err(ApiError::forbidden("Not allowed to modify QoS policy"));
+    }
+    let req = body
+        .get("minimum_bandwidth_rule")
+        .ok_or_else(|| ApiError::bad_request("Missing 'minimum_bandwidth_rule'"))?;
+    let r = st
+        .db()?
+        .update_qos_minimum_bandwidth_rule(
+            &policy_id,
+            &rule_id,
+            req["min_kbps"].as_i64().map(|v| v as i32),
+            req["direction"].as_str(),
+        )
+        .await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "minimum_bandwidth_rule": r })),
+    ))
+}
+
+pub async fn delete_qos_minimum_bandwidth_rule(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path((policy_id, rule_id)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_qos_policy", &PolicyTarget::default()).await?;
+    let pol = st.db()?.get_qos_policy(&policy_id).await?;
+    if !auth.is_owner(&pol.project_id) {
+        return Err(ApiError::forbidden("Not allowed to modify QoS policy"));
+    }
+    st.db()?.delete_qos_rule("minimum_bandwidth_rules", &policy_id, &rule_id).await?;
+    Ok((StatusCode::NO_CONTENT, standard_headers()))
+}
+
+// --- QoS Minimum Packet Rate Rules ---
+
+pub async fn list_qos_minimum_packet_rate_rules(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(policy_id): Path<String>,
+    Query(params): Query<Vec<(String, String)>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "get_policy", &PolicyTarget::default()).await?;
+    let pol = st.db()?.get_qos_policy(&policy_id).await?;
+    if !auth.is_owner(&pol.project_id) && !pol.shared {
+        return Err(ApiError::not_found(format!("QoS policy {policy_id}")));
+    }
+    let list = st.db()?.list_qos_minimum_packet_rate_rules(&policy_id).await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "minimum_packet_rate_rules": filter_json_list(list, &params) })),
+    ))
+}
+
+pub async fn get_qos_minimum_packet_rate_rule(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path((policy_id, rule_id)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "get_policy", &PolicyTarget::default()).await?;
+    let pol = st.db()?.get_qos_policy(&policy_id).await?;
+    if !auth.is_owner(&pol.project_id) && !pol.shared {
+        return Err(ApiError::not_found(format!("QoS policy {policy_id}")));
+    }
+    let r = st.db()?.get_qos_minimum_packet_rate_rule(&policy_id, &rule_id).await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "minimum_packet_rate_rule": r })),
+    ))
+}
+
+pub async fn create_qos_minimum_packet_rate_rule(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(policy_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_qos_policy", &PolicyTarget::default()).await?;
+    let pol = st.db()?.get_qos_policy(&policy_id).await?;
+    if !auth.is_owner(&pol.project_id) {
+        return Err(ApiError::forbidden("Not allowed to modify QoS policy"));
+    }
+    let req = body
+        .get("minimum_packet_rate_rule")
+        .ok_or_else(|| ApiError::bad_request("Missing 'minimum_packet_rate_rule'"))?;
+    let r = st
+        .db()?
+        .create_qos_minimum_packet_rate_rule(
+            &policy_id,
+            req["min_kpps"].as_i64().unwrap_or(0) as i32,
+            req["direction"].as_str().unwrap_or("egress"),
+        )
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        standard_headers(),
+        Json(json!({ "minimum_packet_rate_rule": r })),
+    ))
+}
+
+pub async fn update_qos_minimum_packet_rate_rule(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path((policy_id, rule_id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_qos_policy", &PolicyTarget::default()).await?;
+    let pol = st.db()?.get_qos_policy(&policy_id).await?;
+    if !auth.is_owner(&pol.project_id) {
+        return Err(ApiError::forbidden("Not allowed to modify QoS policy"));
+    }
+    let req = body
+        .get("minimum_packet_rate_rule")
+        .ok_or_else(|| ApiError::bad_request("Missing 'minimum_packet_rate_rule'"))?;
+    let r = st
+        .db()?
+        .update_qos_minimum_packet_rate_rule(
+            &policy_id,
+            &rule_id,
+            req["min_kpps"].as_i64().map(|v| v as i32),
+            req["direction"].as_str(),
+        )
+        .await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "minimum_packet_rate_rule": r })),
+    ))
+}
+
+pub async fn delete_qos_minimum_packet_rate_rule(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path((policy_id, rule_id)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_qos_policy", &PolicyTarget::default()).await?;
+    let pol = st.db()?.get_qos_policy(&policy_id).await?;
+    if !auth.is_owner(&pol.project_id) {
+        return Err(ApiError::forbidden("Not allowed to modify QoS policy"));
+    }
+    st.db()?.delete_qos_rule("minimum_packet_rate_rules", &policy_id, &rule_id).await?;
+    Ok((StatusCode::NO_CONTENT, standard_headers()))
+}
+
+// --- QoS Packet Rate Limit Rules ---
+
+pub async fn list_qos_packet_rate_limit_rules(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(policy_id): Path<String>,
+    Query(params): Query<Vec<(String, String)>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "get_policy", &PolicyTarget::default()).await?;
+    let pol = st.db()?.get_qos_policy(&policy_id).await?;
+    if !auth.is_owner(&pol.project_id) && !pol.shared {
+        return Err(ApiError::not_found(format!("QoS policy {policy_id}")));
+    }
+    let list = st.db()?.list_qos_packet_rate_limit_rules(&policy_id).await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "packet_rate_limit_rules": filter_json_list(list, &params) })),
+    ))
+}
+
+pub async fn get_qos_packet_rate_limit_rule(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path((policy_id, rule_id)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "get_policy", &PolicyTarget::default()).await?;
+    let pol = st.db()?.get_qos_policy(&policy_id).await?;
+    if !auth.is_owner(&pol.project_id) && !pol.shared {
+        return Err(ApiError::not_found(format!("QoS policy {policy_id}")));
+    }
+    let r = st.db()?.get_qos_packet_rate_limit_rule(&policy_id, &rule_id).await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "packet_rate_limit_rule": r })),
+    ))
+}
+
+pub async fn create_qos_packet_rate_limit_rule(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(policy_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_qos_policy", &PolicyTarget::default()).await?;
+    let pol = st.db()?.get_qos_policy(&policy_id).await?;
+    if !auth.is_owner(&pol.project_id) {
+        return Err(ApiError::forbidden("Not allowed to modify QoS policy"));
+    }
+    let req = body
+        .get("packet_rate_limit_rule")
+        .ok_or_else(|| ApiError::bad_request("Missing 'packet_rate_limit_rule'"))?;
+    let r = st
+        .db()?
+        .create_qos_packet_rate_limit_rule(
+            &policy_id,
+            req["max_kpps"].as_i64().unwrap_or(0) as i32,
+            req["max_burst_kpps"].as_i64().unwrap_or(0) as i32,
+            req["direction"].as_str().unwrap_or("egress"),
+        )
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        standard_headers(),
+        Json(json!({ "packet_rate_limit_rule": r })),
+    ))
+}
+
+pub async fn update_qos_packet_rate_limit_rule(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path((policy_id, rule_id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_qos_policy", &PolicyTarget::default()).await?;
+    let pol = st.db()?.get_qos_policy(&policy_id).await?;
+    if !auth.is_owner(&pol.project_id) {
+        return Err(ApiError::forbidden("Not allowed to modify QoS policy"));
+    }
+    let req = body
+        .get("packet_rate_limit_rule")
+        .ok_or_else(|| ApiError::bad_request("Missing 'packet_rate_limit_rule'"))?;
+    let r = st
+        .db()?
+        .update_qos_packet_rate_limit_rule(
+            &policy_id,
+            &rule_id,
+            req["max_kpps"].as_i64().map(|v| v as i32),
+            req["max_burst_kpps"].as_i64().map(|v| v as i32),
+            req["direction"].as_str(),
+        )
+        .await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "packet_rate_limit_rule": r })),
+    ))
+}
+
+pub async fn delete_qos_packet_rate_limit_rule(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path((policy_id, rule_id)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_qos_policy", &PolicyTarget::default()).await?;
+    let pol = st.db()?.get_qos_policy(&policy_id).await?;
+    if !auth.is_owner(&pol.project_id) {
+        return Err(ApiError::forbidden("Not allowed to modify QoS policy"));
+    }
+    st.db()?.delete_qos_rule("packet_rate_limit_rules", &policy_id, &rule_id).await?;
+    Ok((StatusCode::NO_CONTENT, standard_headers()))
+}
+
+// --- QoS Rule Aliases (qos-rules-alias & qos-pps-minimum-rule-alias) ---
+
+pub async fn get_qos_alias_bandwidth_rule(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(rule_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "get_policy", &PolicyTarget::default()).await?;
+    let policy_id = st.db()?.find_qos_rule_policy_id("bandwidth_limit_rules", &rule_id).await?;
+    let pol = st.db()?.get_qos_policy(&policy_id).await?;
+    if !auth.is_owner(&pol.project_id) && !pol.shared {
+        return Err(ApiError::not_found(format!("BandwidthLimitRule {rule_id}")));
+    }
+    let r = st.db()?.get_qos_bandwidth_rule(&policy_id, &rule_id).await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "alias_bandwidth_limit_rule": r })),
+    ))
+}
+
+pub async fn update_qos_alias_bandwidth_rule(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(rule_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_qos_policy", &PolicyTarget::default()).await?;
+    let policy_id = st.db()?.find_qos_rule_policy_id("bandwidth_limit_rules", &rule_id).await?;
+    let pol = st.db()?.get_qos_policy(&policy_id).await?;
+    if !auth.is_owner(&pol.project_id) {
+        return Err(ApiError::forbidden("Not allowed to modify QoS policy"));
+    }
+    let req = body
+        .get("alias_bandwidth_limit_rule")
+        .or_else(|| body.get("bandwidth_limit_rule"))
+        .ok_or_else(|| ApiError::bad_request("Missing 'alias_bandwidth_limit_rule'"))?;
+    let r = st
+        .db()?
+        .update_qos_bandwidth_rule(
+            &policy_id,
+            &rule_id,
+            req["max_kbps"].as_i64().map(|v| v as i32),
+            req["max_burst_kbps"].as_i64().map(|v| v as i32),
+            req["direction"].as_str(),
+        )
+        .await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "alias_bandwidth_limit_rule": r })),
+    ))
+}
+
+pub async fn delete_qos_alias_bandwidth_rule(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(rule_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_qos_policy", &PolicyTarget::default()).await?;
+    let policy_id = st.db()?.find_qos_rule_policy_id("bandwidth_limit_rules", &rule_id).await?;
+    let pol = st.db()?.get_qos_policy(&policy_id).await?;
+    if !auth.is_owner(&pol.project_id) {
+        return Err(ApiError::forbidden("Not allowed to modify QoS policy"));
+    }
+    st.db()?.delete_qos_rule("bandwidth_limit_rules", &policy_id, &rule_id).await?;
+    Ok((StatusCode::NO_CONTENT, standard_headers()))
+}
+
+pub async fn get_qos_alias_dscp_rule(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(rule_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "get_policy", &PolicyTarget::default()).await?;
+    let policy_id = st.db()?.find_qos_rule_policy_id("dscp_marking_rules", &rule_id).await?;
+    let pol = st.db()?.get_qos_policy(&policy_id).await?;
+    if !auth.is_owner(&pol.project_id) && !pol.shared {
+        return Err(ApiError::not_found(format!("DscpMarkingRule {rule_id}")));
+    }
+    let r = st.db()?.get_qos_dscp_rule(&policy_id, &rule_id).await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "alias_dscp_marking_rule": r })),
+    ))
+}
+
+pub async fn update_qos_alias_dscp_rule(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(rule_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_qos_policy", &PolicyTarget::default()).await?;
+    let policy_id = st.db()?.find_qos_rule_policy_id("dscp_marking_rules", &rule_id).await?;
+    let pol = st.db()?.get_qos_policy(&policy_id).await?;
+    if !auth.is_owner(&pol.project_id) {
+        return Err(ApiError::forbidden("Not allowed to modify QoS policy"));
+    }
+    let req = body
+        .get("alias_dscp_marking_rule")
+        .or_else(|| body.get("dscp_marking_rule"))
+        .ok_or_else(|| ApiError::bad_request("Missing 'alias_dscp_marking_rule'"))?;
+    let r = st
+        .db()?
+        .update_qos_dscp_rule(&policy_id, &rule_id, req["dscp_mark"].as_i64().map(|v| v as i32))
+        .await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "alias_dscp_marking_rule": r })),
+    ))
+}
+
+pub async fn delete_qos_alias_dscp_rule(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(rule_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_qos_policy", &PolicyTarget::default()).await?;
+    let policy_id = st.db()?.find_qos_rule_policy_id("dscp_marking_rules", &rule_id).await?;
+    let pol = st.db()?.get_qos_policy(&policy_id).await?;
+    if !auth.is_owner(&pol.project_id) {
+        return Err(ApiError::forbidden("Not allowed to modify QoS policy"));
+    }
+    st.db()?.delete_qos_rule("dscp_marking_rules", &policy_id, &rule_id).await?;
+    Ok((StatusCode::NO_CONTENT, standard_headers()))
+}
+
+pub async fn get_qos_alias_minimum_bandwidth_rule(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(rule_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "get_policy", &PolicyTarget::default()).await?;
+    let policy_id = st.db()?.find_qos_rule_policy_id("minimum_bandwidth_rules", &rule_id).await?;
+    let pol = st.db()?.get_qos_policy(&policy_id).await?;
+    if !auth.is_owner(&pol.project_id) && !pol.shared {
+        return Err(ApiError::not_found(format!("MinimumBandwidthRule {rule_id}")));
+    }
+    let r = st.db()?.get_qos_minimum_bandwidth_rule(&policy_id, &rule_id).await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "alias_minimum_bandwidth_rule": r })),
+    ))
+}
+
+pub async fn update_qos_alias_minimum_bandwidth_rule(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(rule_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_qos_policy", &PolicyTarget::default()).await?;
+    let policy_id = st.db()?.find_qos_rule_policy_id("minimum_bandwidth_rules", &rule_id).await?;
+    let pol = st.db()?.get_qos_policy(&policy_id).await?;
+    if !auth.is_owner(&pol.project_id) {
+        return Err(ApiError::forbidden("Not allowed to modify QoS policy"));
+    }
+    let req = body
+        .get("alias_minimum_bandwidth_rule")
+        .or_else(|| body.get("minimum_bandwidth_rule"))
+        .ok_or_else(|| ApiError::bad_request("Missing 'alias_minimum_bandwidth_rule'"))?;
+    let r = st
+        .db()?
+        .update_qos_minimum_bandwidth_rule(
+            &policy_id,
+            &rule_id,
+            req["min_kbps"].as_i64().map(|v| v as i32),
+            req["direction"].as_str(),
+        )
+        .await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "alias_minimum_bandwidth_rule": r })),
+    ))
+}
+
+pub async fn delete_qos_alias_minimum_bandwidth_rule(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(rule_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_qos_policy", &PolicyTarget::default()).await?;
+    let policy_id = st.db()?.find_qos_rule_policy_id("minimum_bandwidth_rules", &rule_id).await?;
+    let pol = st.db()?.get_qos_policy(&policy_id).await?;
+    if !auth.is_owner(&pol.project_id) {
+        return Err(ApiError::forbidden("Not allowed to modify QoS policy"));
+    }
+    st.db()?.delete_qos_rule("minimum_bandwidth_rules", &policy_id, &rule_id).await?;
+    Ok((StatusCode::NO_CONTENT, standard_headers()))
+}
+
+pub async fn get_qos_alias_minimum_packet_rate_rule(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(rule_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "get_policy", &PolicyTarget::default()).await?;
+    let policy_id = st.db()?.find_qos_rule_policy_id("minimum_packet_rate_rules", &rule_id).await?;
+    let pol = st.db()?.get_qos_policy(&policy_id).await?;
+    if !auth.is_owner(&pol.project_id) && !pol.shared {
+        return Err(ApiError::not_found(format!("MinimumPacketRateRule {rule_id}")));
+    }
+    let r = st.db()?.get_qos_minimum_packet_rate_rule(&policy_id, &rule_id).await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "alias_minimum_packet_rate_rule": r })),
+    ))
+}
+
+pub async fn update_qos_alias_minimum_packet_rate_rule(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(rule_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_qos_policy", &PolicyTarget::default()).await?;
+    let policy_id = st.db()?.find_qos_rule_policy_id("minimum_packet_rate_rules", &rule_id).await?;
+    let pol = st.db()?.get_qos_policy(&policy_id).await?;
+    if !auth.is_owner(&pol.project_id) {
+        return Err(ApiError::forbidden("Not allowed to modify QoS policy"));
+    }
+    let req = body
+        .get("alias_minimum_packet_rate_rule")
+        .or_else(|| body.get("minimum_packet_rate_rule"))
+        .ok_or_else(|| ApiError::bad_request("Missing 'alias_minimum_packet_rate_rule'"))?;
+    let r = st
+        .db()?
+        .update_qos_minimum_packet_rate_rule(
+            &policy_id,
+            &rule_id,
+            req["min_kpps"].as_i64().map(|v| v as i32),
+            req["direction"].as_str(),
+        )
+        .await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "alias_minimum_packet_rate_rule": r })),
+    ))
+}
+
+pub async fn delete_qos_alias_minimum_packet_rate_rule(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(rule_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_qos_policy", &PolicyTarget::default()).await?;
+    let policy_id = st.db()?.find_qos_rule_policy_id("minimum_packet_rate_rules", &rule_id).await?;
+    let pol = st.db()?.get_qos_policy(&policy_id).await?;
+    if !auth.is_owner(&pol.project_id) {
+        return Err(ApiError::forbidden("Not allowed to modify QoS policy"));
+    }
+    st.db()?.delete_qos_rule("minimum_packet_rate_rules", &policy_id, &rule_id).await?;
+    Ok((StatusCode::NO_CONTENT, standard_headers()))
+}
+
 // --- Two-segment QoS Policy Tags (/v2.0/qos/policies/{id}/tags) ---
 
 pub async fn list_qos_policy_tags(

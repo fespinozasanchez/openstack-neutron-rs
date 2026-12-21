@@ -341,6 +341,84 @@ pub async fn delete_subnetpool(
     Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
 
+pub async fn add_subnetpool_prefixes(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_subnetpool", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_subnetpool(&id).await?;
+    if !auth.is_owner(&existing.project_id) {
+        return Err(ApiError::forbidden("Not allowed to update subnetpool prefixes"));
+    }
+    let prefixes: Vec<String> = body["prefixes"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    if prefixes.is_empty() {
+        return Err(ApiError::bad_request("Missing 'prefixes' array"));
+    }
+    let sp = st.db()?.add_subnetpool_prefixes(&id, &prefixes).await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "prefixes": sp.prefixes })),
+    ))
+}
+
+pub async fn remove_subnetpool_prefixes(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_subnetpool", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_subnetpool(&id).await?;
+    if !auth.is_owner(&existing.project_id) {
+        return Err(ApiError::forbidden("Not allowed to update subnetpool prefixes"));
+    }
+    let prefixes: Vec<String> = body["prefixes"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    if prefixes.is_empty() {
+        return Err(ApiError::bad_request("Missing 'prefixes' array"));
+    }
+    let sp = st.db()?.remove_subnetpool_prefixes(&id, &prefixes).await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "prefixes": sp.prefixes })),
+    ))
+}
+
+pub async fn onboard_network_subnets(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "onboard_network_subnets", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_subnetpool(&id).await?;
+    if !auth.is_owner(&existing.project_id) {
+        return Err(ApiError::forbidden("Not allowed to onboard subnets onto subnetpool"));
+    }
+    let network_id = body["network_id"]
+        .as_str()
+        .ok_or_else(|| ApiError::bad_request("Missing 'network_id'"))?;
+    let net = st.db()?.get_network(network_id).await?;
+    if !auth.is_owner(&net.project_id) {
+        return Err(ApiError::forbidden("Not allowed to onboard subnets from this network"));
+    }
+    let onboarded = st.db()?.onboard_network_subnets(&id, network_id).await?;
+    let out: Vec<Value> = onboarded
+        .into_iter()
+        .map(|(sid, cidr)| json!({ "id": sid, "cidr": cidr }))
+        .collect();
+    Ok((StatusCode::OK, standard_headers(), Json(Value::Array(out))))
+}
+
 // --- Address Scopes ---
 
 pub async fn list_address_scopes(

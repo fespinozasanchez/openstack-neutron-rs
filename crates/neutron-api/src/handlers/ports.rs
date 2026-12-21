@@ -265,18 +265,103 @@ pub async fn list_port_bindings(
     if !auth.is_owner(&p.project_id) {
         return Err(ApiError::not_found(format!("Port {port_id}")));
     }
+    let bindings = st.db()?.list_port_bindings(&port_id).await?;
     Ok((
         StatusCode::OK,
         standard_headers(),
-        Json(json!({
-            "bindings": [{
-                "host": p.binding_host_id,
-                "vif_type": p.binding_vif_type,
-                "vnic_type": p.binding_vnic_type,
-                "profile": p.binding_profile,
-                "vif_details": p.binding_vif_details,
-                "status": "ACTIVE"
-            }]
-        })),
+        Json(json!({ "bindings": bindings })),
+    ))
+}
+
+pub async fn get_port_binding(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path((port_id, host)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "get_port", &PolicyTarget::default()).await?;
+    let p = st.db()?.get_port(&port_id).await?;
+    if !auth.is_owner(&p.project_id) {
+        return Err(ApiError::not_found(format!("Port {port_id}")));
+    }
+    let binding = st.db()?.get_port_binding(&port_id, &host).await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "binding": binding })),
+    ))
+}
+
+pub async fn create_port_binding(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(port_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "create_port_binding", &PolicyTarget::default()).await?;
+    let req = body
+        .get("binding")
+        .ok_or_else(|| ApiError::bad_request("Missing 'binding' body"))?;
+    let host = req["host"]
+        .as_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| ApiError::bad_request("Missing binding.host"))?;
+    let vnic_type = req["vnic_type"].as_str().unwrap_or("normal");
+    let profile = req.get("profile").cloned().unwrap_or_else(|| json!({}));
+    let binding = st
+        .db()?
+        .create_port_binding(&port_id, host, vnic_type, &profile)
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        standard_headers(),
+        Json(json!({ "binding": binding })),
+    ))
+}
+
+pub async fn delete_port_binding(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path((port_id, host)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "delete_port_binding", &PolicyTarget::default()).await?;
+    st.db()?.delete_port_binding(&port_id, &host).await?;
+    Ok((StatusCode::NO_CONTENT, standard_headers()))
+}
+
+pub async fn activate_port_binding(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path((port_id, host)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "activate_port_binding", &PolicyTarget::default()).await?;
+    let binding = st.db()?.activate_port_binding(&port_id, &host).await?;
+    if let Ok(p) = st.db()?.get_port(&port_id).await {
+        let _ = st
+            .ovn
+            .sync_port_update(&OvnPortSpec {
+                port_id: p.id.clone(),
+                network_id: p.network_id.clone(),
+                mac_address: p.mac_address.clone(),
+                ip_addresses: p.fixed_ips.iter().map(|f| f.ip_address.clone()).collect(),
+                port_security_enabled: p.port_security_enabled,
+                host_id: if p.binding_host_id.is_empty() {
+                    None
+                } else {
+                    Some(p.binding_host_id.clone())
+                },
+                device_owner: p.device_owner.clone(),
+                device_id: p.device_id.clone(),
+                security_group_ids: p.security_groups.clone(),
+                parent_port_id: None,
+                vlan_tag: None,
+                admin_state_up: p.admin_state_up,
+            })
+            .await;
+        st.metrics.inc_ovn();
+    }
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "binding": binding })),
     ))
 }
