@@ -698,6 +698,52 @@ impl NeutronStore {
         }))
     }
 
+    pub async fn get_port_forwarding(&self, fip_id: &str, pf_id: &str) -> Result<Value, DbError> {
+        self.list_port_forwardings(fip_id)
+            .await?
+            .into_iter()
+            .find(|pf| pf["id"].as_str() == Some(pf_id))
+            .ok_or_else(|| DbError::NotFound(format!("PortForwarding {pf_id}")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_port_forwarding(
+        &self,
+        fip_id: &str,
+        pf_id: &str,
+        internal_port_id: Option<&str>,
+        protocol: Option<&str>,
+        internal_ip: Option<&str>,
+        internal_port: Option<i32>,
+        external_port: Option<i32>,
+    ) -> Result<Value, DbError> {
+        let cur = self.get_port_forwarding(fip_id, pf_id).await?;
+        let ip_id = internal_port_id.unwrap_or(cur["internal_port_id"].as_str().unwrap_or_default());
+        let proto = protocol.unwrap_or(cur["protocol"].as_str().unwrap_or("tcp"));
+        let iip = internal_ip.unwrap_or(cur["internal_ip_address"].as_str().unwrap_or_default());
+        let iport = internal_port.unwrap_or(cur["internal_port"].as_i64().unwrap_or(0) as i32);
+        let eport = external_port.unwrap_or(cur["external_port"].as_i64().unwrap_or(0) as i32);
+        sqlx::query::<MySql>(
+            "UPDATE portforwardings
+             SET internal_neutron_port_id = ?, protocol = ?, internal_ip_address = ?,
+                 internal_port_start = ?, internal_port_end = ?, external_port_start = ?, external_port_end = ?
+             WHERE floatingip_id = ? AND id = ?",
+        )
+        .bind(ip_id)
+        .bind(proto)
+        .bind(iip)
+        .bind(iport)
+        .bind(iport)
+        .bind(eport)
+        .bind(eport)
+        .bind(fip_id)
+        .bind(pf_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_conflict)?;
+        self.get_port_forwarding(fip_id, pf_id).await
+    }
+
     pub async fn delete_port_forwarding(&self, fip_id: &str, pf_id: &str) -> Result<(), DbError> {
         let res = sqlx::query::<MySql>(
             "DELETE FROM portforwardings WHERE floatingip_id = ? AND id = ?",
@@ -708,6 +754,85 @@ impl NeutronStore {
         .await?;
         if res.rows_affected() == 0 {
             return Err(DbError::NotFound(format!("PortForwarding {pf_id}")));
+        }
+        Ok(())
+    }
+
+    // --- Conntrack Helpers ---
+
+    pub async fn get_conntrack_helper(&self, router_id: &str, ch_id: &str) -> Result<Value, DbError> {
+        self.list_conntrack_helpers(router_id)
+            .await?
+            .into_iter()
+            .find(|c| c["id"].as_str() == Some(ch_id))
+            .ok_or_else(|| DbError::NotFound(format!("ConntrackHelper {ch_id}")))
+    }
+
+    pub async fn create_conntrack_helper(
+        &self,
+        router_id: &str,
+        protocol: &str,
+        port: i32,
+        helper: &str,
+    ) -> Result<Value, DbError> {
+        let _ = self.get_router(router_id).await?;
+        let id = Uuid::new_v4().to_string();
+        sqlx::query::<MySql>(
+            "INSERT INTO conntrack_helpers (id, router_id, protocol, port, helper) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(router_id)
+        .bind(protocol)
+        .bind(port)
+        .bind(helper)
+        .execute(&self.pool)
+        .await
+        .map_err(map_conflict)?;
+        Ok(json!({
+            "id": id,
+            "router_id": router_id,
+            "protocol": protocol,
+            "port": port,
+            "helper": helper
+        }))
+    }
+
+    pub async fn update_conntrack_helper(
+        &self,
+        router_id: &str,
+        ch_id: &str,
+        protocol: Option<&str>,
+        port: Option<i32>,
+        helper: Option<&str>,
+    ) -> Result<Value, DbError> {
+        let cur = self.get_conntrack_helper(router_id, ch_id).await?;
+        let proto = protocol.unwrap_or(cur["protocol"].as_str().unwrap_or("tcp"));
+        let p = port.unwrap_or(cur["port"].as_i64().unwrap_or(0) as i32);
+        let h = helper.unwrap_or(cur["helper"].as_str().unwrap_or_default());
+        sqlx::query::<MySql>(
+            "UPDATE conntrack_helpers SET protocol = ?, port = ?, helper = ? WHERE router_id = ? AND id = ?",
+        )
+        .bind(proto)
+        .bind(p)
+        .bind(h)
+        .bind(router_id)
+        .bind(ch_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_conflict)?;
+        self.get_conntrack_helper(router_id, ch_id).await
+    }
+
+    pub async fn delete_conntrack_helper(&self, router_id: &str, ch_id: &str) -> Result<(), DbError> {
+        let res = sqlx::query::<MySql>(
+            "DELETE FROM conntrack_helpers WHERE router_id = ? AND id = ?",
+        )
+        .bind(router_id)
+        .bind(ch_id)
+        .execute(&self.pool)
+        .await?;
+        if res.rows_affected() == 0 {
+            return Err(DbError::NotFound(format!("ConntrackHelper {ch_id}")));
         }
         Ok(())
     }

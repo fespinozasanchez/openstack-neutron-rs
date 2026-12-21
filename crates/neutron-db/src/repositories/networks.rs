@@ -405,6 +405,110 @@ impl NeutronStore {
         Ok(out)
     }
 
+    pub async fn get_segment(&self, id: &str) -> Result<SegmentRecord, DbError> {
+        self.list_segments()
+            .await?
+            .into_iter()
+            .find(|s| s.id == id)
+            .ok_or_else(|| DbError::NotFound(format!("Segment {id}")))
+    }
+
+    pub async fn create_segment(
+        &self,
+        network_id: &str,
+        network_type: &str,
+        physical_network: Option<&str>,
+        segmentation_id: Option<i32>,
+        name: Option<&str>,
+        description: &str,
+    ) -> Result<SegmentRecord, DbError> {
+        let _ = self.get_network(network_id).await?;
+        let id = Uuid::new_v4().to_string();
+        let std_id = self.create_standard_attr("networksegments", description).await?;
+        sqlx::query::<MySql>(
+            "INSERT INTO networksegments
+             (id, network_id, network_type, physical_network, segmentation_id, name, is_dynamic, segment_index, standard_attr_id)
+             VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?)",
+        )
+        .bind(&id)
+        .bind(network_id)
+        .bind(network_type)
+        .bind(physical_network)
+        .bind(segmentation_id)
+        .bind(name)
+        .bind(std_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_conflict)?;
+        self.get_segment(&id).await
+    }
+
+    pub async fn update_segment(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        description: Option<&str>,
+    ) -> Result<SegmentRecord, DbError> {
+        let cur = self.get_segment(id).await?;
+        let new_name = name.map(String::from).or(cur.name);
+        sqlx::query::<MySql>("UPDATE networksegments SET name = ? WHERE id = ?")
+            .bind(new_name.as_deref())
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        if let Ok(std_id) = self.resolve_standard_attr_id("networksegments", id).await {
+            let _ = self.bump_standard_attr(std_id, description).await;
+        }
+        self.get_segment(id).await
+    }
+
+    pub async fn delete_segment(&self, id: &str) -> Result<(), DbError> {
+        let std_id = self.resolve_standard_attr_id("networksegments", id).await.ok();
+        let res = sqlx::query::<MySql>("DELETE FROM networksegments WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        if res.rows_affected() == 0 {
+            return Err(DbError::NotFound(format!("Segment {id}")));
+        }
+        if let Some(sid) = std_id {
+            let _ = self.delete_standard_attr(sid).await;
+        }
+        Ok(())
+    }
+
+    pub async fn get_auto_allocated_topology(&self, project_id: &str) -> Result<Value, DbError> {
+        let row = sqlx::query(
+            "SELECT project_id, network_id, router_id FROM auto_allocated_topologies WHERE project_id = ?",
+        )
+        .bind(project_id)
+        .fetch_optional(&self.pool)
+        .await
+        .unwrap_or(None);
+        if let Some(r) = row {
+            let net_id: String = r.try_get("network_id")?;
+            return Ok(json!({
+                "id": net_id,
+                "tenant_id": project_id,
+                "project_id": project_id
+            }));
+        }
+        Err(DbError::NotFound(format!("Auto-allocated topology for project {project_id}")))
+    }
+
+    pub async fn delete_auto_allocated_topology(&self, project_id: &str) -> Result<(), DbError> {
+        let res = sqlx::query::<MySql>(
+            "DELETE FROM auto_allocated_topologies WHERE project_id = ?",
+        )
+        .bind(project_id)
+        .execute(&self.pool)
+        .await?;
+        if res.rows_affected() == 0 {
+            return Err(DbError::NotFound(format!("Auto-allocated topology for project {project_id}")));
+        }
+        Ok(())
+    }
+
     pub async fn network_ip_availabilities(&self) -> Result<Vec<Value>, DbError> {
         let nets = self.list_networks().await?;
         let subs = self.list_subnets().await?;

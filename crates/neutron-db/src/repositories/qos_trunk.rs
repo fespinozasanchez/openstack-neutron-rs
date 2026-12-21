@@ -165,6 +165,70 @@ impl NeutronStore {
             .ok_or_else(|| DbError::NotFound(format!("QosPolicy {id}")))
     }
 
+    pub async fn get_qos_policy(&self, id: &str) -> Result<QosPolicyRecord, DbError> {
+        self.list_qos_policies()
+            .await?
+            .into_iter()
+            .find(|p| p.id == id)
+            .ok_or_else(|| DbError::NotFound(format!("QosPolicy {id}")))
+    }
+
+    pub async fn update_qos_policy(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        description: Option<&str>,
+        shared: Option<bool>,
+        is_default: Option<bool>,
+    ) -> Result<QosPolicyRecord, DbError> {
+        let cur = self.get_qos_policy(id).await?;
+        sqlx::query::<MySql>("UPDATE qos_policies SET name = ? WHERE id = ?")
+            .bind(name.unwrap_or(&cur.name))
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        if let Some(sh) = shared {
+            if sh && !cur.shared {
+                let _ = sqlx::query::<MySql>(
+                    "INSERT IGNORE INTO qospolicyrbacs (id, object_id, project_id, target_project, action)
+                     VALUES (?, ?, ?, '*', 'access_as_shared')",
+                )
+                .bind(Uuid::new_v4().to_string())
+                .bind(id)
+                .bind(&cur.project_id)
+                .execute(&self.pool)
+                .await;
+            } else if !sh && cur.shared {
+                let _ = sqlx::query::<MySql>(
+                    "DELETE FROM qospolicyrbacs WHERE object_id = ? AND action = 'access_as_shared' AND target_project = '*'",
+                )
+                .bind(id)
+                .execute(&self.pool)
+                .await;
+            }
+        }
+        if let Some(def) = is_default {
+            if def && !cur.is_default {
+                let _ = sqlx::query::<MySql>(
+                    "INSERT IGNORE INTO qos_policies_default (qos_policy_id, project_id) VALUES (?, ?)",
+                )
+                .bind(id)
+                .bind(&cur.project_id)
+                .execute(&self.pool)
+                .await;
+            } else if !def && cur.is_default {
+                let _ = sqlx::query::<MySql>(
+                    "DELETE FROM qos_policies_default WHERE qos_policy_id = ?",
+                )
+                .bind(id)
+                .execute(&self.pool)
+                .await;
+            }
+        }
+        self.bump_standard_attr(cur.standard_attr_id, description).await?;
+        self.get_qos_policy(id).await
+    }
+
     pub async fn delete_qos_policy(&self, id: &str) -> Result<(), DbError> {
         let cur = self
             .list_qos_policies()
@@ -236,6 +300,102 @@ impl NeutronStore {
         .await
         .map_err(map_conflict)?;
         Ok(json!({ "id": id, "dscp_mark": dscp_mark }))
+    }
+
+    pub async fn list_qos_bandwidth_rules(&self, policy_id: &str) -> Result<Vec<Value>, DbError> {
+        let rows = sqlx::query(
+            "SELECT id, max_kbps, max_burst_kbps, direction FROM qos_bandwidth_limit_rules WHERE qos_policy_id = ?",
+        )
+        .bind(policy_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(json!({
+                "id": r.try_get::<String, _>("id")?,
+                "max_kbps": r.try_get::<Option<i32>, _>("max_kbps")?,
+                "max_burst_kbps": r.try_get::<Option<i32>, _>("max_burst_kbps")?,
+                "direction": r.try_get::<String, _>("direction")?
+            }));
+        }
+        Ok(out)
+    }
+
+    pub async fn get_qos_bandwidth_rule(&self, policy_id: &str, rule_id: &str) -> Result<Value, DbError> {
+        self.list_qos_bandwidth_rules(policy_id)
+            .await?
+            .into_iter()
+            .find(|r| r["id"].as_str() == Some(rule_id))
+            .ok_or_else(|| DbError::NotFound(format!("BandwidthLimitRule {rule_id}")))
+    }
+
+    pub async fn update_qos_bandwidth_rule(
+        &self,
+        policy_id: &str,
+        rule_id: &str,
+        max_kbps: Option<i32>,
+        max_burst_kbps: Option<i32>,
+        direction: Option<&str>,
+    ) -> Result<Value, DbError> {
+        let cur = self.get_qos_bandwidth_rule(policy_id, rule_id).await?;
+        let mk = max_kbps.unwrap_or(cur["max_kbps"].as_i64().unwrap_or(0) as i32);
+        let mb = max_burst_kbps.unwrap_or(cur["max_burst_kbps"].as_i64().unwrap_or(0) as i32);
+        let dir = direction.unwrap_or(cur["direction"].as_str().unwrap_or("egress"));
+        sqlx::query::<MySql>(
+            "UPDATE qos_bandwidth_limit_rules SET max_kbps = ?, max_burst_kbps = ?, direction = ? WHERE qos_policy_id = ? AND id = ?",
+        )
+        .bind(mk)
+        .bind(mb)
+        .bind(dir)
+        .bind(policy_id)
+        .bind(rule_id)
+        .execute(&self.pool)
+        .await?;
+        self.get_qos_bandwidth_rule(policy_id, rule_id).await
+    }
+
+    pub async fn list_qos_dscp_rules(&self, policy_id: &str) -> Result<Vec<Value>, DbError> {
+        let rows = sqlx::query(
+            "SELECT id, dscp_mark FROM qos_dscp_marking_rules WHERE qos_policy_id = ?",
+        )
+        .bind(policy_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(json!({
+                "id": r.try_get::<String, _>("id")?,
+                "dscp_mark": r.try_get::<Option<i32>, _>("dscp_mark")?
+            }));
+        }
+        Ok(out)
+    }
+
+    pub async fn get_qos_dscp_rule(&self, policy_id: &str, rule_id: &str) -> Result<Value, DbError> {
+        self.list_qos_dscp_rules(policy_id)
+            .await?
+            .into_iter()
+            .find(|r| r["id"].as_str() == Some(rule_id))
+            .ok_or_else(|| DbError::NotFound(format!("DscpMarkingRule {rule_id}")))
+    }
+
+    pub async fn update_qos_dscp_rule(
+        &self,
+        policy_id: &str,
+        rule_id: &str,
+        dscp_mark: Option<i32>,
+    ) -> Result<Value, DbError> {
+        let cur = self.get_qos_dscp_rule(policy_id, rule_id).await?;
+        let dm = dscp_mark.unwrap_or(cur["dscp_mark"].as_i64().unwrap_or(0) as i32);
+        sqlx::query::<MySql>(
+            "UPDATE qos_dscp_marking_rules SET dscp_mark = ? WHERE qos_policy_id = ? AND id = ?",
+        )
+        .bind(dm)
+        .bind(policy_id)
+        .bind(rule_id)
+        .execute(&self.pool)
+        .await?;
+        self.get_qos_dscp_rule(policy_id, rule_id).await
     }
 
     pub async fn delete_qos_rule(&self, table: &str, policy_id: &str, rule_id: &str) -> Result<(), DbError> {
@@ -392,6 +552,32 @@ impl NeutronStore {
             .into_iter()
             .find(|t| t.id == trunk_id)
             .ok_or_else(|| DbError::NotFound(format!("Trunk {trunk_id}")))
+    }
+
+    pub async fn get_trunk(&self, id: &str) -> Result<TrunkRecord, DbError> {
+        self.list_trunks()
+            .await?
+            .into_iter()
+            .find(|t| t.id == id)
+            .ok_or_else(|| DbError::NotFound(format!("Trunk {id}")))
+    }
+
+    pub async fn update_trunk(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        description: Option<&str>,
+        admin_state_up: Option<bool>,
+    ) -> Result<TrunkRecord, DbError> {
+        let cur = self.get_trunk(id).await?;
+        sqlx::query::<MySql>("UPDATE trunks SET name = ?, admin_state_up = ? WHERE id = ?")
+            .bind(name.unwrap_or(&cur.name))
+            .bind(if admin_state_up.unwrap_or(cur.admin_state_up) { 1i8 } else { 0i8 })
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        self.bump_standard_attr(cur.standard_attr_id, description).await?;
+        self.get_trunk(id).await
     }
 
     pub async fn delete_trunk(&self, id: &str) -> Result<(), DbError> {

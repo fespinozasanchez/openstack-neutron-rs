@@ -392,6 +392,61 @@ impl NeutronStore {
             .ok_or_else(|| DbError::NotFound(format!("SubnetPool {id}")))
     }
 
+    pub async fn get_subnetpool(&self, id: &str) -> Result<SubnetPoolRecord, DbError> {
+        self.list_subnetpools()
+            .await?
+            .into_iter()
+            .find(|x| x.id == id)
+            .ok_or_else(|| DbError::NotFound(format!("SubnetPool {id}")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_subnetpool(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        description: Option<&str>,
+        prefixes: Option<&[String]>,
+        default_prefixlen: Option<i32>,
+        min_prefixlen: Option<i32>,
+        max_prefixlen: Option<i32>,
+        address_scope_id: Option<Option<&str>>,
+        is_default: Option<bool>,
+    ) -> Result<SubnetPoolRecord, DbError> {
+        let cur = self.get_subnetpool(id).await?;
+        let new_scope = match address_scope_id {
+            Some(s) => s.map(String::from),
+            None => cur.address_scope_id.clone(),
+        };
+        sqlx::query::<MySql>(
+            "UPDATE subnetpools SET name = ?, default_prefixlen = ?, min_prefixlen = ?, max_prefixlen = ?, address_scope_id = ?, is_default = ? WHERE id = ?",
+        )
+        .bind(name.unwrap_or(&cur.name))
+        .bind(default_prefixlen.unwrap_or(cur.default_prefixlen))
+        .bind(min_prefixlen.unwrap_or(cur.min_prefixlen))
+        .bind(max_prefixlen.unwrap_or(cur.max_prefixlen))
+        .bind(new_scope.as_deref())
+        .bind(if is_default.unwrap_or(cur.is_default) { 1i8 } else { 0i8 })
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        if let Some(prefs) = prefixes {
+            sqlx::query::<MySql>("DELETE FROM subnetpoolprefixes WHERE subnetpool_id = ?")
+                .bind(id)
+                .execute(&self.pool)
+                .await?;
+            for p in prefs {
+                sqlx::query::<MySql>("INSERT INTO subnetpoolprefixes (cidr, subnetpool_id) VALUES (?, ?)")
+                    .bind(p)
+                    .bind(id)
+                    .execute(&self.pool)
+                    .await?;
+            }
+        }
+        self.bump_standard_attr(cur.standard_attr_id, description).await?;
+        self.get_subnetpool(id).await
+    }
+
     pub async fn delete_subnetpool(&self, id: &str) -> Result<(), DbError> {
         let sp = self
             .list_subnetpools()
@@ -455,6 +510,30 @@ impl NeutronStore {
             shared,
             ip_version,
         })
+    }
+
+    pub async fn get_address_scope(&self, id: &str) -> Result<AddressScopeRecord, DbError> {
+        self.list_address_scopes()
+            .await?
+            .into_iter()
+            .find(|a| a.id == id)
+            .ok_or_else(|| DbError::NotFound(format!("AddressScope {id}")))
+    }
+
+    pub async fn update_address_scope(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        shared: Option<bool>,
+    ) -> Result<AddressScopeRecord, DbError> {
+        let cur = self.get_address_scope(id).await?;
+        sqlx::query::<MySql>("UPDATE address_scopes SET name = ?, shared = ? WHERE id = ?")
+            .bind(name.unwrap_or(&cur.name))
+            .bind(if shared.unwrap_or(cur.shared) { 1i8 } else { 0i8 })
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        self.get_address_scope(id).await
     }
 
     pub async fn delete_address_scope(&self, id: &str) -> Result<(), DbError> {

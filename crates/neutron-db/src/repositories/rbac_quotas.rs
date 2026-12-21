@@ -79,6 +79,35 @@ impl NeutronStore {
         })
     }
 
+    pub async fn get_rbac_policy(&self, id: &str) -> Result<RbacPolicyRecord, DbError> {
+        self.list_rbac_policies()
+            .await?
+            .into_iter()
+            .find(|p| p.id == id)
+            .ok_or_else(|| DbError::NotFound(format!("RBAC policy {id}")))
+    }
+
+    pub async fn update_rbac_policy(
+        &self,
+        id: &str,
+        target_tenant: &str,
+    ) -> Result<RbacPolicyRecord, DbError> {
+        let cur = self.get_rbac_policy(id).await?;
+        let tbl = RBAC_TABLES
+            .iter()
+            .find(|(t, _)| *t == cur.object_type)
+            .map(|(_, tbl)| *tbl)
+            .ok_or_else(|| DbError::NotFound(format!("RBAC policy {id}")))?;
+        let sql = format!("UPDATE {tbl} SET target_project = ? WHERE id = ?");
+        sqlx::query::<MySql>(&sql)
+            .bind(target_tenant)
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_conflict)?;
+        self.get_rbac_policy(id).await
+    }
+
     pub async fn delete_rbac_policy(&self, id: &str) -> Result<(), DbError> {
         for (_, tbl) in RBAC_TABLES {
             let sql = format!("DELETE FROM {tbl} WHERE id = ?");
@@ -228,6 +257,44 @@ impl NeutronStore {
         Ok(out)
     }
 
+    pub async fn update_db_agent(
+        &self,
+        id: &str,
+        admin_state_up: Option<bool>,
+        description: Option<&str>,
+    ) -> Result<AgentRecord, DbError> {
+        let cur = self
+            .list_db_agents()
+            .await?
+            .into_iter()
+            .find(|a| a.id == id)
+            .ok_or_else(|| DbError::NotFound(format!("Agent {id}")))?;
+        sqlx::query::<MySql>(
+            "UPDATE agents SET admin_state_up = ?, description = ? WHERE id = ?",
+        )
+        .bind(if admin_state_up.unwrap_or(cur.admin_state_up) { 1i8 } else { 0i8 })
+        .bind(description.unwrap_or(&cur.description))
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        self.list_db_agents()
+            .await?
+            .into_iter()
+            .find(|a| a.id == id)
+            .ok_or_else(|| DbError::NotFound(format!("Agent {id}")))
+    }
+
+    pub async fn delete_db_agent(&self, id: &str) -> Result<(), DbError> {
+        let res = sqlx::query::<MySql>("DELETE FROM agents WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        if res.rows_affected() == 0 {
+            return Err(DbError::NotFound(format!("Agent {id}")));
+        }
+        Ok(())
+    }
+
     // --- Flavors & Service Profiles ---
 
     pub async fn list_flavors(&self) -> Result<Vec<Value>, DbError> {
@@ -261,6 +328,72 @@ impl NeutronStore {
         Ok(out)
     }
 
+    pub async fn get_flavor(&self, id: &str) -> Result<Value, DbError> {
+        self.list_flavors()
+            .await?
+            .into_iter()
+            .find(|f| f["id"].as_str() == Some(id))
+            .ok_or_else(|| DbError::NotFound(format!("Flavor {id}")))
+    }
+
+    pub async fn create_flavor(
+        &self,
+        name: &str,
+        description: &str,
+        service_type: &str,
+        enabled: bool,
+    ) -> Result<Value, DbError> {
+        let id = Uuid::new_v4().to_string();
+        sqlx::query::<MySql>(
+            "INSERT INTO flavors (id, name, description, enabled, service_type) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(name)
+        .bind(description)
+        .bind(if enabled { 1i8 } else { 0i8 })
+        .bind(service_type)
+        .execute(&self.pool)
+        .await
+        .map_err(map_conflict)?;
+        self.get_flavor(&id).await
+    }
+
+    pub async fn update_flavor(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        description: Option<&str>,
+        enabled: Option<bool>,
+    ) -> Result<Value, DbError> {
+        let cur = self.get_flavor(id).await?;
+        let n = name.unwrap_or(cur["name"].as_str().unwrap_or_default());
+        let d = description.unwrap_or(cur["description"].as_str().unwrap_or_default());
+        let e = enabled.unwrap_or(cur["enabled"].as_bool().unwrap_or(true));
+        sqlx::query::<MySql>("UPDATE flavors SET name = ?, description = ?, enabled = ? WHERE id = ?")
+            .bind(n)
+            .bind(d)
+            .bind(if e { 1i8 } else { 0i8 })
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        self.get_flavor(id).await
+    }
+
+    pub async fn delete_flavor(&self, id: &str) -> Result<(), DbError> {
+        let _ = sqlx::query::<MySql>("DELETE FROM flavorserviceprofilebindings WHERE flavor_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await;
+        let res = sqlx::query::<MySql>("DELETE FROM flavors WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        if res.rows_affected() == 0 {
+            return Err(DbError::NotFound(format!("Flavor {id}")));
+        }
+        Ok(())
+    }
+
     pub async fn list_service_profiles(&self) -> Result<Vec<Value>, DbError> {
         let rows = sqlx::query("SELECT id, description, driver, enabled, metainfo FROM serviceprofiles")
             .fetch_all(&self.pool)
@@ -277,5 +410,75 @@ impl NeutronStore {
             }));
         }
         Ok(out)
+    }
+
+    pub async fn get_service_profile(&self, id: &str) -> Result<Value, DbError> {
+        self.list_service_profiles()
+            .await?
+            .into_iter()
+            .find(|sp| sp["id"].as_str() == Some(id))
+            .ok_or_else(|| DbError::NotFound(format!("ServiceProfile {id}")))
+    }
+
+    pub async fn create_service_profile(
+        &self,
+        description: &str,
+        driver: &str,
+        enabled: bool,
+        metainfo: &str,
+    ) -> Result<Value, DbError> {
+        let id = Uuid::new_v4().to_string();
+        sqlx::query::<MySql>(
+            "INSERT INTO serviceprofiles (id, description, driver, enabled, metainfo) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(description)
+        .bind(driver)
+        .bind(if enabled { 1i8 } else { 0i8 })
+        .bind(metainfo)
+        .execute(&self.pool)
+        .await
+        .map_err(map_conflict)?;
+        self.get_service_profile(&id).await
+    }
+
+    pub async fn update_service_profile(
+        &self,
+        id: &str,
+        description: Option<&str>,
+        enabled: Option<bool>,
+        metainfo: Option<&str>,
+    ) -> Result<Value, DbError> {
+        let cur = self.get_service_profile(id).await?;
+        let d = description.unwrap_or(cur["description"].as_str().unwrap_or_default());
+        let e = enabled.unwrap_or(cur["enabled"].as_bool().unwrap_or(true));
+        let m = metainfo.unwrap_or(cur["metainfo"].as_str().unwrap_or_default());
+        sqlx::query::<MySql>(
+            "UPDATE serviceprofiles SET description = ?, enabled = ?, metainfo = ? WHERE id = ?",
+        )
+        .bind(d)
+        .bind(if e { 1i8 } else { 0i8 })
+        .bind(m)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        self.get_service_profile(id).await
+    }
+
+    pub async fn delete_service_profile(&self, id: &str) -> Result<(), DbError> {
+        let _ = sqlx::query::<MySql>(
+            "DELETE FROM flavorserviceprofilebindings WHERE service_profile_id = ?",
+        )
+        .bind(id)
+        .execute(&self.pool)
+        .await;
+        let res = sqlx::query::<MySql>("DELETE FROM serviceprofiles WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        if res.rows_affected() == 0 {
+            return Err(DbError::NotFound(format!("ServiceProfile {id}")));
+        }
+        Ok(())
     }
 }

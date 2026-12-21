@@ -3,6 +3,7 @@ use crate::{
     models::{AddressGroupRecord, SecurityGroupRecord, SecurityGroupRuleRecord},
     store::NeutronStore,
 };
+use serde_json::{Value, json};
 use sqlx::{MySql, Row};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
@@ -379,6 +380,30 @@ impl NeutronStore {
             .ok_or_else(|| DbError::NotFound(format!("AddressGroup {id}")))
     }
 
+    pub async fn get_address_group(&self, id: &str) -> Result<AddressGroupRecord, DbError> {
+        self.list_address_groups()
+            .await?
+            .into_iter()
+            .find(|g| g.id == id)
+            .ok_or_else(|| DbError::NotFound(format!("AddressGroup {id}")))
+    }
+
+    pub async fn update_address_group(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        description: Option<&str>,
+    ) -> Result<AddressGroupRecord, DbError> {
+        let cur = self.get_address_group(id).await?;
+        sqlx::query::<MySql>("UPDATE address_groups SET name = ? WHERE id = ?")
+            .bind(name.unwrap_or(&cur.name))
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        self.bump_standard_attr(cur.standard_attr_id, description).await?;
+        self.get_address_group(id).await
+    }
+
     pub async fn delete_address_group(&self, id: &str) -> Result<(), DbError> {
         let cur = self
             .list_address_groups()
@@ -395,6 +420,110 @@ impl NeutronStore {
             .execute(&self.pool)
             .await?;
         self.delete_standard_attr(cur.standard_attr_id).await?;
+        Ok(())
+    }
+
+    // --- Default Security Group Rules ---
+
+    pub async fn list_default_security_group_rules(&self) -> Result<Vec<Value>, DbError> {
+        let rows = sqlx::query(
+            "SELECT r.id, r.direction, r.ethertype, r.protocol, r.port_range_min, r.port_range_max,
+                    r.remote_ip_prefix, r.remote_group_id, r.remote_address_group_id,
+                    r.used_in_default_sg, r.used_in_non_default_sg,
+                    sa.description
+             FROM default_security_group_rules r
+             LEFT JOIN standardattributes sa ON sa.id = r.standard_attr_id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(json!({
+                "id": r.try_get::<String, _>("id")?,
+                "direction": r.try_get::<String, _>("direction")?,
+                "ethertype": r.try_get::<String, _>("ethertype")?,
+                "protocol": r.try_get::<Option<String>, _>("protocol")?,
+                "port_range_min": r.try_get::<Option<i32>, _>("port_range_min")?,
+                "port_range_max": r.try_get::<Option<i32>, _>("port_range_max")?,
+                "remote_ip_prefix": r.try_get::<Option<String>, _>("remote_ip_prefix")?,
+                "remote_group_id": r.try_get::<Option<String>, _>("remote_group_id")?,
+                "remote_address_group_id": r.try_get::<Option<String>, _>("remote_address_group_id")?,
+                "used_in_default_sg": r.try_get::<Option<i8>, _>("used_in_default_sg")?.unwrap_or(1) != 0,
+                "used_in_non_default_sg": r.try_get::<Option<i8>, _>("used_in_non_default_sg")?.unwrap_or(0) != 0,
+                "description": r.try_get::<Option<String>, _>("description")?.unwrap_or_default()
+            }));
+        }
+        Ok(out)
+    }
+
+    pub async fn get_default_security_group_rule(&self, id: &str) -> Result<Value, DbError> {
+        self.list_default_security_group_rules()
+            .await?
+            .into_iter()
+            .find(|r| r["id"].as_str() == Some(id))
+            .ok_or_else(|| DbError::NotFound(format!("DefaultSecurityGroupRule {id}")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_default_security_group_rule(
+        &self,
+        direction: &str,
+        ethertype: &str,
+        protocol: Option<&str>,
+        port_range_min: Option<i32>,
+        port_range_max: Option<i32>,
+        remote_ip_prefix: Option<&str>,
+        remote_group_id: Option<&str>,
+        remote_address_group_id: Option<&str>,
+        used_in_default_sg: bool,
+        used_in_non_default_sg: bool,
+        description: &str,
+    ) -> Result<Value, DbError> {
+        let id = Uuid::new_v4().to_string();
+        let std_id = self
+            .create_standard_attr("default_security_group_rules", description)
+            .await?;
+        sqlx::query::<MySql>(
+            "INSERT INTO default_security_group_rules
+             (id, direction, ethertype, protocol, port_range_min, port_range_max,
+              remote_ip_prefix, remote_group_id, remote_address_group_id,
+              used_in_default_sg, used_in_non_default_sg, standard_attr_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(direction)
+        .bind(ethertype)
+        .bind(protocol)
+        .bind(port_range_min)
+        .bind(port_range_max)
+        .bind(remote_ip_prefix)
+        .bind(remote_group_id)
+        .bind(remote_address_group_id)
+        .bind(if used_in_default_sg { 1i8 } else { 0i8 })
+        .bind(if used_in_non_default_sg { 1i8 } else { 0i8 })
+        .bind(std_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_conflict)?;
+        self.get_default_security_group_rule(&id).await
+    }
+
+    pub async fn delete_default_security_group_rule(&self, id: &str) -> Result<(), DbError> {
+        let std_id = self
+            .resolve_standard_attr_id("default_security_group_rules", id)
+            .await
+            .ok();
+        let res = sqlx::query::<MySql>("DELETE FROM default_security_group_rules WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        if res.rows_affected() == 0 {
+            return Err(DbError::NotFound(format!("DefaultSecurityGroupRule {id}")));
+        }
+        if let Some(sid) = std_id {
+            let _ = self.delete_standard_attr(sid).await;
+        }
         Ok(())
     }
 }
