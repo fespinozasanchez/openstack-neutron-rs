@@ -698,18 +698,47 @@ impl NeutronStore {
         .fetch_all(&self.pool)
         .await
         .unwrap_or_default();
+        let peer_rows = sqlx::query("SELECT bgp_speaker_id, bgp_peer_id FROM bgp_speaker_peer_bindings")
+            .fetch_all(&self.pool)
+            .await
+            .unwrap_or_default();
+        let mut peers_by_spk: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+        for r in peer_rows {
+            if let (Ok(sid), Ok(pid)) = (
+                r.try_get::<String, _>("bgp_speaker_id"),
+                r.try_get::<String, _>("bgp_peer_id"),
+            ) {
+                peers_by_spk.entry(sid).or_default().push(pid);
+            }
+        }
+        let net_rows = sqlx::query("SELECT bgp_speaker_id, network_id FROM bgp_speaker_network_bindings")
+            .fetch_all(&self.pool)
+            .await
+            .unwrap_or_default();
+        let mut nets_by_spk: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+        for r in net_rows {
+            if let (Ok(sid), Ok(nid)) = (
+                r.try_get::<String, _>("bgp_speaker_id"),
+                r.try_get::<String, _>("network_id"),
+            ) {
+                nets_by_spk.entry(sid).or_default().push(nid);
+            }
+        }
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
+            let id: String = r.try_get("id")?;
             let pid: String = r.try_get::<Option<String>, _>("project_id")?.unwrap_or_default();
             out.push(json!({
-                "id": r.try_get::<String, _>("id")?,
+                "id": id,
                 "tenant_id": pid,
                 "project_id": pid,
                 "name": r.try_get::<Option<String>, _>("name")?.unwrap_or_default(),
                 "local_as": r.try_get::<i32, _>("local_as")?,
                 "ip_version": r.try_get::<i32, _>("ip_version")?,
                 "advertise_floating_ip_host_routes": r.try_get::<Option<i8>, _>("advertise_floating_ip_host_routes")?.unwrap_or(1) != 0,
-                "advertise_tenant_networks": r.try_get::<Option<i8>, _>("advertise_tenant_networks")?.unwrap_or(1) != 0
+                "advertise_tenant_networks": r.try_get::<Option<i8>, _>("advertise_tenant_networks")?.unwrap_or(1) != 0,
+                "peers": peers_by_spk.remove(&id).unwrap_or_default(),
+                "networks": nets_by_spk.remove(&id).unwrap_or_default()
             }));
         }
         Ok(out)
@@ -901,6 +930,10 @@ impl NeutronStore {
 
     pub async fn delete_local_ip(&self, id: &str) -> Result<(), DbError> {
         let std_id = self.resolve_standard_attr_id("local_ips", id).await.ok();
+        let _ = sqlx::query::<MySql>("DELETE FROM local_ip_associations WHERE local_ip_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await;
         let res = sqlx::query::<MySql>("DELETE FROM local_ips WHERE id = ?")
             .bind(id)
             .execute(&self.pool)
@@ -910,6 +943,96 @@ impl NeutronStore {
         }
         if let Some(sid) = std_id {
             let _ = self.delete_standard_attr(sid).await;
+        }
+        Ok(())
+    }
+
+    // --- Local IP Port Associations ---
+
+    pub async fn list_local_ip_associations(&self, local_ip_id: &str) -> Result<Vec<Value>, DbError> {
+        let lip = self.get_local_ip(local_ip_id).await?;
+        let local_ip_addr = lip["local_ip_address"].as_str().unwrap_or_default();
+        let rows = sqlx::query(
+            "SELECT a.local_ip_id, a.fixed_port_id, a.fixed_ip, b.host
+             FROM local_ip_associations a
+             LEFT JOIN ml2_port_bindings b ON b.port_id = a.fixed_port_id AND b.status = 'ACTIVE'
+             WHERE a.local_ip_id = ?",
+        )
+        .bind(local_ip_id)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(json!({
+                "local_ip_id": r.try_get::<String, _>("local_ip_id")?,
+                "local_ip_address": local_ip_addr,
+                "fixed_port_id": r.try_get::<String, _>("fixed_port_id")?,
+                "fixed_ip": r.try_get::<String, _>("fixed_ip")?,
+                "host": r.try_get::<Option<String>, _>("host")?.unwrap_or_default()
+            }));
+        }
+        Ok(out)
+    }
+
+    pub async fn get_local_ip_association(
+        &self,
+        local_ip_id: &str,
+        fixed_port_id: &str,
+    ) -> Result<Value, DbError> {
+        self.list_local_ip_associations(local_ip_id)
+            .await?
+            .into_iter()
+            .find(|v| v["fixed_port_id"].as_str() == Some(fixed_port_id))
+            .ok_or_else(|| DbError::NotFound(format!("LocalIPAssociation {local_ip_id}/{fixed_port_id}")))
+    }
+
+    pub async fn create_local_ip_association(
+        &self,
+        local_ip_id: &str,
+        fixed_port_id: &str,
+        fixed_ip: Option<&str>,
+    ) -> Result<Value, DbError> {
+        let _ = self.get_local_ip(local_ip_id).await?;
+        let resolved_ip = match fixed_ip.filter(|s| !s.is_empty()) {
+            Some(ip) => ip.to_string(),
+            None => self
+                .get_port(fixed_port_id)
+                .await?
+                .fixed_ips
+                .first()
+                .map(|f| f.ip_address.clone())
+                .unwrap_or_default(),
+        };
+        sqlx::query::<MySql>(
+            "INSERT INTO local_ip_associations (local_ip_id, fixed_port_id, fixed_ip)
+             VALUES (?, ?, ?)",
+        )
+        .bind(local_ip_id)
+        .bind(fixed_port_id)
+        .bind(&resolved_ip)
+        .execute(&self.pool)
+        .await
+        .map_err(map_conflict)?;
+        self.get_local_ip_association(local_ip_id, fixed_port_id).await
+    }
+
+    pub async fn delete_local_ip_association(
+        &self,
+        local_ip_id: &str,
+        fixed_port_id: &str,
+    ) -> Result<(), DbError> {
+        let res = sqlx::query::<MySql>(
+            "DELETE FROM local_ip_associations WHERE local_ip_id = ? AND fixed_port_id = ?",
+        )
+        .bind(local_ip_id)
+        .bind(fixed_port_id)
+        .execute(&self.pool)
+        .await?;
+        if res.rows_affected() == 0 {
+            return Err(DbError::NotFound(format!(
+                "LocalIPAssociation {local_ip_id}/{fixed_port_id}"
+            )));
         }
         Ok(())
     }
@@ -1096,12 +1219,81 @@ impl NeutronStore {
     }
 
     pub async fn delete_metering_label(&self, id: &str) -> Result<(), DbError> {
+        let _ = sqlx::query::<MySql>("DELETE FROM meteringlabelrules WHERE metering_label_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await;
         let res = sqlx::query::<MySql>("DELETE FROM meteringlabels WHERE id = ?")
             .bind(id)
             .execute(&self.pool)
             .await?;
         if res.rows_affected() == 0 {
             return Err(DbError::NotFound(format!("MeteringLabel {id}")));
+        }
+        Ok(())
+    }
+
+    // --- Metering Label Rules ---
+
+    pub async fn list_metering_label_rules(&self) -> Result<Vec<Value>, DbError> {
+        let rows = sqlx::query(
+            "SELECT id, metering_label_id, direction, remote_ip_prefix, excluded FROM meteringlabelrules",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(json!({
+                "id": r.try_get::<String, _>("id")?,
+                "metering_label_id": r.try_get::<String, _>("metering_label_id")?,
+                "direction": r.try_get::<String, _>("direction")?,
+                "remote_ip_prefix": r.try_get::<String, _>("remote_ip_prefix")?,
+                "excluded": r.try_get::<Option<i8>, _>("excluded")?.unwrap_or(0) != 0
+            }));
+        }
+        Ok(out)
+    }
+
+    pub async fn get_metering_label_rule(&self, id: &str) -> Result<Value, DbError> {
+        self.list_metering_label_rules()
+            .await?
+            .into_iter()
+            .find(|v| v["id"].as_str() == Some(id))
+            .ok_or_else(|| DbError::NotFound(format!("MeteringLabelRule {id}")))
+    }
+
+    pub async fn create_metering_label_rule(
+        &self,
+        metering_label_id: &str,
+        direction: &str,
+        remote_ip_prefix: &str,
+        excluded: bool,
+    ) -> Result<Value, DbError> {
+        let _ = self.get_metering_label(metering_label_id).await?;
+        let id = Uuid::new_v4().to_string();
+        sqlx::query::<MySql>(
+            "INSERT INTO meteringlabelrules (id, metering_label_id, direction, remote_ip_prefix, excluded)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(metering_label_id)
+        .bind(direction)
+        .bind(remote_ip_prefix)
+        .bind(if excluded { 1i8 } else { 0i8 })
+        .execute(&self.pool)
+        .await
+        .map_err(map_conflict)?;
+        self.get_metering_label_rule(&id).await
+    }
+
+    pub async fn delete_metering_label_rule(&self, id: &str) -> Result<(), DbError> {
+        let res = sqlx::query::<MySql>("DELETE FROM meteringlabelrules WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        if res.rows_affected() == 0 {
+            return Err(DbError::NotFound(format!("MeteringLabelRule {id}")));
         }
         Ok(())
     }
@@ -1171,6 +1363,14 @@ impl NeutronStore {
     }
 
     pub async fn delete_bgp_speaker(&self, id: &str) -> Result<(), DbError> {
+        let _ = sqlx::query::<MySql>("DELETE FROM bgp_speaker_peer_bindings WHERE bgp_speaker_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await;
+        let _ = sqlx::query::<MySql>("DELETE FROM bgp_speaker_network_bindings WHERE bgp_speaker_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await;
         let res = sqlx::query::<MySql>("DELETE FROM bgp_speakers WHERE id = ?")
             .bind(id)
             .execute(&self.pool)
@@ -1179,6 +1379,145 @@ impl NeutronStore {
             return Err(DbError::NotFound(format!("BgpSpeaker {id}")));
         }
         Ok(())
+    }
+
+    // --- BGP Speaker Member Actions ---
+
+    pub async fn add_bgp_peer_to_speaker(
+        &self,
+        speaker_id: &str,
+        peer_id: &str,
+    ) -> Result<(), DbError> {
+        let _ = self.get_bgp_speaker(speaker_id).await?;
+        let _ = self.get_bgp_peer(peer_id).await?;
+        sqlx::query::<MySql>(
+            "INSERT IGNORE INTO bgp_speaker_peer_bindings (bgp_speaker_id, bgp_peer_id) VALUES (?, ?)",
+        )
+        .bind(speaker_id)
+        .bind(peer_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_conflict)?;
+        Ok(())
+    }
+
+    pub async fn remove_bgp_peer_from_speaker(
+        &self,
+        speaker_id: &str,
+        peer_id: &str,
+    ) -> Result<(), DbError> {
+        let _ = self.get_bgp_speaker(speaker_id).await?;
+        sqlx::query::<MySql>(
+            "DELETE FROM bgp_speaker_peer_bindings WHERE bgp_speaker_id = ? AND bgp_peer_id = ?",
+        )
+        .bind(speaker_id)
+        .bind(peer_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn add_gateway_network_to_speaker(
+        &self,
+        speaker_id: &str,
+        network_id: &str,
+    ) -> Result<(), DbError> {
+        let spk = self.get_bgp_speaker(speaker_id).await?;
+        let _ = self.get_network(network_id).await?;
+        let ip_ver = spk["ip_version"].as_i64().unwrap_or(4) as i32;
+        sqlx::query::<MySql>(
+            "INSERT IGNORE INTO bgp_speaker_network_bindings (bgp_speaker_id, network_id, ip_version)
+             VALUES (?, ?, ?)",
+        )
+        .bind(speaker_id)
+        .bind(network_id)
+        .bind(ip_ver)
+        .execute(&self.pool)
+        .await
+        .map_err(map_conflict)?;
+        Ok(())
+    }
+
+    pub async fn remove_gateway_network_from_speaker(
+        &self,
+        speaker_id: &str,
+        network_id: &str,
+    ) -> Result<(), DbError> {
+        let _ = self.get_bgp_speaker(speaker_id).await?;
+        sqlx::query::<MySql>(
+            "DELETE FROM bgp_speaker_network_bindings WHERE bgp_speaker_id = ? AND network_id = ?",
+        )
+        .bind(speaker_id)
+        .bind(network_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_bgp_speaker_advertised_routes(&self, speaker_id: &str) -> Result<Vec<Value>, DbError> {
+        let spk = self.get_bgp_speaker(speaker_id).await?;
+        let adv_fip = spk["advertise_floating_ip_host_routes"].as_bool().unwrap_or(true);
+        let adv_tenant = spk["advertise_tenant_networks"].as_bool().unwrap_or(true);
+        let net_ids: Vec<String> = spk["networks"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        if net_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut routes = Vec::new();
+        if adv_fip {
+            for fip in self.list_floatingips().await.unwrap_or_default() {
+                if net_ids.iter().any(|n| n == &fip.floating_network_id) {
+                    let prefix = if fip.floating_ip_address.contains(':') { 128 } else { 32 };
+                    routes.push(json!({
+                        "destination": format!("{}/{prefix}", fip.floating_ip_address),
+                        "next_hop": fip.fixed_ip_address.unwrap_or_else(|| fip.floating_ip_address.clone())
+                    }));
+                }
+            }
+        }
+        if adv_tenant {
+            let routers = self.list_routers().await.unwrap_or_default();
+            let subnets = self.list_subnets().await.unwrap_or_default();
+            for r in routers {
+                let gw_net = r
+                    .external_gateway_info
+                    .as_ref()
+                    .and_then(|g| g["network_id"].as_str());
+                let gw_ip = r
+                    .external_gateway_info
+                    .as_ref()
+                    .and_then(|g| g["external_fixed_ips"].as_array())
+                    .and_then(|arr| arr.first())
+                    .and_then(|x| x["ip_address"].as_str())
+                    .unwrap_or_default();
+                if let Some(gn) = gw_net {
+                    if net_ids.iter().any(|n| n == gn) && !gw_ip.is_empty() {
+                        let rp_rows = sqlx::query("SELECT port_id FROM routerports WHERE router_id = ?")
+                            .bind(&r.id)
+                            .fetch_all(&self.pool)
+                            .await
+                            .unwrap_or_default();
+                        for rp in rp_rows {
+                            if let Ok(pid) = rp.try_get::<String, _>("port_id") {
+                                if let Ok(port) = self.get_port(&pid).await {
+                                    for fip in &port.fixed_ips {
+                                        if let Some(sub) = subnets.iter().find(|s| s.id == fip.subnet_id) {
+                                            routes.push(json!({
+                                                "destination": sub.cidr,
+                                                "next_hop": gw_ip
+                                            }));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(routes)
     }
 
     pub async fn get_bgp_peer(&self, id: &str) -> Result<Value, DbError> {

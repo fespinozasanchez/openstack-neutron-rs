@@ -295,6 +295,140 @@ impl NeutronStore {
         Ok(())
     }
 
+    // --- DHCP & L3 Agent Scheduler Bindings ---
+
+    pub async fn list_network_dhcp_agent_ids(&self, network_id: &str) -> Result<Vec<String>, DbError> {
+        let rows = sqlx::query(
+            "SELECT dhcp_agent_id FROM networkdhcpagentbindings WHERE network_id = ?",
+        )
+        .bind(network_id)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| r.try_get::<String, _>("dhcp_agent_id").ok())
+            .collect())
+    }
+
+    pub async fn list_agent_dhcp_network_ids(&self, agent_id: &str) -> Result<Vec<String>, DbError> {
+        let rows = sqlx::query(
+            "SELECT network_id FROM networkdhcpagentbindings WHERE dhcp_agent_id = ?",
+        )
+        .bind(agent_id)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| r.try_get::<String, _>("network_id").ok())
+            .collect())
+    }
+
+    pub async fn add_network_to_dhcp_agent(
+        &self,
+        agent_id: &str,
+        network_id: &str,
+    ) -> Result<(), DbError> {
+        let _ = self.get_network(network_id).await?;
+        sqlx::query::<MySql>(
+            "INSERT IGNORE INTO networkdhcpagentbindings (network_id, dhcp_agent_id, binding_index)
+             VALUES (?, ?, 1)",
+        )
+        .bind(network_id)
+        .bind(agent_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_conflict)?;
+        Ok(())
+    }
+
+    pub async fn remove_network_from_dhcp_agent(
+        &self,
+        agent_id: &str,
+        network_id: &str,
+    ) -> Result<(), DbError> {
+        let res = sqlx::query::<MySql>(
+            "DELETE FROM networkdhcpagentbindings WHERE dhcp_agent_id = ? AND network_id = ?",
+        )
+        .bind(agent_id)
+        .bind(network_id)
+        .execute(&self.pool)
+        .await?;
+        if res.rows_affected() == 0 {
+            return Err(DbError::NotFound(format!(
+                "DHCP binding agent={agent_id} network={network_id}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub async fn list_router_l3_agent_ids(&self, router_id: &str) -> Result<Vec<String>, DbError> {
+        let rows = sqlx::query(
+            "SELECT l3_agent_id FROM routerl3agentbindings WHERE router_id = ?",
+        )
+        .bind(router_id)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| r.try_get::<String, _>("l3_agent_id").ok())
+            .collect())
+    }
+
+    pub async fn list_agent_l3_router_ids(&self, agent_id: &str) -> Result<Vec<String>, DbError> {
+        let rows = sqlx::query(
+            "SELECT router_id FROM routerl3agentbindings WHERE l3_agent_id = ?",
+        )
+        .bind(agent_id)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| r.try_get::<String, _>("router_id").ok())
+            .collect())
+    }
+
+    pub async fn add_router_to_l3_agent(
+        &self,
+        agent_id: &str,
+        router_id: &str,
+    ) -> Result<(), DbError> {
+        let _ = self.get_router(router_id).await?;
+        sqlx::query::<MySql>(
+            "INSERT IGNORE INTO routerl3agentbindings (router_id, l3_agent_id, binding_index)
+             VALUES (?, ?, 1)",
+        )
+        .bind(router_id)
+        .bind(agent_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_conflict)?;
+        Ok(())
+    }
+
+    pub async fn remove_router_from_l3_agent(
+        &self,
+        agent_id: &str,
+        router_id: &str,
+    ) -> Result<(), DbError> {
+        let res = sqlx::query::<MySql>(
+            "DELETE FROM routerl3agentbindings WHERE l3_agent_id = ? AND router_id = ?",
+        )
+        .bind(agent_id)
+        .bind(router_id)
+        .execute(&self.pool)
+        .await?;
+        if res.rows_affected() == 0 {
+            return Err(DbError::NotFound(format!(
+                "L3 binding agent={agent_id} router={router_id}"
+            )));
+        }
+        Ok(())
+    }
+
     // --- Flavors & Service Profiles ---
 
     pub async fn list_flavors(&self) -> Result<Vec<Value>, DbError> {

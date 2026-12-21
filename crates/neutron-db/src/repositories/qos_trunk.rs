@@ -398,6 +398,268 @@ impl NeutronStore {
         self.get_qos_dscp_rule(policy_id, rule_id).await
     }
 
+    // --- QoS Minimum Bandwidth Rules ---
+
+    pub async fn list_qos_minimum_bandwidth_rules(&self, policy_id: &str) -> Result<Vec<Value>, DbError> {
+        let rows = sqlx::query(
+            "SELECT id, min_kbps, direction FROM qos_minimum_bandwidth_rules WHERE qos_policy_id = ?",
+        )
+        .bind(policy_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(json!({
+                "id": r.try_get::<String, _>("id")?,
+                "min_kbps": r.try_get::<Option<i32>, _>("min_kbps")?,
+                "direction": r.try_get::<String, _>("direction")?
+            }));
+        }
+        Ok(out)
+    }
+
+    pub async fn get_qos_minimum_bandwidth_rule(
+        &self,
+        policy_id: &str,
+        rule_id: &str,
+    ) -> Result<Value, DbError> {
+        self.list_qos_minimum_bandwidth_rules(policy_id)
+            .await?
+            .into_iter()
+            .find(|r| r["id"].as_str() == Some(rule_id))
+            .ok_or_else(|| DbError::NotFound(format!("MinimumBandwidthRule {rule_id}")))
+    }
+
+    pub async fn create_qos_minimum_bandwidth_rule(
+        &self,
+        policy_id: &str,
+        min_kbps: i32,
+        direction: &str,
+    ) -> Result<Value, DbError> {
+        let id = Uuid::new_v4().to_string();
+        sqlx::query::<MySql>(
+            "INSERT INTO qos_minimum_bandwidth_rules (id, qos_policy_id, min_kbps, direction)
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(policy_id)
+        .bind(min_kbps)
+        .bind(direction)
+        .execute(&self.pool)
+        .await
+        .map_err(map_conflict)?;
+        Ok(json!({
+            "id": id,
+            "min_kbps": min_kbps,
+            "direction": direction
+        }))
+    }
+
+    pub async fn update_qos_minimum_bandwidth_rule(
+        &self,
+        policy_id: &str,
+        rule_id: &str,
+        min_kbps: Option<i32>,
+        direction: Option<&str>,
+    ) -> Result<Value, DbError> {
+        let cur = self.get_qos_minimum_bandwidth_rule(policy_id, rule_id).await?;
+        let mk = min_kbps.unwrap_or(cur["min_kbps"].as_i64().unwrap_or(0) as i32);
+        let dir = direction.unwrap_or(cur["direction"].as_str().unwrap_or("egress"));
+        sqlx::query::<MySql>(
+            "UPDATE qos_minimum_bandwidth_rules SET min_kbps = ?, direction = ? WHERE qos_policy_id = ? AND id = ?",
+        )
+        .bind(mk)
+        .bind(dir)
+        .bind(policy_id)
+        .bind(rule_id)
+        .execute(&self.pool)
+        .await?;
+        self.get_qos_minimum_bandwidth_rule(policy_id, rule_id).await
+    }
+
+    // --- QoS Minimum Packet Rate Rules ---
+
+    pub async fn list_qos_minimum_packet_rate_rules(&self, policy_id: &str) -> Result<Vec<Value>, DbError> {
+        let rows = sqlx::query(
+            "SELECT id, min_kpps, direction FROM qos_minimum_packet_rate_rules WHERE qos_policy_id = ?",
+        )
+        .bind(policy_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(json!({
+                "id": r.try_get::<String, _>("id")?,
+                "min_kpps": r.try_get::<Option<i32>, _>("min_kpps")?,
+                "direction": r.try_get::<String, _>("direction")?
+            }));
+        }
+        Ok(out)
+    }
+
+    pub async fn get_qos_minimum_packet_rate_rule(
+        &self,
+        policy_id: &str,
+        rule_id: &str,
+    ) -> Result<Value, DbError> {
+        self.list_qos_minimum_packet_rate_rules(policy_id)
+            .await?
+            .into_iter()
+            .find(|r| r["id"].as_str() == Some(rule_id))
+            .ok_or_else(|| DbError::NotFound(format!("MinimumPacketRateRule {rule_id}")))
+    }
+
+    pub async fn create_qos_minimum_packet_rate_rule(
+        &self,
+        policy_id: &str,
+        min_kpps: i32,
+        direction: &str,
+    ) -> Result<Value, DbError> {
+        let id = Uuid::new_v4().to_string();
+        sqlx::query::<MySql>(
+            "INSERT INTO qos_minimum_packet_rate_rules (id, qos_policy_id, min_kpps, direction)
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(policy_id)
+        .bind(min_kpps)
+        .bind(direction)
+        .execute(&self.pool)
+        .await
+        .map_err(map_conflict)?;
+        Ok(json!({
+            "id": id,
+            "min_kpps": min_kpps,
+            "direction": direction
+        }))
+    }
+
+    pub async fn update_qos_minimum_packet_rate_rule(
+        &self,
+        policy_id: &str,
+        rule_id: &str,
+        min_kpps: Option<i32>,
+        direction: Option<&str>,
+    ) -> Result<Value, DbError> {
+        let cur = self.get_qos_minimum_packet_rate_rule(policy_id, rule_id).await?;
+        let mk = min_kpps.unwrap_or(cur["min_kpps"].as_i64().unwrap_or(0) as i32);
+        let dir = direction.unwrap_or(cur["direction"].as_str().unwrap_or("egress"));
+        sqlx::query::<MySql>(
+            "UPDATE qos_minimum_packet_rate_rules SET min_kpps = ?, direction = ? WHERE qos_policy_id = ? AND id = ?",
+        )
+        .bind(mk)
+        .bind(dir)
+        .bind(policy_id)
+        .bind(rule_id)
+        .execute(&self.pool)
+        .await?;
+        self.get_qos_minimum_packet_rate_rule(policy_id, rule_id).await
+    }
+
+    // --- QoS Packet Rate Limit Rules ---
+
+    pub async fn list_qos_packet_rate_limit_rules(&self, policy_id: &str) -> Result<Vec<Value>, DbError> {
+        let rows = sqlx::query(
+            "SELECT id, max_kpps, max_burst_kpps, direction FROM qos_packet_rate_limit_rules WHERE qos_policy_id = ?",
+        )
+        .bind(policy_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(json!({
+                "id": r.try_get::<String, _>("id")?,
+                "max_kpps": r.try_get::<Option<i32>, _>("max_kpps")?,
+                "max_burst_kpps": r.try_get::<Option<i32>, _>("max_burst_kpps")?,
+                "direction": r.try_get::<String, _>("direction")?
+            }));
+        }
+        Ok(out)
+    }
+
+    pub async fn get_qos_packet_rate_limit_rule(
+        &self,
+        policy_id: &str,
+        rule_id: &str,
+    ) -> Result<Value, DbError> {
+        self.list_qos_packet_rate_limit_rules(policy_id)
+            .await?
+            .into_iter()
+            .find(|r| r["id"].as_str() == Some(rule_id))
+            .ok_or_else(|| DbError::NotFound(format!("PacketRateLimitRule {rule_id}")))
+    }
+
+    pub async fn create_qos_packet_rate_limit_rule(
+        &self,
+        policy_id: &str,
+        max_kpps: i32,
+        max_burst_kpps: i32,
+        direction: &str,
+    ) -> Result<Value, DbError> {
+        let id = Uuid::new_v4().to_string();
+        sqlx::query::<MySql>(
+            "INSERT INTO qos_packet_rate_limit_rules (id, qos_policy_id, max_kpps, max_burst_kpps, direction)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(policy_id)
+        .bind(max_kpps)
+        .bind(max_burst_kpps)
+        .bind(direction)
+        .execute(&self.pool)
+        .await
+        .map_err(map_conflict)?;
+        Ok(json!({
+            "id": id,
+            "max_kpps": max_kpps,
+            "max_burst_kpps": max_burst_kpps,
+            "direction": direction
+        }))
+    }
+
+    pub async fn update_qos_packet_rate_limit_rule(
+        &self,
+        policy_id: &str,
+        rule_id: &str,
+        max_kpps: Option<i32>,
+        max_burst_kpps: Option<i32>,
+        direction: Option<&str>,
+    ) -> Result<Value, DbError> {
+        let cur = self.get_qos_packet_rate_limit_rule(policy_id, rule_id).await?;
+        let mk = max_kpps.unwrap_or(cur["max_kpps"].as_i64().unwrap_or(0) as i32);
+        let mb = max_burst_kpps.unwrap_or(cur["max_burst_kpps"].as_i64().unwrap_or(0) as i32);
+        let dir = direction.unwrap_or(cur["direction"].as_str().unwrap_or("egress"));
+        sqlx::query::<MySql>(
+            "UPDATE qos_packet_rate_limit_rules SET max_kpps = ?, max_burst_kpps = ?, direction = ? WHERE qos_policy_id = ? AND id = ?",
+        )
+        .bind(mk)
+        .bind(mb)
+        .bind(dir)
+        .bind(policy_id)
+        .bind(rule_id)
+        .execute(&self.pool)
+        .await?;
+        self.get_qos_packet_rate_limit_rule(policy_id, rule_id).await
+    }
+
+    /// Resolve parent `qos_policy_id` for a rule by ID (used by `qos-rules-alias` endpoints).
+    pub async fn find_qos_rule_policy_id(&self, table: &str, rule_id: &str) -> Result<String, DbError> {
+        let tbl = match table {
+            "bandwidth_limit_rules" => "qos_bandwidth_limit_rules",
+            "dscp_marking_rules" => "qos_dscp_marking_rules",
+            "minimum_bandwidth_rules" => "qos_minimum_bandwidth_rules",
+            "minimum_packet_rate_rules" => "qos_minimum_packet_rate_rules",
+            "packet_rate_limit_rules" => "qos_packet_rate_limit_rules",
+            _ => return Err(DbError::BadRequest(format!("Unknown QoS rule table {table}"))),
+        };
+        let sql = format!("SELECT qos_policy_id FROM {tbl} WHERE id = ?");
+        let row: Option<String> = sqlx::query_scalar(&sql)
+            .bind(rule_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        row.ok_or_else(|| DbError::NotFound(format!("QoS rule {rule_id}")))
+    }
+
     pub async fn delete_qos_rule(&self, table: &str, policy_id: &str, rule_id: &str) -> Result<(), DbError> {
         let tbl = match table {
             "bandwidth_limit_rules" => "qos_bandwidth_limit_rules",

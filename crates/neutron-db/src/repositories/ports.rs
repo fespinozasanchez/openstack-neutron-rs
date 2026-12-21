@@ -500,4 +500,113 @@ impl NeutronStore {
         self.delete_standard_attr(cur.standard_attr_id).await?;
         Ok(cur)
     }
+
+    // --- Extended Port Bindings (binding-extended) ---
+
+    pub async fn list_port_bindings(&self, port_id: &str) -> Result<Vec<Value>, DbError> {
+        let _ = self.get_port(port_id).await?;
+        let rows = sqlx::query(
+            "SELECT host, vif_type, vnic_type, profile, vif_details, status
+             FROM ml2_port_bindings WHERE port_id = ?",
+        )
+        .bind(port_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let prof_str: Option<String> = r.try_get("profile")?;
+            let vif_str: Option<String> = r.try_get("vif_details")?;
+            out.push(json!({
+                "host": r.try_get::<String, _>("host")?,
+                "vif_type": r.try_get::<Option<String>, _>("vif_type")?.unwrap_or_else(|| "unbound".into()),
+                "vnic_type": r.try_get::<Option<String>, _>("vnic_type")?.unwrap_or_else(|| "normal".into()),
+                "profile": prof_str.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok()).unwrap_or_else(|| json!({})),
+                "vif_details": vif_str.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok()).unwrap_or_else(|| json!({})),
+                "status": r.try_get::<Option<String>, _>("status")?.unwrap_or_else(|| "ACTIVE".into())
+            }));
+        }
+        Ok(out)
+    }
+
+    pub async fn get_port_binding(&self, port_id: &str, host: &str) -> Result<Value, DbError> {
+        self.list_port_bindings(port_id)
+            .await?
+            .into_iter()
+            .find(|b| b["host"].as_str() == Some(host))
+            .ok_or_else(|| DbError::NotFound(format!("PortBinding {port_id}/{host}")))
+    }
+
+    pub async fn create_port_binding(
+        &self,
+        port_id: &str,
+        host: &str,
+        vnic_type: &str,
+        profile: &Value,
+    ) -> Result<Value, DbError> {
+        let _ = self.get_port(port_id).await?;
+        let (vif_type, vif_details) = if !host.is_empty() {
+            (
+                "ovs",
+                json!({
+                    "port_filter": true,
+                    "connectivity": "l2",
+                    "bridge_name": "br-int",
+                    "datapath_type": "system"
+                }),
+            )
+        } else {
+            ("unbound", json!({}))
+        };
+        let prof_str = profile.to_string();
+        sqlx::query::<MySql>(
+            "INSERT INTO ml2_port_bindings (port_id, host, vif_type, vnic_type, profile, vif_details, status)
+             VALUES (?, ?, ?, ?, ?, ?, 'INACTIVE')",
+        )
+        .bind(port_id)
+        .bind(host)
+        .bind(vif_type)
+        .bind(vnic_type)
+        .bind(&prof_str)
+        .bind(vif_details.to_string())
+        .execute(&self.pool)
+        .await
+        .map_err(map_conflict)?;
+        self.get_port_binding(port_id, host).await
+    }
+
+    pub async fn delete_port_binding(&self, port_id: &str, host: &str) -> Result<(), DbError> {
+        let _ = self.get_port(port_id).await?;
+        let res = sqlx::query::<MySql>(
+            "DELETE FROM ml2_port_bindings WHERE port_id = ? AND host = ?",
+        )
+        .bind(port_id)
+        .bind(host)
+        .execute(&self.pool)
+        .await?;
+        if res.rows_affected() == 0 {
+            return Err(DbError::NotFound(format!("PortBinding {port_id}/{host}")));
+        }
+        Ok(())
+    }
+
+    pub async fn activate_port_binding(&self, port_id: &str, host: &str) -> Result<Value, DbError> {
+        let port = self.get_port(port_id).await?;
+        let _ = self.get_port_binding(port_id, host).await?;
+        sqlx::query::<MySql>(
+            "UPDATE ml2_port_bindings SET status = 'INACTIVE' WHERE port_id = ? AND host != ?",
+        )
+        .bind(port_id)
+        .bind(host)
+        .execute(&self.pool)
+        .await?;
+        sqlx::query::<MySql>(
+            "UPDATE ml2_port_bindings SET status = 'ACTIVE' WHERE port_id = ? AND host = ?",
+        )
+        .bind(port_id)
+        .bind(host)
+        .execute(&self.pool)
+        .await?;
+        self.bump_standard_attr(port.standard_attr_id, None).await?;
+        self.get_port_binding(port_id, host).await
+    }
 }

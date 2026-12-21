@@ -466,6 +466,80 @@ impl NeutronStore {
         Ok(())
     }
 
+    pub async fn add_subnetpool_prefixes(
+        &self,
+        id: &str,
+        prefixes: &[String],
+    ) -> Result<SubnetPoolRecord, DbError> {
+        let cur = self.get_subnetpool(id).await?;
+        for p in prefixes {
+            if !cur.prefixes.iter().any(|existing| existing == p) {
+                sqlx::query::<MySql>(
+                    "INSERT IGNORE INTO subnetpoolprefixes (cidr, subnetpool_id) VALUES (?, ?)",
+                )
+                .bind(p)
+                .bind(id)
+                .execute(&self.pool)
+                .await
+                .map_err(map_conflict)?;
+            }
+        }
+        self.bump_standard_attr(cur.standard_attr_id, None).await?;
+        self.get_subnetpool(id).await
+    }
+
+    pub async fn remove_subnetpool_prefixes(
+        &self,
+        id: &str,
+        prefixes: &[String],
+    ) -> Result<SubnetPoolRecord, DbError> {
+        let cur = self.get_subnetpool(id).await?;
+        for p in prefixes {
+            sqlx::query::<MySql>(
+                "DELETE FROM subnetpoolprefixes WHERE subnetpool_id = ? AND cidr = ?",
+            )
+            .bind(id)
+            .bind(p)
+            .execute(&self.pool)
+            .await?;
+        }
+        self.bump_standard_attr(cur.standard_attr_id, None).await?;
+        self.get_subnetpool(id).await
+    }
+
+    pub async fn onboard_network_subnets(
+        &self,
+        subnetpool_id: &str,
+        network_id: &str,
+    ) -> Result<Vec<(String, String)>, DbError> {
+        let sp = self.get_subnetpool(subnetpool_id).await?;
+        let _ = self.get_network(network_id).await?;
+        let subnets = self.list_subnets().await?;
+        let mut onboarded = Vec::new();
+        for s in subnets
+            .into_iter()
+            .filter(|s| s.network_id == network_id && s.ip_version == sp.ip_version && s.subnetpool_id.is_none())
+        {
+            sqlx::query::<MySql>(
+                "INSERT IGNORE INTO subnetpoolprefixes (cidr, subnetpool_id) VALUES (?, ?)",
+            )
+            .bind(&s.cidr)
+            .bind(subnetpool_id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_conflict)?;
+            sqlx::query::<MySql>("UPDATE subnets SET subnetpool_id = ? WHERE id = ?")
+                .bind(subnetpool_id)
+                .bind(&s.id)
+                .execute(&self.pool)
+                .await?;
+            self.bump_standard_attr(s.standard_attr_id, None).await?;
+            onboarded.push((s.id, s.cidr));
+        }
+        self.bump_standard_attr(sp.standard_attr_id, None).await?;
+        Ok(onboarded)
+    }
+
     // --- Address Scopes ---
 
     pub async fn list_address_scopes(&self) -> Result<Vec<AddressScopeRecord>, DbError> {
