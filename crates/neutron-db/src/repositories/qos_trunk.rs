@@ -1,0 +1,415 @@
+use crate::{
+    error::{DbError, map_conflict},
+    models::{QosPolicyRecord, SubPortRecord, TrunkRecord},
+    store::NeutronStore,
+};
+use serde_json::{Value, json};
+use sqlx::{MySql, Row};
+use std::collections::{HashMap, HashSet};
+use uuid::Uuid;
+
+impl NeutronStore {
+    // --- QoS Policies & All 5 Rule Types ---
+
+    pub async fn list_qos_policies(&self) -> Result<Vec<QosPolicyRecord>, DbError> {
+        let rows = sqlx::query(
+            "SELECT qp.id, qp.name, qp.project_id, qp.standard_attr_id,
+                    sa.revision_number, sa.description, sa.created_at, sa.updated_at,
+                    qpd.qos_policy_id AS is_def
+             FROM qos_policies qp
+             JOIN standardattributes sa ON sa.id = qp.standard_attr_id
+             LEFT JOIN qos_policies_default qpd ON qpd.qos_policy_id = qp.id
+             ORDER BY sa.created_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        let shared_rows = sqlx::query(
+            "SELECT DISTINCT object_id FROM qospolicyrbacs WHERE action = 'access_as_shared' AND target_project = '*'",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+        let mut shared_set: HashSet<String> = HashSet::new();
+        for r in shared_rows {
+            if let Ok(id) = r.try_get::<String, _>("object_id") {
+                shared_set.insert(id);
+            }
+        }
+
+        let mut rules_by_pol: HashMap<String, Vec<Value>> = HashMap::new();
+        for r in sqlx::query("SELECT id, qos_policy_id, max_kbps, max_burst_kbps, direction FROM qos_bandwidth_limit_rules")
+            .fetch_all(&self.pool)
+            .await
+            .unwrap_or_default()
+        {
+            let pid: String = r.try_get("qos_policy_id")?;
+            rules_by_pol.entry(pid).or_default().push(json!({
+                "id": r.try_get::<String, _>("id")?,
+                "type": "bandwidth_limit",
+                "max_kbps": r.try_get::<Option<i32>, _>("max_kbps")?,
+                "max_burst_kbps": r.try_get::<Option<i32>, _>("max_burst_kbps")?,
+                "direction": r.try_get::<String, _>("direction")?
+            }));
+        }
+        for r in sqlx::query("SELECT id, qos_policy_id, dscp_mark FROM qos_dscp_marking_rules")
+            .fetch_all(&self.pool)
+            .await
+            .unwrap_or_default()
+        {
+            let pid: String = r.try_get("qos_policy_id")?;
+            rules_by_pol.entry(pid).or_default().push(json!({
+                "id": r.try_get::<String, _>("id")?,
+                "type": "dscp_marking",
+                "dscp_mark": r.try_get::<Option<i32>, _>("dscp_mark")?
+            }));
+        }
+        for r in sqlx::query("SELECT id, qos_policy_id, min_kbps, direction FROM qos_minimum_bandwidth_rules")
+            .fetch_all(&self.pool)
+            .await
+            .unwrap_or_default()
+        {
+            let pid: String = r.try_get("qos_policy_id")?;
+            rules_by_pol.entry(pid).or_default().push(json!({
+                "id": r.try_get::<String, _>("id")?,
+                "type": "minimum_bandwidth",
+                "min_kbps": r.try_get::<Option<i32>, _>("min_kbps")?,
+                "direction": r.try_get::<String, _>("direction")?
+            }));
+        }
+        for r in sqlx::query("SELECT id, qos_policy_id, min_kpps, direction FROM qos_minimum_packet_rate_rules")
+            .fetch_all(&self.pool)
+            .await
+            .unwrap_or_default()
+        {
+            let pid: String = r.try_get("qos_policy_id")?;
+            rules_by_pol.entry(pid).or_default().push(json!({
+                "id": r.try_get::<String, _>("id")?,
+                "type": "minimum_packet_rate",
+                "min_kpps": r.try_get::<Option<i32>, _>("min_kpps")?,
+                "direction": r.try_get::<String, _>("direction")?
+            }));
+        }
+        for r in sqlx::query("SELECT id, qos_policy_id, max_kpps, max_burst_kpps, direction FROM qos_packet_rate_limit_rules")
+            .fetch_all(&self.pool)
+            .await
+            .unwrap_or_default()
+        {
+            let pid: String = r.try_get("qos_policy_id")?;
+            rules_by_pol.entry(pid).or_default().push(json!({
+                "id": r.try_get::<String, _>("id")?,
+                "type": "packet_rate_limit",
+                "max_kpps": r.try_get::<Option<i32>, _>("max_kpps")?,
+                "max_burst_kpps": r.try_get::<Option<i32>, _>("max_burst_kpps")?,
+                "direction": r.try_get::<String, _>("direction")?
+            }));
+        }
+
+        let tags_map = self.load_tags_map().await.unwrap_or_default();
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let id: String = r.try_get("id")?;
+            let std_id: i64 = r.try_get("standard_attr_id")?;
+            out.push(QosPolicyRecord {
+                id: id.clone(),
+                project_id: r.try_get::<Option<String>, _>("project_id")?.unwrap_or_default(),
+                name: r.try_get::<Option<String>, _>("name")?.unwrap_or_default(),
+                shared: shared_set.contains(&id),
+                is_default: r.try_get::<Option<String>, _>("is_def")?.is_some(),
+                rules: rules_by_pol.remove(&id).unwrap_or_default(),
+                standard_attr_id: std_id,
+                revision_number: r.try_get::<Option<i64>, _>("revision_number")?.unwrap_or(0),
+                description: r.try_get::<Option<String>, _>("description")?.unwrap_or_default(),
+                created_at: r.try_get("created_at")?,
+                updated_at: r.try_get("updated_at")?,
+                tags: tags_map.get(&std_id).cloned().unwrap_or_default(),
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn create_qos_policy(
+        &self,
+        project_id: &str,
+        name: &str,
+        description: &str,
+        shared: bool,
+    ) -> Result<QosPolicyRecord, DbError> {
+        let id = Uuid::new_v4().to_string();
+        let std_id = self.create_standard_attr("qos_policies", description).await?;
+        sqlx::query::<MySql>(
+            "INSERT INTO qos_policies (id, name, project_id, standard_attr_id) VALUES (?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(name)
+        .bind(project_id)
+        .bind(std_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_conflict)?;
+        if shared {
+            let _ = sqlx::query::<MySql>(
+                "INSERT INTO qospolicyrbacs (id, object_id, project_id, target_project, action)
+                 VALUES (?, ?, ?, '*', 'access_as_shared')",
+            )
+            .bind(Uuid::new_v4().to_string())
+            .bind(&id)
+            .bind(project_id)
+            .execute(&self.pool)
+            .await;
+        }
+        self.list_qos_policies()
+            .await?
+            .into_iter()
+            .find(|p| p.id == id)
+            .ok_or_else(|| DbError::NotFound(format!("QosPolicy {id}")))
+    }
+
+    pub async fn delete_qos_policy(&self, id: &str) -> Result<(), DbError> {
+        let cur = self
+            .list_qos_policies()
+            .await?
+            .into_iter()
+            .find(|p| p.id == id)
+            .ok_or_else(|| DbError::NotFound(format!("QosPolicy {id}")))?;
+        for tbl in [
+            "qos_bandwidth_limit_rules",
+            "qos_dscp_marking_rules",
+            "qos_minimum_bandwidth_rules",
+            "qos_minimum_packet_rate_rules",
+            "qos_packet_rate_limit_rules",
+        ] {
+            let _ = sqlx::query::<MySql>(&format!("DELETE FROM {tbl} WHERE qos_policy_id = ?"))
+                .bind(id)
+                .execute(&self.pool)
+                .await;
+        }
+        let _ = sqlx::query::<MySql>("DELETE FROM qospolicyrbacs WHERE object_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await;
+        sqlx::query::<MySql>("DELETE FROM qos_policies WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        self.delete_standard_attr(cur.standard_attr_id).await?;
+        Ok(())
+    }
+
+    pub async fn create_qos_bandwidth_rule(
+        &self,
+        policy_id: &str,
+        max_kbps: i32,
+        max_burst_kbps: i32,
+        direction: &str,
+    ) -> Result<Value, DbError> {
+        let id = Uuid::new_v4().to_string();
+        sqlx::query::<MySql>(
+            "INSERT INTO qos_bandwidth_limit_rules (id, qos_policy_id, max_kbps, max_burst_kbps, direction)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(policy_id)
+        .bind(max_kbps)
+        .bind(max_burst_kbps)
+        .bind(direction)
+        .execute(&self.pool)
+        .await
+        .map_err(map_conflict)?;
+        Ok(json!({
+            "id": id,
+            "max_kbps": max_kbps,
+            "max_burst_kbps": max_burst_kbps,
+            "direction": direction
+        }))
+    }
+
+    pub async fn create_qos_dscp_rule(&self, policy_id: &str, dscp_mark: i32) -> Result<Value, DbError> {
+        let id = Uuid::new_v4().to_string();
+        sqlx::query::<MySql>(
+            "INSERT INTO qos_dscp_marking_rules (id, qos_policy_id, dscp_mark) VALUES (?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(policy_id)
+        .bind(dscp_mark)
+        .execute(&self.pool)
+        .await
+        .map_err(map_conflict)?;
+        Ok(json!({ "id": id, "dscp_mark": dscp_mark }))
+    }
+
+    pub async fn delete_qos_rule(&self, table: &str, policy_id: &str, rule_id: &str) -> Result<(), DbError> {
+        let tbl = match table {
+            "bandwidth_limit_rules" => "qos_bandwidth_limit_rules",
+            "dscp_marking_rules" => "qos_dscp_marking_rules",
+            "minimum_bandwidth_rules" => "qos_minimum_bandwidth_rules",
+            "minimum_packet_rate_rules" => "qos_minimum_packet_rate_rules",
+            "packet_rate_limit_rules" => "qos_packet_rate_limit_rules",
+            _ => return Err(DbError::BadRequest(format!("Unknown QoS rule table {table}"))),
+        };
+        let res = sqlx::query::<MySql>(&format!(
+            "DELETE FROM {tbl} WHERE qos_policy_id = ? AND id = ?"
+        ))
+        .bind(policy_id)
+        .bind(rule_id)
+        .execute(&self.pool)
+        .await?;
+        if res.rows_affected() == 0 {
+            return Err(DbError::NotFound(format!("QoS rule {rule_id}")));
+        }
+        Ok(())
+    }
+
+    // --- Trunks & Subports ---
+
+    pub async fn list_trunks(&self) -> Result<Vec<TrunkRecord>, DbError> {
+        let rows = sqlx::query(
+            "SELECT t.id, t.project_id, t.name, t.port_id, t.status, t.admin_state_up, t.standard_attr_id,
+                    sa.revision_number, sa.description, sa.created_at, sa.updated_at
+             FROM trunks t
+             JOIN standardattributes sa ON sa.id = t.standard_attr_id
+             ORDER BY sa.created_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let sp_rows = sqlx::query("SELECT trunk_id, port_id, segmentation_type, segmentation_id FROM subports")
+            .fetch_all(&self.pool)
+            .await
+            .unwrap_or_default();
+        let mut sp_by_trunk: HashMap<String, Vec<SubPortRecord>> = HashMap::new();
+        for r in sp_rows {
+            let tid: String = r.try_get("trunk_id")?;
+            sp_by_trunk.entry(tid).or_default().push(SubPortRecord {
+                port_id: r.try_get("port_id")?,
+                segmentation_type: r.try_get("segmentation_type")?,
+                segmentation_id: r.try_get("segmentation_id")?,
+            });
+        }
+        let tags_map = self.load_tags_map().await.unwrap_or_default();
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let id: String = r.try_get("id")?;
+            let std_id: i64 = r.try_get("standard_attr_id")?;
+            out.push(TrunkRecord {
+                id: id.clone(),
+                project_id: r.try_get::<Option<String>, _>("project_id")?.unwrap_or_default(),
+                name: r.try_get::<Option<String>, _>("name")?.unwrap_or_default(),
+                port_id: r.try_get("port_id")?,
+                status: r.try_get::<Option<String>, _>("status")?.unwrap_or_else(|| "ACTIVE".into()),
+                admin_state_up: r.try_get::<Option<i8>, _>("admin_state_up")?.unwrap_or(1) != 0,
+                sub_ports: sp_by_trunk.remove(&id).unwrap_or_default(),
+                standard_attr_id: std_id,
+                revision_number: r.try_get::<Option<i64>, _>("revision_number")?.unwrap_or(0),
+                description: r.try_get::<Option<String>, _>("description")?.unwrap_or_default(),
+                created_at: r.try_get("created_at")?,
+                updated_at: r.try_get("updated_at")?,
+                tags: tags_map.get(&std_id).cloned().unwrap_or_default(),
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn create_trunk(
+        &self,
+        project_id: &str,
+        name: &str,
+        description: &str,
+        port_id: &str,
+        admin_state_up: bool,
+        sub_ports: &[SubPortRecord],
+    ) -> Result<TrunkRecord, DbError> {
+        let _ = self.get_port(port_id).await?;
+        let id = Uuid::new_v4().to_string();
+        let std_id = self.create_standard_attr("trunks", description).await?;
+        sqlx::query::<MySql>(
+            "INSERT INTO trunks (admin_state_up, project_id, id, name, port_id, status, standard_attr_id)
+             VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?)",
+        )
+        .bind(if admin_state_up { 1i8 } else { 0i8 })
+        .bind(project_id)
+        .bind(&id)
+        .bind(name)
+        .bind(port_id)
+        .bind(std_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_conflict)?;
+
+        for sp in sub_ports {
+            sqlx::query::<MySql>(
+                "INSERT INTO subports (port_id, trunk_id, segmentation_type, segmentation_id) VALUES (?, ?, ?, ?)",
+            )
+            .bind(&sp.port_id)
+            .bind(&id)
+            .bind(&sp.segmentation_type)
+            .bind(sp.segmentation_id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_conflict)?;
+        }
+        self.list_trunks()
+            .await?
+            .into_iter()
+            .find(|t| t.id == id)
+            .ok_or_else(|| DbError::NotFound(format!("Trunk {id}")))
+    }
+
+    pub async fn mutate_trunk_subports(
+        &self,
+        trunk_id: &str,
+        sub_ports: &[SubPortRecord],
+        add: bool,
+    ) -> Result<TrunkRecord, DbError> {
+        let cur = self
+            .list_trunks()
+            .await?
+            .into_iter()
+            .find(|t| t.id == trunk_id)
+            .ok_or_else(|| DbError::NotFound(format!("Trunk {trunk_id}")))?;
+        for sp in sub_ports {
+            if add {
+                sqlx::query::<MySql>(
+                    "INSERT INTO subports (port_id, trunk_id, segmentation_type, segmentation_id) VALUES (?, ?, ?, ?)",
+                )
+                .bind(&sp.port_id)
+                .bind(trunk_id)
+                .bind(&sp.segmentation_type)
+                .bind(sp.segmentation_id)
+                .execute(&self.pool)
+                .await
+                .map_err(map_conflict)?;
+            } else {
+                sqlx::query::<MySql>("DELETE FROM subports WHERE trunk_id = ? AND port_id = ?")
+                    .bind(trunk_id)
+                    .bind(&sp.port_id)
+                    .execute(&self.pool)
+                    .await?;
+            }
+        }
+        self.bump_standard_attr(cur.standard_attr_id, None).await?;
+        self.list_trunks()
+            .await?
+            .into_iter()
+            .find(|t| t.id == trunk_id)
+            .ok_or_else(|| DbError::NotFound(format!("Trunk {trunk_id}")))
+    }
+
+    pub async fn delete_trunk(&self, id: &str) -> Result<(), DbError> {
+        let cur = self
+            .list_trunks()
+            .await?
+            .into_iter()
+            .find(|t| t.id == id)
+            .ok_or_else(|| DbError::NotFound(format!("Trunk {id}")))?;
+        let _ = sqlx::query::<MySql>("DELETE FROM subports WHERE trunk_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await;
+        sqlx::query::<MySql>("DELETE FROM trunks WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        self.delete_standard_attr(cur.standard_attr_id).await?;
+        Ok(())
+    }
+}

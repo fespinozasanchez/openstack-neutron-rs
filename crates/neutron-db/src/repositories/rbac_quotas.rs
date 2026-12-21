@@ -1,0 +1,281 @@
+use crate::{
+    error::{DbError, map_conflict},
+    models::{AgentRecord, RbacPolicyRecord},
+    store::NeutronStore,
+};
+use chrono::Utc;
+use serde_json::{Value, json};
+use sqlx::{MySql, Row};
+use std::collections::HashMap;
+use uuid::Uuid;
+
+const RBAC_TABLES: [(&str, &str); 6] = [
+    ("network", "networkrbacs"),
+    ("security_group", "securitygrouprbacs"),
+    ("qos_policy", "qospolicyrbacs"),
+    ("address_scope", "addressscoperbacs"),
+    ("subnetpool", "subnetpoolrbacs"),
+    ("address_group", "addressgrouprbacs"),
+];
+
+impl NeutronStore {
+    // --- RBAC Policies (all 6 Neutron RBAC tables) ---
+
+    pub async fn list_rbac_policies(&self) -> Result<Vec<RbacPolicyRecord>, DbError> {
+        let mut out = Vec::new();
+        for (obj_type, tbl) in RBAC_TABLES {
+            let sql = format!(
+                "SELECT id, object_id, project_id, target_project, action FROM {tbl}"
+            );
+            if let Ok(rows) = sqlx::query(&sql).fetch_all(&self.pool).await {
+                for r in rows {
+                    out.push(RbacPolicyRecord {
+                        id: r.try_get("id")?,
+                        object_id: r.try_get("object_id")?,
+                        project_id: r.try_get::<Option<String>, _>("project_id")?.unwrap_or_default(),
+                        target_tenant: r.try_get("target_project")?,
+                        action: r.try_get("action")?,
+                        object_type: obj_type.to_string(),
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn create_rbac_policy(
+        &self,
+        project_id: &str,
+        object_type: &str,
+        object_id: &str,
+        action: &str,
+        target_tenant: &str,
+    ) -> Result<RbacPolicyRecord, DbError> {
+        let tbl = RBAC_TABLES
+            .iter()
+            .find(|(t, _)| *t == object_type)
+            .map(|(_, tbl)| *tbl)
+            .ok_or_else(|| DbError::BadRequest(format!("Unsupported RBAC object_type: {object_type}")))?;
+        let id = Uuid::new_v4().to_string();
+        let sql = format!(
+            "INSERT INTO {tbl} (id, object_id, project_id, target_project, action) VALUES (?, ?, ?, ?, ?)"
+        );
+        sqlx::query::<MySql>(&sql)
+            .bind(&id)
+            .bind(object_id)
+            .bind(project_id)
+            .bind(target_tenant)
+            .bind(action)
+            .execute(&self.pool)
+            .await
+            .map_err(map_conflict)?;
+        Ok(RbacPolicyRecord {
+            id,
+            project_id: project_id.to_string(),
+            object_type: object_type.to_string(),
+            object_id: object_id.to_string(),
+            action: action.to_string(),
+            target_tenant: target_tenant.to_string(),
+        })
+    }
+
+    pub async fn delete_rbac_policy(&self, id: &str) -> Result<(), DbError> {
+        for (_, tbl) in RBAC_TABLES {
+            let sql = format!("DELETE FROM {tbl} WHERE id = ?");
+            if let Ok(res) = sqlx::query::<MySql>(&sql).bind(id).execute(&self.pool).await {
+                if res.rows_affected() > 0 {
+                    return Ok(());
+                }
+            }
+        }
+        Err(DbError::NotFound(format!("RBAC policy {id}")))
+    }
+
+    // --- Quotas & Quota Usage ---
+
+    pub async fn get_project_quotas(&self, project_id: &str) -> Result<HashMap<String, i32>, DbError> {
+        let rows = sqlx::query("SELECT resource, `limit` FROM quotas WHERE project_id = ?")
+            .bind(project_id)
+            .fetch_all(&self.pool)
+            .await?;
+        let mut map = HashMap::new();
+        for r in rows {
+            map.insert(r.try_get("resource")?, r.try_get("limit")?);
+        }
+        Ok(map)
+    }
+
+    pub async fn list_all_quotas(&self) -> Result<HashMap<String, HashMap<String, i32>>, DbError> {
+        let rows = sqlx::query("SELECT project_id, resource, `limit` FROM quotas")
+            .fetch_all(&self.pool)
+            .await?;
+        let mut out: HashMap<String, HashMap<String, i32>> = HashMap::new();
+        for r in rows {
+            let pid: String = r.try_get("project_id")?;
+            out.entry(pid)
+                .or_default()
+                .insert(r.try_get("resource")?, r.try_get("limit")?);
+        }
+        Ok(out)
+    }
+
+    pub async fn update_project_quotas(
+        &self,
+        project_id: &str,
+        updates: &HashMap<String, i32>,
+    ) -> Result<HashMap<String, i32>, DbError> {
+        for (res_name, limit_val) in updates {
+            let exists: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM quotas WHERE project_id = ? AND resource = ?",
+            )
+            .bind(project_id)
+            .bind(res_name)
+            .fetch_one(&self.pool)
+            .await?;
+            if exists > 0 {
+                sqlx::query::<MySql>(
+                    "UPDATE quotas SET `limit` = ? WHERE project_id = ? AND resource = ?",
+                )
+                .bind(limit_val)
+                .bind(project_id)
+                .bind(res_name)
+                .execute(&self.pool)
+                .await?;
+            } else {
+                sqlx::query::<MySql>(
+                    "INSERT INTO quotas (id, project_id, resource, `limit`) VALUES (?, ?, ?, ?)",
+                )
+                .bind(Uuid::new_v4().to_string())
+                .bind(project_id)
+                .bind(res_name)
+                .bind(limit_val)
+                .execute(&self.pool)
+                .await?;
+            }
+        }
+        self.get_project_quotas(project_id).await
+    }
+
+    pub async fn delete_project_quotas(&self, project_id: &str) -> Result<(), DbError> {
+        sqlx::query::<MySql>("DELETE FROM quotas WHERE project_id = ?")
+            .bind(project_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn get_project_usage(&self, project_id: &str) -> Result<HashMap<String, i64>, DbError> {
+        let mut map = HashMap::new();
+        for (key, tbl) in [
+            ("network", "networks"),
+            ("subnet", "subnets"),
+            ("subnetpool", "subnetpools"),
+            ("port", "ports"),
+            ("router", "routers"),
+            ("floatingip", "floatingips"),
+            ("security_group", "securitygroups"),
+            ("security_group_rule", "securitygrouprules"),
+            ("rbac_policy", "networkrbacs"),
+            ("trunk", "trunks"),
+        ] {
+            let sql = format!("SELECT COUNT(*) FROM {tbl} WHERE project_id = ?");
+            let cnt: i64 = sqlx::query_scalar(&sql)
+                .bind(project_id)
+                .fetch_one(&self.pool)
+                .await
+                .unwrap_or(0);
+            map.insert(key.to_string(), cnt);
+        }
+        Ok(map)
+    }
+
+    // --- DB Agents (VPN Agent, etc.) ---
+
+    pub async fn list_db_agents(&self) -> Result<Vec<AgentRecord>, DbError> {
+        let rows = sqlx::query(
+            "SELECT id, agent_type, `binary`, topic, host, admin_state_up, created_at, started_at,
+                    heartbeat_timestamp, description, configurations, availability_zone, resources_synced
+             FROM agents ORDER BY host, agent_type",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let now = Utc::now().naive_utc();
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let hb: Option<chrono::NaiveDateTime> = r.try_get("heartbeat_timestamp")?;
+            let alive = hb.map(|t| (now - t).num_seconds() <= 120).unwrap_or(false);
+            let cfg_str: Option<String> = r.try_get("configurations")?;
+            out.push(AgentRecord {
+                id: r.try_get("id")?,
+                agent_type: r.try_get("agent_type")?,
+                binary: r.try_get("binary")?,
+                topic: r.try_get("topic")?,
+                host: r.try_get("host")?,
+                admin_state_up: r.try_get::<Option<i8>, _>("admin_state_up")?.unwrap_or(1) != 0,
+                alive,
+                created_at: r.try_get("created_at")?,
+                started_at: r.try_get("started_at")?,
+                heartbeat_timestamp: hb,
+                description: r.try_get::<Option<String>, _>("description")?.unwrap_or_default(),
+                configurations: cfg_str
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_else(|| json!({})),
+                availability_zone: r.try_get("availability_zone")?,
+                resources_synced: r.try_get::<Option<i8>, _>("resources_synced")?.map(|v| v != 0),
+            });
+        }
+        Ok(out)
+    }
+
+    // --- Flavors & Service Profiles ---
+
+    pub async fn list_flavors(&self) -> Result<Vec<Value>, DbError> {
+        let rows = sqlx::query("SELECT id, name, description, enabled, service_type FROM flavors")
+            .fetch_all(&self.pool)
+            .await
+            .unwrap_or_default();
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let id: String = r.try_get("id")?;
+            let sp_rows = sqlx::query(
+                "SELECT service_profile_id FROM flavorserviceprofilebindings WHERE flavor_id = ?",
+            )
+            .bind(&id)
+            .fetch_all(&self.pool)
+            .await
+            .unwrap_or_default();
+            let sps: Vec<String> = sp_rows
+                .into_iter()
+                .filter_map(|x| x.try_get("service_profile_id").ok())
+                .collect();
+            out.push(json!({
+                "id": id,
+                "name": r.try_get::<Option<String>, _>("name")?.unwrap_or_default(),
+                "description": r.try_get::<Option<String>, _>("description")?.unwrap_or_default(),
+                "enabled": r.try_get::<Option<i8>, _>("enabled")?.unwrap_or(1) != 0,
+                "service_type": r.try_get::<String, _>("service_type")?,
+                "service_profiles": sps
+            }));
+        }
+        Ok(out)
+    }
+
+    pub async fn list_service_profiles(&self) -> Result<Vec<Value>, DbError> {
+        let rows = sqlx::query("SELECT id, description, driver, enabled, metainfo FROM serviceprofiles")
+            .fetch_all(&self.pool)
+            .await
+            .unwrap_or_default();
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(json!({
+                "id": r.try_get::<String, _>("id")?,
+                "description": r.try_get::<Option<String>, _>("description")?.unwrap_or_default(),
+                "driver": r.try_get::<String, _>("driver")?,
+                "enabled": r.try_get::<Option<i8>, _>("enabled")?.unwrap_or(1) != 0,
+                "metainfo": r.try_get::<Option<String>, _>("metainfo")?.unwrap_or_default()
+            }));
+        }
+        Ok(out)
+    }
+}
