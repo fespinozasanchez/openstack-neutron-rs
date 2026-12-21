@@ -1,0 +1,258 @@
+use crate::{
+    authz::{authenticate_and_enforce, standard_headers},
+    error::ApiError,
+    state::SharedState,
+    views::{filter_json_list, port_json},
+};
+use axum::{
+    Json,
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode},
+    response::IntoResponse,
+};
+use neutron_db::AllowedAddressPair;
+use neutron_ovn::OvnPortSpec;
+use neutron_policy::PolicyTarget;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+
+pub async fn list_ports(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "get_port", &PolicyTarget::default()).await?;
+    let pid = auth.identity.project_id.as_deref();
+    let up_map = st.ovn.list_sb_port_up_map().await.unwrap_or_default();
+    let ports: Vec<Value> = st
+        .db()?
+        .list_ports()
+        .await?
+        .into_iter()
+        .filter(|p| auth.is_admin || Some(p.project_id.as_str()) == pid)
+        .map(|p| {
+            let live = up_map.get(&p.id).copied();
+            port_json(&p, live)
+        })
+        .collect();
+    let filtered = filter_json_list(ports, &params);
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "ports": filtered })),
+    ))
+}
+
+pub async fn get_port(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "get_port", &PolicyTarget::default()).await?;
+    let p = st.db()?.get_port(&id).await?;
+    if !auth.is_admin && Some(p.project_id.as_str()) != auth.identity.project_id.as_deref() {
+        return Err(ApiError::not_found(format!("Port {id}")));
+    }
+    let up_map = st.ovn.list_sb_port_up_map().await.unwrap_or_default();
+    let live = up_map.get(&p.id).copied();
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "port": port_json(&p, live) })),
+    ))
+}
+
+pub async fn create_port(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "create_port", &PolicyTarget::default()).await?;
+    let req = body
+        .get("port")
+        .ok_or_else(|| ApiError::bad_request("Missing 'port' body"))?;
+    let pid = req["project_id"]
+        .as_str()
+        .or_else(|| req["tenant_id"].as_str())
+        .filter(|s| auth.is_admin && !s.is_empty())
+        .unwrap_or(auth.project_id()?);
+    let network_id = req["network_id"]
+        .as_str()
+        .ok_or_else(|| ApiError::bad_request("Missing port.network_id"))?;
+    let fixed_ips = req.get("fixed_ips").and_then(|v| v.as_array()).map(|a| a.as_slice());
+    let sgs: Option<Vec<String>> = req.get("security_groups").and_then(|v| v.as_array()).map(|a| {
+        a.iter().filter_map(|x| x.as_str().map(String::from)).collect()
+    });
+    let aaps: Vec<AllowedAddressPair> = req["allowed_address_pairs"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| {
+                    Some(AllowedAddressPair {
+                        ip_address: x["ip_address"].as_str()?.to_string(),
+                        mac_address: x["mac_address"].as_str().unwrap_or("").to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let p = st
+        .db()?
+        .create_port(
+            pid,
+            network_id,
+            req["name"].as_str().unwrap_or(""),
+            req["description"].as_str().unwrap_or(""),
+            req["mac_address"].as_str(),
+            req["admin_state_up"].as_bool().unwrap_or(true),
+            req["device_id"].as_str().unwrap_or(""),
+            req["device_owner"].as_str().unwrap_or(""),
+            fixed_ips,
+            sgs.as_deref(),
+            req["port_security_enabled"].as_bool(),
+            req["binding:host_id"].as_str(),
+            req["binding:vnic_type"].as_str(),
+            req.get("binding:profile"),
+            &aaps,
+        )
+        .await?;
+
+    let _ = st
+        .ovn
+        .sync_port_create(&OvnPortSpec {
+            port_id: p.id.clone(),
+            network_id: p.network_id.clone(),
+            mac_address: p.mac_address.clone(),
+            ip_addresses: p.fixed_ips.iter().map(|f| f.ip_address.clone()).collect(),
+            port_security_enabled: p.port_security_enabled,
+            host_id: if p.binding_host_id.is_empty() { None } else { Some(p.binding_host_id.clone()) },
+            device_owner: p.device_owner.clone(),
+            device_id: p.device_id.clone(),
+            security_group_ids: p.security_groups.clone(),
+            parent_port_id: None,
+            vlan_tag: None,
+            admin_state_up: p.admin_state_up,
+        })
+        .await;
+    st.metrics.inc_ovn();
+
+    Ok((
+        StatusCode::CREATED,
+        standard_headers(),
+        Json(json!({ "port": port_json(&p, None) })),
+    ))
+}
+
+pub async fn update_port(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_port", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_port(&id).await?;
+    if !auth.is_admin && Some(existing.project_id.as_str()) != auth.identity.project_id.as_deref() {
+        return Err(ApiError::forbidden("Not allowed to update port"));
+    }
+    let req = body
+        .get("port")
+        .ok_or_else(|| ApiError::bad_request("Missing 'port' body"))?;
+    let sgs: Option<Vec<String>> = req.get("security_groups").and_then(|v| v.as_array()).map(|a| {
+        a.iter().filter_map(|x| x.as_str().map(String::from)).collect()
+    });
+    let aaps: Option<Vec<AllowedAddressPair>> = req
+        .get("allowed_address_pairs")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| {
+                    Some(AllowedAddressPair {
+                        ip_address: x["ip_address"].as_str()?.to_string(),
+                        mac_address: x["mac_address"].as_str().unwrap_or(&existing.mac_address).to_string(),
+                    })
+                })
+                .collect()
+        });
+
+    let p = st
+        .db()?
+        .update_port(
+            &id,
+            req["name"].as_str(),
+            req["description"].as_str(),
+            req["admin_state_up"].as_bool(),
+            req["device_id"].as_str(),
+            req["device_owner"].as_str(),
+            sgs.as_deref(),
+            req["port_security_enabled"].as_bool(),
+            req["binding:host_id"].as_str(),
+            req.get("binding:profile"),
+            aaps.as_deref(),
+        )
+        .await?;
+
+    let _ = st
+        .ovn
+        .sync_port_update(&OvnPortSpec {
+            port_id: p.id.clone(),
+            network_id: p.network_id.clone(),
+            mac_address: p.mac_address.clone(),
+            ip_addresses: p.fixed_ips.iter().map(|f| f.ip_address.clone()).collect(),
+            port_security_enabled: p.port_security_enabled,
+            host_id: if p.binding_host_id.is_empty() { None } else { Some(p.binding_host_id.clone()) },
+            device_owner: p.device_owner.clone(),
+            device_id: p.device_id.clone(),
+            security_group_ids: p.security_groups.clone(),
+            parent_port_id: None,
+            vlan_tag: None,
+            admin_state_up: p.admin_state_up,
+        })
+        .await;
+    st.metrics.inc_ovn();
+
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "port": port_json(&p, None) })),
+    ))
+}
+
+pub async fn delete_port(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "delete_port", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_port(&id).await?;
+    if !auth.is_admin && Some(existing.project_id.as_str()) != auth.identity.project_id.as_deref() {
+        return Err(ApiError::forbidden("Not allowed to delete port"));
+    }
+    let deleted = st.db()?.delete_port(&id).await?;
+    let _ = st.ovn.sync_port_delete(&deleted.id, &deleted.network_id).await;
+    st.metrics.inc_ovn();
+    Ok((StatusCode::NO_CONTENT, standard_headers()))
+}
+
+pub async fn list_port_bindings(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(port_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "get_port", &PolicyTarget::default()).await?;
+    let p = st.db()?.get_port(&port_id).await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({
+            "bindings": [{
+                "host": p.binding_host_id,
+                "vif_type": p.binding_vif_type,
+                "vnic_type": p.binding_vnic_type,
+                "profile": p.binding_profile,
+                "vif_details": p.binding_vif_details,
+                "status": "ACTIVE"
+            }]
+        })),
+    ))
+}

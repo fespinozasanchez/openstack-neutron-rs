@@ -1,0 +1,300 @@
+use chrono::NaiveDateTime;
+use neutron_db::*;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+
+pub fn fmt_ts(dt: Option<NaiveDateTime>) -> Option<String> {
+    dt.map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+}
+
+pub fn network_json(n: &NetworkRecord) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("id".into(), json!(n.id));
+    obj.insert("name".into(), json!(n.name));
+    obj.insert("tenant_id".into(), json!(n.project_id));
+    obj.insert("project_id".into(), json!(n.project_id));
+    obj.insert("admin_state_up".into(), json!(n.admin_state_up));
+    obj.insert("mtu".into(), json!(n.mtu));
+    obj.insert("status".into(), json!(n.status));
+    obj.insert("subnets".into(), json!(n.subnets));
+    obj.insert("shared".into(), json!(n.shared));
+    obj.insert("router:external".into(), json!(n.external));
+    obj.insert("is_default".into(), json!(n.is_default));
+    obj.insert("port_security_enabled".into(), json!(n.port_security_enabled));
+    obj.insert("availability_zone_hints".into(), json!(n.availability_zone_hints));
+    obj.insert("availability_zones".into(), json!(["nova"]));
+    obj.insert("ipv4_address_scope".into(), Value::Null);
+    obj.insert("ipv6_address_scope".into(), Value::Null);
+    obj.insert("dns_domain".into(), json!(n.dns_domain.as_deref().unwrap_or("")));
+    obj.insert("qos_policy_id".into(), json!(n.qos_policy_id));
+    obj.insert("vlan_transparent".into(), json!(n.vlan_transparent));
+    obj.insert("qinq".into(), json!(n.qinq));
+    obj.insert("description".into(), json!(n.description));
+    obj.insert("tags".into(), json!(n.tags));
+    obj.insert("revision_number".into(), json!(n.revision_number));
+    obj.insert("created_at".into(), json!(fmt_ts(n.created_at)));
+    obj.insert("updated_at".into(), json!(fmt_ts(n.updated_at)));
+    if let Some(seg) = n.segments.first() {
+        obj.insert("provider:network_type".into(), json!(seg.network_type));
+        obj.insert("provider:physical_network".into(), json!(seg.physical_network));
+        obj.insert("provider:segmentation_id".into(), json!(seg.segmentation_id));
+    }
+    if n.segments.len() > 1 {
+        let segs: Vec<Value> = n
+            .segments
+            .iter()
+            .map(|s| {
+                json!({
+                    "provider:network_type": s.network_type,
+                    "provider:physical_network": s.physical_network,
+                    "provider:segmentation_id": s.segmentation_id
+                })
+            })
+            .collect();
+        obj.insert("segments".into(), Value::Array(segs));
+    }
+    Value::Object(obj)
+}
+
+pub fn subnet_json(s: &SubnetRecord) -> Value {
+    json!({
+        "id": s.id,
+        "name": s.name,
+        "tenant_id": s.project_id,
+        "project_id": s.project_id,
+        "network_id": s.network_id,
+        "ip_version": s.ip_version,
+        "subnetpool_id": s.subnetpool_id,
+        "enable_dhcp": s.enable_dhcp,
+        "ipv6_ra_mode": s.ipv6_ra_mode,
+        "ipv6_address_mode": s.ipv6_address_mode,
+        "gateway_ip": s.gateway_ip,
+        "cidr": s.cidr,
+        "allocation_pools": s.allocation_pools,
+        "host_routes": s.host_routes,
+        "dns_nameservers": s.dns_nameservers,
+        "service_types": s.service_types,
+        "dns_publish_fixed_ip": s.dns_publish_fixed_ip,
+        "segment_id": s.segment_id,
+        "description": s.description,
+        "tags": s.tags,
+        "revision_number": s.revision_number,
+        "created_at": fmt_ts(s.created_at),
+        "updated_at": fmt_ts(s.updated_at)
+    })
+}
+
+pub fn port_json(p: &PortRecord, live_up: Option<bool>) -> Value {
+    let status = match live_up {
+        Some(true) => "ACTIVE",
+        _ => p.status.as_str(),
+    };
+    json!({
+        "id": p.id,
+        "name": p.name,
+        "network_id": p.network_id,
+        "tenant_id": p.project_id,
+        "project_id": p.project_id,
+        "mac_address": p.mac_address,
+        "admin_state_up": p.admin_state_up,
+        "status": status,
+        "device_id": p.device_id,
+        "device_owner": p.device_owner,
+        "fixed_ips": p.fixed_ips,
+        "allowed_address_pairs": p.allowed_address_pairs,
+        "extra_dhcp_opts": p.extra_dhcp_opts,
+        "security_groups": p.security_groups,
+        "port_security_enabled": p.port_security_enabled,
+        "binding:host_id": p.binding_host_id,
+        "binding:vif_type": p.binding_vif_type,
+        "binding:vnic_type": p.binding_vnic_type,
+        "binding:profile": p.binding_profile,
+        "binding:vif_details": p.binding_vif_details,
+        "dns_name": p.dns_name,
+        "dns_domain": p.dns_domain,
+        "dns_assignment": [],
+        "qos_policy_id": p.qos_policy_id,
+        "qos_network_policy_id": p.qos_network_policy_id,
+        "ip_allocation": p.ip_allocation,
+        "description": p.description,
+        "tags": p.tags,
+        "revision_number": p.revision_number,
+        "created_at": fmt_ts(p.created_at),
+        "updated_at": fmt_ts(p.updated_at)
+    })
+}
+
+pub fn sg_rule_json(r: &SecurityGroupRuleRecord) -> Value {
+    json!({
+        "id": r.id,
+        "tenant_id": r.project_id,
+        "project_id": r.project_id,
+        "security_group_id": r.security_group_id,
+        "ethertype": r.ethertype,
+        "direction": r.direction,
+        "protocol": r.protocol,
+        "port_range_min": r.port_range_min,
+        "port_range_max": r.port_range_max,
+        "remote_ip_prefix": r.remote_ip_prefix,
+        "normalized_cidr": r.remote_ip_prefix,
+        "remote_group_id": r.remote_group_id,
+        "remote_address_group_id": r.remote_address_group_id,
+        "belongs_to_default_sg": false,
+        "description": r.description,
+        "revision_number": r.revision_number,
+        "created_at": fmt_ts(r.created_at),
+        "updated_at": fmt_ts(r.updated_at)
+    })
+}
+
+pub fn sg_json(g: &SecurityGroupRecord) -> Value {
+    let rules: Vec<Value> = g.rules.iter().map(sg_rule_json).collect();
+    json!({
+        "id": g.id,
+        "name": g.name,
+        "stateful": g.stateful,
+        "shared": g.shared,
+        "tenant_id": g.project_id,
+        "project_id": g.project_id,
+        "description": g.description,
+        "security_group_rules": rules,
+        "tags": g.tags,
+        "revision_number": g.revision_number,
+        "created_at": fmt_ts(g.created_at),
+        "updated_at": fmt_ts(g.updated_at)
+    })
+}
+
+pub fn router_json(r: &RouterRecord) -> Value {
+    json!({
+        "id": r.id,
+        "name": r.name,
+        "tenant_id": r.project_id,
+        "project_id": r.project_id,
+        "admin_state_up": r.admin_state_up,
+        "status": r.status,
+        "external_gateway_info": r.external_gateway_info,
+        "routes": r.routes,
+        "distributed": r.distributed,
+        "ha": r.ha,
+        "flavor_id": r.flavor_id,
+        "availability_zone_hints": r.availability_zone_hints,
+        "availability_zones": ["nova"],
+        "enable_default_route_ecmp": r.enable_default_route_ecmp,
+        "enable_default_route_bfd": r.enable_default_route_bfd,
+        "description": r.description,
+        "tags": r.tags,
+        "revision_number": r.revision_number,
+        "created_at": fmt_ts(r.created_at),
+        "updated_at": fmt_ts(r.updated_at)
+    })
+}
+
+pub fn fip_json(f: &FloatingIpRecord) -> Value {
+    json!({
+        "id": f.id,
+        "tenant_id": f.project_id,
+        "project_id": f.project_id,
+        "floating_network_id": f.floating_network_id,
+        "router_id": f.router_id,
+        "fixed_ip_address": f.fixed_ip_address,
+        "floating_ip_address": f.floating_ip_address,
+        "port_id": f.fixed_port_id,
+        "status": f.status,
+        "qos_policy_id": f.qos_policy_id,
+        "port_forwardings": [],
+        "description": f.description,
+        "tags": f.tags,
+        "revision_number": f.revision_number,
+        "created_at": fmt_ts(f.created_at),
+        "updated_at": fmt_ts(f.updated_at)
+    })
+}
+
+pub fn rbac_json(p: &RbacPolicyRecord) -> Value {
+    json!({
+        "id": p.id,
+        "tenant_id": p.project_id,
+        "project_id": p.project_id,
+        "object_type": p.object_type,
+        "object_id": p.object_id,
+        "action": p.action,
+        "target_tenant": p.target_tenant
+    })
+}
+
+pub fn qos_policy_json(q: &QosPolicyRecord) -> Value {
+    json!({
+        "id": q.id,
+        "name": q.name,
+        "tenant_id": q.project_id,
+        "project_id": q.project_id,
+        "shared": q.shared,
+        "is_default": q.is_default,
+        "rules": q.rules,
+        "description": q.description,
+        "tags": q.tags,
+        "revision_number": q.revision_number,
+        "created_at": fmt_ts(q.created_at),
+        "updated_at": fmt_ts(q.updated_at)
+    })
+}
+
+pub fn trunk_json(t: &TrunkRecord) -> Value {
+    json!({
+        "id": t.id,
+        "name": t.name,
+        "tenant_id": t.project_id,
+        "project_id": t.project_id,
+        "port_id": t.port_id,
+        "status": t.status,
+        "admin_state_up": t.admin_state_up,
+        "sub_ports": t.sub_ports,
+        "description": t.description,
+        "tags": t.tags,
+        "revision_number": t.revision_number,
+        "created_at": fmt_ts(t.created_at),
+        "updated_at": fmt_ts(t.updated_at)
+    })
+}
+
+/// Applies standard Neutron query filters (`name`, `id`, `project_id`/`tenant_id`,
+/// `network_id`, `device_id`, `device_owner`, `status`, `mac_address`, `router:external`,
+/// `shared`, `direction`, `security_group_id`, `limit`, `marker`) on rendered JSON items.
+pub fn filter_json_list(mut items: Vec<Value>, params: &HashMap<String, String>) -> Vec<Value> {
+    for (k, v) in params {
+        if matches!(
+            k.as_str(),
+            "fields" | "sort_key" | "sort_dir" | "limit" | "marker" | "page_reverse" | "verbose"
+        ) {
+            continue;
+        }
+        items.retain(|item| match item.get(k) {
+            Some(Value::String(s)) => s == v,
+            Some(Value::Bool(b)) => b.to_string().eq_ignore_ascii_case(v),
+            Some(Value::Number(n)) => n.to_string() == *v,
+            Some(Value::Array(arr)) => {
+                // Support e.g. fixed_ips=ip_address=...
+                if let Some(ip) = v.strip_prefix("ip_address=") {
+                    arr.iter().any(|x| x["ip_address"].as_str() == Some(ip))
+                } else if let Some(sid) = v.strip_prefix("subnet_id=") {
+                    arr.iter().any(|x| x["subnet_id"].as_str() == Some(sid))
+                } else {
+                    arr.iter().any(|x| x.as_str() == Some(v))
+                }
+            }
+            _ => true,
+        });
+    }
+    if let Some(marker) = params.get("marker").filter(|s| !s.is_empty()) {
+        if let Some(pos) = items.iter().position(|x| x["id"].as_str() == Some(marker)) {
+            items = items.split_off(pos + 1);
+        } else {
+            items.clear();
+        }
+    }
+    if let Some(limit) = params.get("limit").and_then(|s| s.parse::<usize>().ok()) {
+        items.truncate(limit);
+    }
+    items
+}

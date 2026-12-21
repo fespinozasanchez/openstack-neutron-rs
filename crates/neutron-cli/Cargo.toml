@@ -1,0 +1,17 @@
+[package]
+name = "neutron-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "neutron-rs-manage"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+neutron-config = { path = "../neutron-config" }
+neutron-db = { path = "../neutron-db" }
+neutron-ovn = { path = "../neutron-ovn" }
+tokio.workspace = true
