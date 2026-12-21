@@ -431,7 +431,7 @@ impl NeutronStore {
                     r.remote_ip_prefix, r.remote_group_id, r.remote_address_group_id,
                     r.used_in_default_sg, r.used_in_non_default_sg,
                     sa.description
-             FROM default_security_group_rules r
+             FROM securitygroupdefaultrules r
              LEFT JOIN standardattributes sa ON sa.id = r.standard_attr_id",
         )
         .fetch_all(&self.pool)
@@ -482,10 +482,10 @@ impl NeutronStore {
     ) -> Result<Value, DbError> {
         let id = Uuid::new_v4().to_string();
         let std_id = self
-            .create_standard_attr("default_security_group_rules", description)
+            .create_standard_attr("securitygroupdefaultrules", description)
             .await?;
         sqlx::query::<MySql>(
-            "INSERT INTO default_security_group_rules
+            "INSERT INTO securitygroupdefaultrules
              (id, direction, ethertype, protocol, port_range_min, port_range_max,
               remote_ip_prefix, remote_group_id, remote_address_group_id,
               used_in_default_sg, used_in_non_default_sg, standard_attr_id)
@@ -511,10 +511,10 @@ impl NeutronStore {
 
     pub async fn delete_default_security_group_rule(&self, id: &str) -> Result<(), DbError> {
         let std_id = self
-            .resolve_standard_attr_id("default_security_group_rules", id)
+            .resolve_standard_attr_id("securitygroupdefaultrules", id)
             .await
             .ok();
-        let res = sqlx::query::<MySql>("DELETE FROM default_security_group_rules WHERE id = ?")
+        let res = sqlx::query::<MySql>("DELETE FROM securitygroupdefaultrules WHERE id = ?")
             .bind(id)
             .execute(&self.pool)
             .await?;
