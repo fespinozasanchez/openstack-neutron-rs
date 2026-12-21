@@ -13,12 +13,11 @@ use axum::{
 use neutron_ovn::OvnSgRuleSpec;
 use neutron_policy::PolicyTarget;
 use serde_json::{Value, json};
-use std::collections::HashMap;
 
 pub async fn list_security_groups(
     State(st): State<SharedState>,
     headers: HeaderMap,
-    Query(params): Query<HashMap<String, String>>,
+    Query(params): Query<Vec<(String, String)>>,
 ) -> Result<impl IntoResponse, ApiError> {
     let auth = authenticate_and_enforce(&st, &headers, "get_security_group", &PolicyTarget::default()).await?;
     let pid = auth.identity.project_id.as_deref();
@@ -124,7 +123,7 @@ pub async fn delete_security_group(
 pub async fn list_security_group_rules(
     State(st): State<SharedState>,
     headers: HeaderMap,
-    Query(params): Query<HashMap<String, String>>,
+    Query(params): Query<Vec<(String, String)>>,
 ) -> Result<impl IntoResponse, ApiError> {
     let auth = authenticate_and_enforce(&st, &headers, "get_security_group_rule", &PolicyTarget::default()).await?;
     let pid = auth.identity.project_id.as_deref();

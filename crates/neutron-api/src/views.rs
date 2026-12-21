@@ -258,43 +258,186 @@ pub fn trunk_json(t: &TrunkRecord) -> Value {
     })
 }
 
-/// Applies standard Neutron query filters (`name`, `id`, `project_id`/`tenant_id`,
-/// `network_id`, `device_id`, `device_owner`, `status`, `mac_address`, `router:external`,
-/// `shared`, `direction`, `security_group_id`, `limit`, `marker`) on rendered JSON items.
-pub fn filter_json_list(mut items: Vec<Value>, params: &HashMap<String, String>) -> Vec<Value> {
+/// Applies full Neutron v2.0 query semantics matching `neutron/api/api_common.py`:
+/// - Multi-value OR per filter key (`?device_id=a&device_id=b` -> `device_id IN [a, b]`)
+/// - Standard-attr tag filters (`tags`, `tags-any`, `not-tags`, `not-tags-any`)
+/// - Sub-attribute `fixed_ips=ip_address=...` and `fixed_ips=subnet_id=...`
+/// - Multi-key sorting (`sort_key` + `sort_dir`)
+/// - Emulated pagination (`marker`, `limit`, `page_reverse`)
+/// - Field projection (`fields=id&fields=name`)
+pub fn filter_json_list(mut items: Vec<Value>, params: &[(String, String)]) -> Vec<Value> {
+    let mut grouped: HashMap<&str, Vec<&str>> = HashMap::new();
     for (k, v) in params {
+        grouped.entry(k.as_str()).or_default().push(v.as_str());
+    }
+
+    // 1. Attribute & tag filtering
+    for (&k, values) in &grouped {
         if matches!(
-            k.as_str(),
+            k,
             "fields" | "sort_key" | "sort_dir" | "limit" | "marker" | "page_reverse" | "verbose"
         ) {
             continue;
         }
-        items.retain(|item| match item.get(k) {
-            Some(Value::String(s)) => s == v,
-            Some(Value::Bool(b)) => b.to_string().eq_ignore_ascii_case(v),
-            Some(Value::Number(n)) => n.to_string() == *v,
-            Some(Value::Array(arr)) => {
-                // Support e.g. fixed_ips=ip_address=...
-                if let Some(ip) = v.strip_prefix("ip_address=") {
-                    arr.iter().any(|x| x["ip_address"].as_str() == Some(ip))
-                } else if let Some(sid) = v.strip_prefix("subnet_id=") {
-                    arr.iter().any(|x| x["subnet_id"].as_str() == Some(sid))
-                } else {
-                    arr.iter().any(|x| x.as_str() == Some(v))
+        match k {
+            "tags" => {
+                let req_tags: Vec<&str> = values
+                    .iter()
+                    .flat_map(|v| v.split(','))
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                items.retain(|item| {
+                    let itags = item.get("tags").and_then(|t| t.as_array());
+                    req_tags.iter().all(|rt| {
+                        itags
+                            .map(|arr| arr.iter().any(|x| x.as_str() == Some(*rt)))
+                            .unwrap_or(false)
+                    })
+                });
+            }
+            "tags-any" => {
+                let req_tags: Vec<&str> = values
+                    .iter()
+                    .flat_map(|v| v.split(','))
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                items.retain(|item| {
+                    let itags = item.get("tags").and_then(|t| t.as_array());
+                    req_tags.iter().any(|rt| {
+                        itags
+                            .map(|arr| arr.iter().any(|x| x.as_str() == Some(*rt)))
+                            .unwrap_or(false)
+                    })
+                });
+            }
+            "not-tags" => {
+                let req_tags: Vec<&str> = values
+                    .iter()
+                    .flat_map(|v| v.split(','))
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                items.retain(|item| {
+                    let itags = item.get("tags").and_then(|t| t.as_array());
+                    !req_tags.iter().all(|rt| {
+                        itags
+                            .map(|arr| arr.iter().any(|x| x.as_str() == Some(*rt)))
+                            .unwrap_or(false)
+                    })
+                });
+            }
+            "not-tags-any" => {
+                let req_tags: Vec<&str> = values
+                    .iter()
+                    .flat_map(|v| v.split(','))
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                items.retain(|item| {
+                    let itags = item.get("tags").and_then(|t| t.as_array());
+                    !req_tags.iter().any(|rt| {
+                        itags
+                            .map(|arr| arr.iter().any(|x| x.as_str() == Some(*rt)))
+                            .unwrap_or(false)
+                    })
+                });
+            }
+            _ => {
+                items.retain(|item| match item.get(k) {
+                    Some(Value::String(s)) => values.iter().any(|v| s == v),
+                    Some(Value::Bool(b)) => {
+                        let bs = b.to_string();
+                        values.iter().any(|v| bs.eq_ignore_ascii_case(v))
+                    }
+                    Some(Value::Number(n)) => {
+                        let ns = n.to_string();
+                        values.iter().any(|v| ns == *v)
+                    }
+                    Some(Value::Array(arr)) => values.iter().any(|v| {
+                        if let Some(ip) = v.strip_prefix("ip_address=") {
+                            arr.iter().any(|x| x["ip_address"].as_str() == Some(ip))
+                        } else if let Some(sid) = v.strip_prefix("subnet_id=") {
+                            arr.iter().any(|x| x["subnet_id"].as_str() == Some(sid))
+                        } else {
+                            arr.iter().any(|x| x.as_str() == Some(*v))
+                        }
+                    }),
+                    Some(Value::Null) => values.iter().any(|v| v.is_empty() || v.eq_ignore_ascii_case("null")),
+                    _ => true,
+                });
+            }
+        }
+    }
+
+    // 2. Multi-key sorting (sort_key + sort_dir)
+    if let Some(sort_keys) = grouped.get("sort_key") {
+        let sort_dirs = grouped.get("sort_dir");
+        items.sort_by(|a, b| {
+            for (idx, &sk) in sort_keys.iter().enumerate() {
+                let asc = sort_dirs
+                    .and_then(|d| d.get(idx))
+                    .map(|d| !d.eq_ignore_ascii_case("desc"))
+                    .unwrap_or(true);
+                let va = a.get(sk).map(|v| v.to_string()).unwrap_or_default();
+                let vb = b.get(sk).map(|v| v.to_string()).unwrap_or_default();
+                let ord = if asc { va.cmp(&vb) } else { vb.cmp(&va) };
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
                 }
             }
-            _ => true,
+            std::cmp::Ordering::Equal
         });
     }
-    if let Some(marker) = params.get("marker").filter(|s| !s.is_empty()) {
-        if let Some(pos) = items.iter().position(|x| x["id"].as_str() == Some(marker)) {
-            items = items.split_off(pos + 1);
+
+    // 3. Pagination (marker, limit, page_reverse)
+    let page_reverse = grouped
+        .get("page_reverse")
+        .and_then(|v| v.last())
+        .map(|s| s.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let marker = grouped
+        .get("marker")
+        .and_then(|v| v.last())
+        .copied()
+        .filter(|s| !s.is_empty());
+    let limit = grouped
+        .get("limit")
+        .and_then(|v| v.last())
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&l| l > 0);
+
+    if let Some(m) = marker {
+        if let Some(pos) = items.iter().position(|x| x["id"].as_str() == Some(m)) {
+            if page_reverse {
+                let start = limit.map(|l| pos.saturating_sub(l)).unwrap_or(0);
+                items = items[start..pos].to_vec();
+            } else {
+                items = items.split_off(pos + 1);
+                if let Some(l) = limit {
+                    items.truncate(l);
+                }
+            }
         } else {
             items.clear();
         }
+    } else if let Some(l) = limit {
+        if page_reverse {
+            let start = items.len().saturating_sub(l);
+            items = items[start..].to_vec();
+        } else {
+            items.truncate(l);
+        }
     }
-    if let Some(limit) = params.get("limit").and_then(|s| s.parse::<usize>().ok()) {
-        items.truncate(limit);
+
+    // 4. Field projection (?fields=id&fields=name)
+    if let Some(fields) = grouped.get("fields") {
+        let wanted: Vec<&str> = fields.iter().copied().filter(|f| !f.is_empty()).collect();
+        if !wanted.is_empty() {
+            for item in &mut items {
+                if let Some(obj) = item.as_object_mut() {
+                    obj.retain(|k, _| wanted.iter().any(|w| w == k));
+                }
+            }
+        }
     }
+
     items
 }

@@ -13,12 +13,11 @@ use axum::{
 use neutron_db::{AllocationPool, HostRoute};
 use neutron_policy::PolicyTarget;
 use serde_json::{Value, json};
-use std::collections::HashMap;
 
 pub async fn list_subnets(
     State(st): State<SharedState>,
     headers: HeaderMap,
-    Query(params): Query<HashMap<String, String>>,
+    Query(params): Query<Vec<(String, String)>>,
 ) -> Result<impl IntoResponse, ApiError> {
     let auth = authenticate_and_enforce(&st, &headers, "get_subnet", &PolicyTarget::default()).await?;
     let pid = auth.identity.project_id.as_deref();
@@ -197,7 +196,7 @@ pub async fn delete_subnet(
 pub async fn list_subnetpools(
     State(st): State<SharedState>,
     headers: HeaderMap,
-    Query(params): Query<HashMap<String, String>>,
+    Query(params): Query<Vec<(String, String)>>,
 ) -> Result<impl IntoResponse, ApiError> {
     let _ = authenticate_and_enforce(&st, &headers, "get_subnetpool", &PolicyTarget::default()).await?;
     let list: Vec<Value> = st

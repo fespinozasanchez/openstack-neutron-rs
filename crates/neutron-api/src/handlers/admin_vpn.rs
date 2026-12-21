@@ -19,7 +19,7 @@ use std::collections::HashMap;
 pub async fn list_rbac_policies(
     State(st): State<SharedState>,
     headers: HeaderMap,
-    Query(params): Query<HashMap<String, String>>,
+    Query(params): Query<Vec<(String, String)>>,
 ) -> Result<impl IntoResponse, ApiError> {
     let auth = authenticate_and_enforce(&st, &headers, "get_rbac_policy", &PolicyTarget::default()).await?;
     let pid = auth.identity.project_id.as_deref();
@@ -237,7 +237,7 @@ pub async fn delete_quota(
 pub async fn list_agents(
     State(st): State<SharedState>,
     headers: HeaderMap,
-    Query(params): Query<HashMap<String, String>>,
+    Query(params): Query<Vec<(String, String)>>,
 ) -> Result<impl IntoResponse, ApiError> {
     let _ = authenticate_and_enforce(&st, &headers, "get_agent", &PolicyTarget::default()).await?;
     let mut out = Vec::new();
