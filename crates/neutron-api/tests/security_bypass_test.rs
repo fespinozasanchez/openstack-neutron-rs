@@ -209,6 +209,63 @@ async fn all_protected_endpoints_reject_missing_or_invalid_token() {
         (Method::GET, "/v2.0/fwaas/firewall_rules/fr-1"),
         (Method::PUT, "/v2.0/fwaas/firewall_rules/fr-1"),
         (Method::DELETE, "/v2.0/fwaas/firewall_rules/fr-1"),
+        // 1. Subnetpool Prefix Operations & Onboard
+        (Method::PUT, "/v2.0/subnetpools/sp-1/add_prefixes"),
+        (Method::PUT, "/v2.0/subnetpools/sp-1/remove_prefixes"),
+        (Method::PUT, "/v2.0/subnetpools/sp-1/onboard_network_subnets"),
+        // 2. Extended Port Bindings
+        (Method::GET, "/v2.0/ports/p-1/bindings"),
+        (Method::POST, "/v2.0/ports/p-1/bindings"),
+        (Method::GET, "/v2.0/ports/p-1/bindings/compute-1"),
+        (Method::DELETE, "/v2.0/ports/p-1/bindings/compute-1"),
+        (Method::PUT, "/v2.0/ports/p-1/bindings/compute-1/activate"),
+        // 3. QoS Additional Rule Types & Aliases
+        (Method::GET, "/v2.0/qos/policies/qp-1/minimum_bandwidth_rules"),
+        (Method::POST, "/v2.0/qos/policies/qp-1/minimum_bandwidth_rules"),
+        (Method::GET, "/v2.0/qos/policies/qp-1/minimum_bandwidth_rules/r-1"),
+        (Method::PUT, "/v2.0/qos/policies/qp-1/minimum_bandwidth_rules/r-1"),
+        (Method::DELETE, "/v2.0/qos/policies/qp-1/minimum_bandwidth_rules/r-1"),
+        (Method::GET, "/v2.0/qos/policies/qp-1/minimum_packet_rate_rules"),
+        (Method::POST, "/v2.0/qos/policies/qp-1/minimum_packet_rate_rules"),
+        (Method::GET, "/v2.0/qos/policies/qp-1/minimum_packet_rate_rules/r-1"),
+        (Method::PUT, "/v2.0/qos/policies/qp-1/minimum_packet_rate_rules/r-1"),
+        (Method::DELETE, "/v2.0/qos/policies/qp-1/minimum_packet_rate_rules/r-1"),
+        (Method::GET, "/v2.0/qos/policies/qp-1/packet_rate_limit_rules"),
+        (Method::POST, "/v2.0/qos/policies/qp-1/packet_rate_limit_rules"),
+        (Method::GET, "/v2.0/qos/policies/qp-1/packet_rate_limit_rules/r-1"),
+        (Method::PUT, "/v2.0/qos/policies/qp-1/packet_rate_limit_rules/r-1"),
+        (Method::DELETE, "/v2.0/qos/policies/qp-1/packet_rate_limit_rules/r-1"),
+        (Method::GET, "/v2.0/qos/alias-bandwidth-limit-rules/r-1"),
+        (Method::PUT, "/v2.0/qos/alias-bandwidth-limit-rules/r-1"),
+        (Method::DELETE, "/v2.0/qos/alias-bandwidth-limit-rules/r-1"),
+        (Method::GET, "/v2.0/qos/alias-dscp-marking-rules/r-1"),
+        (Method::PUT, "/v2.0/qos/alias-dscp-marking-rules/r-1"),
+        (Method::DELETE, "/v2.0/qos/alias-dscp-marking-rules/r-1"),
+        (Method::GET, "/v2.0/qos/alias-minimum-bandwidth-rules/r-1"),
+        (Method::PUT, "/v2.0/qos/alias-minimum-bandwidth-rules/r-1"),
+        (Method::DELETE, "/v2.0/qos/alias-minimum-bandwidth-rules/r-1"),
+        (Method::GET, "/v2.0/qos/alias-minimum-packet-rate-rules/r-1"),
+        (Method::PUT, "/v2.0/qos/alias-minimum-packet-rate-rules/r-1"),
+        (Method::DELETE, "/v2.0/qos/alias-minimum-packet-rate-rules/r-1"),
+        // 4. DHCP & L3 Agent Scheduler Write Verbs
+        (Method::POST, "/v2.0/agents/ag-1/dhcp-networks"),
+        (Method::DELETE, "/v2.0/agents/ag-1/dhcp-networks/net-1"),
+        (Method::POST, "/v2.0/agents/ag-1/l3-routers"),
+        (Method::DELETE, "/v2.0/agents/ag-1/l3-routers/rtr-1"),
+        // 5. Local IP Port Associations, Metering Label Rules & BGP Speaker Member Actions
+        (Method::GET, "/v2.0/local_ips/lip-1/port_associations"),
+        (Method::POST, "/v2.0/local_ips/lip-1/port_associations"),
+        (Method::GET, "/v2.0/local_ips/lip-1/port_associations/port-1"),
+        (Method::DELETE, "/v2.0/local_ips/lip-1/port_associations/port-1"),
+        (Method::GET, "/v2.0/metering/metering-label-rules"),
+        (Method::POST, "/v2.0/metering/metering-label-rules"),
+        (Method::GET, "/v2.0/metering/metering-label-rules/mlr-1"),
+        (Method::DELETE, "/v2.0/metering/metering-label-rules/mlr-1"),
+        (Method::PUT, "/v2.0/bgp-speakers/bs-1/add_bgp_peer"),
+        (Method::PUT, "/v2.0/bgp-speakers/bs-1/remove_bgp_peer"),
+        (Method::PUT, "/v2.0/bgp-speakers/bs-1/add_gateway_network"),
+        (Method::PUT, "/v2.0/bgp-speakers/bs-1/remove_gateway_network"),
+        (Method::GET, "/v2.0/bgp-speakers/bs-1/get_advertised_routes"),
     ];
 
     for (method, path) in protected {
@@ -277,6 +334,21 @@ async fn member_cannot_bypass_admin_only_endpoints() {
         (Method::DELETE, "/v2.0/metering/metering-labels/ml-1"),
         (Method::POST, "/v2.0/bgp-speakers"),
         (Method::POST, "/v2.0/bgp-peers"),
+        // Newly added admin-only extension routes
+        (Method::POST, "/v2.0/ports/p-1/bindings"),
+        (Method::DELETE, "/v2.0/ports/p-1/bindings/compute-1"),
+        (Method::PUT, "/v2.0/ports/p-1/bindings/compute-1/activate"),
+        (Method::POST, "/v2.0/agents/ag-1/dhcp-networks"),
+        (Method::DELETE, "/v2.0/agents/ag-1/dhcp-networks/net-1"),
+        (Method::POST, "/v2.0/agents/ag-1/l3-routers"),
+        (Method::DELETE, "/v2.0/agents/ag-1/l3-routers/rtr-1"),
+        (Method::POST, "/v2.0/metering/metering-label-rules"),
+        (Method::DELETE, "/v2.0/metering/metering-label-rules/mlr-1"),
+        (Method::PUT, "/v2.0/bgp-speakers/bs-1/add_bgp_peer"),
+        (Method::PUT, "/v2.0/bgp-speakers/bs-1/remove_bgp_peer"),
+        (Method::PUT, "/v2.0/bgp-speakers/bs-1/add_gateway_network"),
+        (Method::PUT, "/v2.0/bgp-speakers/bs-1/remove_gateway_network"),
+        (Method::GET, "/v2.0/bgp-speakers/bs-1/get_advertised_routes"),
         // Cross-tenant isolation checks
         (Method::GET, "/v2.0/quotas/p-other"),
         (Method::GET, "/v2.0/quotas/p-other/details"),
@@ -402,8 +474,92 @@ async fn v2_root_advertises_core_and_extension_resources() {
         "rbac-policies",
         "vpn/vpnservices",
         "fwaas/firewall_groups",
+        "metering/metering-label-rules",
         "bgp-speakers",
     ] {
         assert!(cols.contains(&expected), "missing resource {expected} in /v2.0/");
+    }
+}
+
+#[tokio::test]
+async fn all_new_extension_routes_are_mounted_and_accept_expected_verbs() {
+    let app = test_app();
+    let mounted = [
+        (Method::PUT, "/v2.0/subnetpools/sp-1/add_prefixes"),
+        (Method::PUT, "/v2.0/subnetpools/sp-1/remove_prefixes"),
+        (Method::PUT, "/v2.0/subnetpools/sp-1/onboard_network_subnets"),
+        (Method::GET, "/v2.0/ports/p-1/bindings"),
+        (Method::POST, "/v2.0/ports/p-1/bindings"),
+        (Method::GET, "/v2.0/ports/p-1/bindings/compute-1"),
+        (Method::DELETE, "/v2.0/ports/p-1/bindings/compute-1"),
+        (Method::PUT, "/v2.0/ports/p-1/bindings/compute-1/activate"),
+        (Method::GET, "/v2.0/qos/policies/qp-1/minimum_bandwidth_rules"),
+        (Method::POST, "/v2.0/qos/policies/qp-1/minimum_bandwidth_rules"),
+        (Method::GET, "/v2.0/qos/policies/qp-1/minimum_bandwidth_rules/r-1"),
+        (Method::PUT, "/v2.0/qos/policies/qp-1/minimum_bandwidth_rules/r-1"),
+        (Method::DELETE, "/v2.0/qos/policies/qp-1/minimum_bandwidth_rules/r-1"),
+        (Method::GET, "/v2.0/qos/policies/qp-1/minimum_packet_rate_rules"),
+        (Method::POST, "/v2.0/qos/policies/qp-1/minimum_packet_rate_rules"),
+        (Method::GET, "/v2.0/qos/policies/qp-1/minimum_packet_rate_rules/r-1"),
+        (Method::PUT, "/v2.0/qos/policies/qp-1/minimum_packet_rate_rules/r-1"),
+        (Method::DELETE, "/v2.0/qos/policies/qp-1/minimum_packet_rate_rules/r-1"),
+        (Method::GET, "/v2.0/qos/policies/qp-1/packet_rate_limit_rules"),
+        (Method::POST, "/v2.0/qos/policies/qp-1/packet_rate_limit_rules"),
+        (Method::GET, "/v2.0/qos/policies/qp-1/packet_rate_limit_rules/r-1"),
+        (Method::PUT, "/v2.0/qos/policies/qp-1/packet_rate_limit_rules/r-1"),
+        (Method::DELETE, "/v2.0/qos/policies/qp-1/packet_rate_limit_rules/r-1"),
+        (Method::GET, "/v2.0/qos/alias-bandwidth-limit-rules/r-1"),
+        (Method::PUT, "/v2.0/qos/alias-bandwidth-limit-rules/r-1"),
+        (Method::DELETE, "/v2.0/qos/alias-bandwidth-limit-rules/r-1"),
+        (Method::GET, "/v2.0/qos/alias-dscp-marking-rules/r-1"),
+        (Method::PUT, "/v2.0/qos/alias-dscp-marking-rules/r-1"),
+        (Method::DELETE, "/v2.0/qos/alias-dscp-marking-rules/r-1"),
+        (Method::GET, "/v2.0/qos/alias-minimum-bandwidth-rules/r-1"),
+        (Method::PUT, "/v2.0/qos/alias-minimum-bandwidth-rules/r-1"),
+        (Method::DELETE, "/v2.0/qos/alias-minimum-bandwidth-rules/r-1"),
+        (Method::GET, "/v2.0/qos/alias-minimum-packet-rate-rules/r-1"),
+        (Method::PUT, "/v2.0/qos/alias-minimum-packet-rate-rules/r-1"),
+        (Method::DELETE, "/v2.0/qos/alias-minimum-packet-rate-rules/r-1"),
+        (Method::POST, "/v2.0/agents/ag-1/dhcp-networks"),
+        (Method::DELETE, "/v2.0/agents/ag-1/dhcp-networks/net-1"),
+        (Method::POST, "/v2.0/agents/ag-1/l3-routers"),
+        (Method::DELETE, "/v2.0/agents/ag-1/l3-routers/rtr-1"),
+        (Method::GET, "/v2.0/local_ips/lip-1/port_associations"),
+        (Method::POST, "/v2.0/local_ips/lip-1/port_associations"),
+        (Method::GET, "/v2.0/local_ips/lip-1/port_associations/port-1"),
+        (Method::DELETE, "/v2.0/local_ips/lip-1/port_associations/port-1"),
+        (Method::GET, "/v2.0/metering/metering-label-rules"),
+        (Method::POST, "/v2.0/metering/metering-label-rules"),
+        (Method::GET, "/v2.0/metering/metering-label-rules/mlr-1"),
+        (Method::DELETE, "/v2.0/metering/metering-label-rules/mlr-1"),
+        (Method::PUT, "/v2.0/bgp-speakers/bs-1/add_bgp_peer"),
+        (Method::PUT, "/v2.0/bgp-speakers/bs-1/remove_bgp_peer"),
+        (Method::PUT, "/v2.0/bgp-speakers/bs-1/add_gateway_network"),
+        (Method::PUT, "/v2.0/bgp-speakers/bs-1/remove_gateway_network"),
+        (Method::GET, "/v2.0/bgp-speakers/bs-1/get_advertised_routes"),
+    ];
+
+    for (method, path) in mounted {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method.clone())
+                    .uri(path)
+                    .header("X-Auth-Token", "admin-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            resp.status() != StatusCode::NOT_FOUND
+                && resp.status() != StatusCode::METHOD_NOT_ALLOWED
+                && resp.status() != StatusCode::UNAUTHORIZED
+                && resp.status() != StatusCode::FORBIDDEN,
+            "mounted route {method} {path} unexpectedly returned {}",
+            resp.status()
+        );
     }
 }
