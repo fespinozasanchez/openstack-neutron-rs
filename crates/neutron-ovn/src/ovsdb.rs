@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 use std::time::Duration;
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tracing::warn;
 
@@ -50,29 +50,26 @@ impl OvsdbClient {
             .map_err(|_| OvnError::Connect(format!("Timeout connecting to {addr}")))?
             .map_err(|e| OvnError::Connect(format!("Connect {addr} failed: {e}")))?;
 
-        let (reader, mut writer) = stream.into_split();
+        let (mut reader, mut writer) = stream.into_split();
         let req = json!({
             "id": 1,
             "method": method,
             "params": params
         });
-        let mut payload = serde_json::to_vec(&req).map_err(|e| OvnError::Protocol(e.to_string()))?;
-        payload.push(b'\n');
+        let payload = serde_json::to_vec(&req).map_err(|e| OvnError::Protocol(e.to_string()))?;
 
         tokio::time::timeout(self.timeout, writer.write_all(&payload))
             .await
             .map_err(|_| OvnError::Connect(format!("Timeout writing to {addr}")))?
             .map_err(|e| OvnError::Connect(format!("Write {addr} failed: {e}")))?;
 
-        let mut buf_reader = BufReader::new(reader);
-        let mut line = String::new();
-        tokio::time::timeout(self.timeout, buf_reader.read_line(&mut line))
+        // RFC 7047 OVSDB JSON-RPC 1.0 streams raw JSON objects without a trailing newline.
+        let raw_json = tokio::time::timeout(self.timeout, read_json_object(&mut reader))
             .await
-            .map_err(|_| OvnError::Connect(format!("Timeout reading from {addr}")))?
-            .map_err(|e| OvnError::Connect(format!("Read {addr} failed: {e}")))?;
+            .map_err(|_| OvnError::Connect(format!("Timeout reading from {addr}")))??;
 
-        let resp: Value =
-            serde_json::from_str(&line).map_err(|e| OvnError::Protocol(format!("Invalid JSON: {e}")))?;
+        let resp: Value = serde_json::from_slice(&raw_json)
+            .map_err(|e| OvnError::Protocol(format!("Invalid JSON: {e}")))?;
         if let Some(err) = resp.get("error").filter(|e| !e.is_null()) {
             return Err(OvnError::Transaction(err.to_string()));
         }
@@ -141,6 +138,57 @@ impl OvsdbClient {
             .and_then(|r| r.as_array())
             .cloned()
             .unwrap_or_default())
+    }
+}
+
+async fn read_json_object<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<Vec<u8>, OvnError> {
+    let mut out = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let mut depth: i32 = 0;
+    let mut started = false;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    loop {
+        let n = reader
+            .read(&mut chunk)
+            .await
+            .map_err(|e| OvnError::Connect(format!("Read failed: {e}")))?;
+        if n == 0 {
+            return Err(OvnError::Protocol("Unexpected EOF before complete JSON object".into()));
+        }
+        for &b in &chunk[..n] {
+            if !started {
+                if b == b'{' {
+                    started = true;
+                    depth = 1;
+                    out.push(b);
+                }
+                continue;
+            }
+            out.push(b);
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_string = false;
+                }
+            } else {
+                match b {
+                    b'"' => in_string = true,
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Ok(out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 }
 
