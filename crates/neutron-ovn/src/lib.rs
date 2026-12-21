@@ -1,0 +1,887 @@
+pub mod ovsdb;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use ovsdb::{OvnError, OvsdbClient, ovsdb_map, ovsdb_map_get, ovsdb_set};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use tracing::warn;
+
+pub const OVN_NB_DB: &str = "OVN_Northbound";
+pub const OVN_SB_DB: &str = "OVN_Southbound";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OvnAgentInfo {
+    pub id: String,
+    pub agent_type: String,
+    pub binary: String,
+    pub topic: String,
+    pub host: String,
+    pub admin_state_up: bool,
+    pub alive: bool,
+    pub availability_zone: String,
+    pub description: String,
+    pub created_at: DateTime<Utc>,
+    pub heartbeat_timestamp: DateTime<Utc>,
+    pub configurations: Value,
+}
+
+#[derive(Debug, Clone)]
+pub struct OvnPortSpec {
+    pub port_id: String,
+    pub network_id: String,
+    pub mac_address: String,
+    pub ip_addresses: Vec<String>,
+    pub port_security_enabled: bool,
+    pub host_id: Option<String>,
+    pub device_owner: String,
+    pub device_id: String,
+    pub security_group_ids: Vec<String>,
+    pub parent_port_id: Option<String>,
+    pub vlan_tag: Option<i32>,
+    pub admin_state_up: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct OvnSgRuleSpec {
+    pub rule_id: String,
+    pub sg_id: String,
+    pub direction: String,
+    pub ethertype: String,
+    pub protocol: Option<String>,
+    pub port_range_min: Option<i32>,
+    pub port_range_max: Option<i32>,
+    pub remote_ip_prefix: Option<String>,
+}
+
+/// Strategy trait for OVN NB/SB synchronization so unit tests can use `NoopOvnBackend`.
+#[async_trait]
+pub trait OvnBackend: Send + Sync {
+    async fn health_check(&self) -> Result<(), OvnError>;
+    async fn sync_network_create(
+        &self,
+        network_id: &str,
+        name: &str,
+        network_type: Option<&str>,
+        physical_network: Option<&str>,
+        segmentation_id: Option<i32>,
+    ) -> Result<(), OvnError>;
+    async fn sync_network_delete(&self, network_id: &str) -> Result<(), OvnError>;
+    async fn sync_port_create(&self, spec: &OvnPortSpec) -> Result<(), OvnError>;
+    async fn sync_port_update(&self, spec: &OvnPortSpec) -> Result<(), OvnError>;
+    async fn sync_port_delete(&self, port_id: &str, network_id: &str) -> Result<(), OvnError>;
+    async fn sync_sg_create(&self, sg_id: &str, name: &str) -> Result<(), OvnError>;
+    async fn sync_sg_delete(&self, sg_id: &str) -> Result<(), OvnError>;
+    async fn sync_sg_rule_create(&self, spec: &OvnSgRuleSpec) -> Result<(), OvnError>;
+    async fn sync_sg_rule_delete(&self, rule_id: &str, sg_id: &str) -> Result<(), OvnError>;
+    async fn sync_router_create(&self, router_id: &str, name: &str) -> Result<(), OvnError>;
+    async fn sync_router_delete(&self, router_id: &str) -> Result<(), OvnError>;
+    async fn sync_floatingip_associate(
+        &self,
+        router_id: &str,
+        floating_ip: &str,
+        fixed_ip: &str,
+        port_id: &str,
+    ) -> Result<(), OvnError>;
+    async fn sync_floatingip_disassociate(
+        &self,
+        router_id: &str,
+        floating_ip: &str,
+    ) -> Result<(), OvnError>;
+    async fn sync_address_group_upsert(
+        &self,
+        group_id: &str,
+        addresses: &[String],
+    ) -> Result<(), OvnError>;
+    async fn sync_address_group_delete(&self, group_id: &str) -> Result<(), OvnError>;
+    async fn list_sb_agents(&self) -> Result<Vec<OvnAgentInfo>, OvnError>;
+    async fn list_sb_port_up_map(&self) -> Result<HashMap<String, bool>, OvnError>;
+}
+
+pub struct NoopOvnBackend;
+
+#[async_trait]
+impl OvnBackend for NoopOvnBackend {
+    async fn health_check(&self) -> Result<(), OvnError> {
+        Ok(())
+    }
+    async fn sync_network_create(
+        &self,
+        _network_id: &str,
+        _name: &str,
+        _network_type: Option<&str>,
+        _physical_network: Option<&str>,
+        _segmentation_id: Option<i32>,
+    ) -> Result<(), OvnError> {
+        Ok(())
+    }
+    async fn sync_network_delete(&self, _network_id: &str) -> Result<(), OvnError> {
+        Ok(())
+    }
+    async fn sync_port_create(&self, _spec: &OvnPortSpec) -> Result<(), OvnError> {
+        Ok(())
+    }
+    async fn sync_port_update(&self, _spec: &OvnPortSpec) -> Result<(), OvnError> {
+        Ok(())
+    }
+    async fn sync_port_delete(&self, _port_id: &str, _network_id: &str) -> Result<(), OvnError> {
+        Ok(())
+    }
+    async fn sync_sg_create(&self, _sg_id: &str, _name: &str) -> Result<(), OvnError> {
+        Ok(())
+    }
+    async fn sync_sg_delete(&self, _sg_id: &str) -> Result<(), OvnError> {
+        Ok(())
+    }
+    async fn sync_sg_rule_create(&self, _spec: &OvnSgRuleSpec) -> Result<(), OvnError> {
+        Ok(())
+    }
+    async fn sync_sg_rule_delete(&self, _rule_id: &str, _sg_id: &str) -> Result<(), OvnError> {
+        Ok(())
+    }
+    async fn sync_router_create(&self, _router_id: &str, _name: &str) -> Result<(), OvnError> {
+        Ok(())
+    }
+    async fn sync_router_delete(&self, _router_id: &str) -> Result<(), OvnError> {
+        Ok(())
+    }
+    async fn sync_floatingip_associate(
+        &self,
+        _router_id: &str,
+        _floating_ip: &str,
+        _fixed_ip: &str,
+        _port_id: &str,
+    ) -> Result<(), OvnError> {
+        Ok(())
+    }
+    async fn sync_floatingip_disassociate(
+        &self,
+        _router_id: &str,
+        _floating_ip: &str,
+    ) -> Result<(), OvnError> {
+        Ok(())
+    }
+    async fn sync_address_group_upsert(
+        &self,
+        _group_id: &str,
+        _addresses: &[String],
+    ) -> Result<(), OvnError> {
+        Ok(())
+    }
+    async fn sync_address_group_delete(&self, _group_id: &str) -> Result<(), OvnError> {
+        Ok(())
+    }
+    async fn list_sb_agents(&self) -> Result<Vec<OvnAgentInfo>, OvnError> {
+        Ok(Vec::new())
+    }
+    async fn list_sb_port_up_map(&self) -> Result<HashMap<String, bool>, OvnError> {
+        Ok(HashMap::new())
+    }
+}
+
+pub struct LiveOvnClient {
+    nb: OvsdbClient,
+    sb: OvsdbClient,
+}
+
+impl LiveOvnClient {
+    pub fn new(nb_connections: Vec<String>, sb_connections: Vec<String>) -> Self {
+        Self {
+            nb: OvsdbClient::new(nb_connections),
+            sb: OvsdbClient::new(sb_connections),
+        }
+    }
+
+    pub fn ovn_ls_name(network_id: &str) -> String {
+        format!("neutron-{network_id}")
+    }
+
+    pub fn ovn_lr_name(router_id: &str) -> String {
+        format!("neutron-{router_id}")
+    }
+
+    pub fn ovn_pg_name(sg_id: &str) -> String {
+        format!("pg_{}", sg_id.replace('-', "_"))
+    }
+
+    pub fn ovn_as_name(group_id: &str) -> String {
+        format!("as_v4_{}", group_id.replace('-', "_"))
+    }
+}
+
+#[async_trait]
+impl OvnBackend for LiveOvnClient {
+    async fn health_check(&self) -> Result<(), OvnError> {
+        if self.nb.is_configured() {
+            let _ = self.nb.select(OVN_NB_DB, "NB_Global", vec![], Some(vec!["nb_cfg"])).await?;
+        }
+        Ok(())
+    }
+
+    async fn sync_network_create(
+        &self,
+        network_id: &str,
+        name: &str,
+        network_type: Option<&str>,
+        physical_network: Option<&str>,
+        segmentation_id: Option<i32>,
+    ) -> Result<(), OvnError> {
+        if !self.nb.is_configured() {
+            return Ok(());
+        }
+        let ls_name = Self::ovn_ls_name(network_id);
+        let mut ops = vec![json!({
+            "op": "insert",
+            "table": "Logical_Switch",
+            "uuid-name": "ls_new",
+            "row": {
+                "name": ls_name,
+                "external_ids": ovsdb_map(&[("neutron:network_name", name)])
+            }
+        })];
+
+        if let (Some(ntype), Some(physnet)) = (network_type, physical_network) {
+            if matches!(ntype, "flat" | "vlan") {
+                let provnet_name = format!("provnet-{network_id}");
+                let mut lsp_row = serde_json::Map::new();
+                lsp_row.insert("name".into(), json!(provnet_name));
+                lsp_row.insert("type".into(), json!("localnet"));
+                lsp_row.insert("addresses".into(), ovsdb_set(vec![json!("unknown")]));
+                lsp_row.insert("options".into(), ovsdb_map(&[("network_name", physnet)]));
+                if ntype == "vlan" {
+                    if let Some(tag) = segmentation_id {
+                        lsp_row.insert("tag_request".into(), json!(tag));
+                    }
+                }
+                ops.push(json!({
+                    "op": "insert",
+                    "table": "Logical_Switch_Port",
+                    "uuid-name": "lsp_localnet",
+                    "row": Value::Object(lsp_row)
+                }));
+                ops.push(json!({
+                    "op": "mutate",
+                    "table": "Logical_Switch",
+                    "where": [["name", "==", ls_name]],
+                    "mutations": [["ports", "insert", ["named-uuid", "lsp_localnet"]]]
+                }));
+            }
+        }
+        if let Err(e) = self.nb.transact(OVN_NB_DB, ops).await {
+            warn!("OVN NB sync_network_create({network_id}) non-fatal: {e}");
+        }
+        Ok(())
+    }
+
+    async fn sync_network_delete(&self, network_id: &str) -> Result<(), OvnError> {
+        if !self.nb.is_configured() {
+            return Ok(());
+        }
+        let ls_name = Self::ovn_ls_name(network_id);
+        let _ = self
+            .nb
+            .transact(
+                OVN_NB_DB,
+                vec![json!({
+                    "op": "delete",
+                    "table": "Logical_Switch",
+                    "where": [["name", "==", ls_name]]
+                })],
+            )
+            .await;
+        Ok(())
+    }
+
+    async fn sync_port_create(&self, spec: &OvnPortSpec) -> Result<(), OvnError> {
+        if !self.nb.is_configured() {
+            return Ok(());
+        }
+        let ls_name = Self::ovn_ls_name(&spec.network_id);
+        let addr_entry = if spec.ip_addresses.is_empty() {
+            spec.mac_address.clone()
+        } else {
+            format!("{} {}", spec.mac_address, spec.ip_addresses.join(" "))
+        };
+        let port_sec = if spec.port_security_enabled {
+            ovsdb_set(vec![json!(addr_entry)])
+        } else {
+            ovsdb_set(vec![])
+        };
+        let mut options = Vec::new();
+        if let Some(h) = spec.host_id.as_deref().filter(|s| !s.is_empty()) {
+            options.push(("requested-chassis", h));
+        }
+        let mut row = serde_json::Map::new();
+        row.insert("name".into(), json!(spec.port_id));
+        row.insert("enabled".into(), json!(spec.admin_state_up));
+        row.insert("addresses".into(), ovsdb_set(vec![json!(addr_entry)]));
+        row.insert("port_security".into(), port_sec);
+        row.insert("options".into(), ovsdb_map(&options));
+        row.insert(
+            "external_ids".into(),
+            ovsdb_map(&[
+                ("neutron:network_name", &ls_name),
+                ("neutron:device_id", &spec.device_id),
+                ("neutron:device_owner", &spec.device_owner),
+            ]),
+        );
+        if let Some(parent) = &spec.parent_port_id {
+            row.insert("parent_name".into(), json!(parent));
+        }
+        if let Some(tag) = spec.vlan_tag {
+            row.insert("tag_request".into(), json!(tag));
+        }
+
+        let mut ops = vec![
+            json!({
+                "op": "insert",
+                "table": "Logical_Switch_Port",
+                "uuid-name": "lsp_new",
+                "row": Value::Object(row)
+            }),
+            json!({
+                "op": "mutate",
+                "table": "Logical_Switch",
+                "where": [["name", "==", ls_name]],
+                "mutations": [["ports", "insert", ["named-uuid", "lsp_new"]]]
+            }),
+        ];
+        for sg_id in &spec.security_group_ids {
+            ops.push(json!({
+                "op": "mutate",
+                "table": "Port_Group",
+                "where": [["name", "==", Self::ovn_pg_name(sg_id)]],
+                "mutations": [["ports", "insert", ["named-uuid", "lsp_new"]]]
+            }));
+        }
+        if let Err(e) = self.nb.transact(OVN_NB_DB, ops).await {
+            warn!("OVN NB sync_port_create({}) non-fatal: {e}", spec.port_id);
+        }
+        Ok(())
+    }
+
+    async fn sync_port_update(&self, spec: &OvnPortSpec) -> Result<(), OvnError> {
+        if !self.nb.is_configured() {
+            return Ok(());
+        }
+        let addr_entry = if spec.ip_addresses.is_empty() {
+            spec.mac_address.clone()
+        } else {
+            format!("{} {}", spec.mac_address, spec.ip_addresses.join(" "))
+        };
+        let mut options = Vec::new();
+        if let Some(h) = spec.host_id.as_deref().filter(|s| !s.is_empty()) {
+            options.push(("requested-chassis", h));
+        }
+        let op = json!({
+            "op": "update",
+            "table": "Logical_Switch_Port",
+            "where": [["name", "==", spec.port_id]],
+            "row": {
+                "enabled": spec.admin_state_up,
+                "addresses": ovsdb_set(vec![json!(addr_entry)]),
+                "options": ovsdb_map(&options)
+            }
+        });
+        if let Err(e) = self.nb.transact(OVN_NB_DB, vec![op]).await {
+            warn!("OVN NB sync_port_update({}) non-fatal: {e}", spec.port_id);
+        }
+        Ok(())
+    }
+
+    async fn sync_port_delete(&self, port_id: &str, network_id: &str) -> Result<(), OvnError> {
+        if !self.nb.is_configured() {
+            return Ok(());
+        }
+        let rows = self
+            .nb
+            .select(
+                OVN_NB_DB,
+                "Logical_Switch_Port",
+                vec![json!(["name", "==", port_id])],
+                Some(vec!["_uuid"]),
+            )
+            .await
+            .unwrap_or_default();
+        let Some(uuid_val) = rows.first().and_then(|r| r.get("_uuid")).cloned() else {
+            return Ok(());
+        };
+        let ls_name = Self::ovn_ls_name(network_id);
+        let _ = self
+            .nb
+            .transact(
+                OVN_NB_DB,
+                vec![
+                    json!({
+                        "op": "mutate",
+                        "table": "Logical_Switch",
+                        "where": [["name", "==", ls_name]],
+                        "mutations": [["ports", "delete", uuid_val]]
+                    }),
+                    json!({
+                        "op": "delete",
+                        "table": "Logical_Switch_Port",
+                        "where": [["name", "==", port_id]]
+                    }),
+                ],
+            )
+            .await;
+        Ok(())
+    }
+
+    async fn sync_sg_create(&self, sg_id: &str, name: &str) -> Result<(), OvnError> {
+        if !self.nb.is_configured() {
+            return Ok(());
+        }
+        let _ = self
+            .nb
+            .transact(
+                OVN_NB_DB,
+                vec![json!({
+                    "op": "insert",
+                    "table": "Port_Group",
+                    "row": {
+                        "name": Self::ovn_pg_name(sg_id),
+                        "external_ids": ovsdb_map(&[("neutron:security_group_id", sg_id), ("neutron:security_group_name", name)])
+                    }
+                })],
+            )
+            .await;
+        Ok(())
+    }
+
+    async fn sync_sg_delete(&self, sg_id: &str) -> Result<(), OvnError> {
+        if !self.nb.is_configured() {
+            return Ok(());
+        }
+        let _ = self
+            .nb
+            .transact(
+                OVN_NB_DB,
+                vec![json!({
+                    "op": "delete",
+                    "table": "Port_Group",
+                    "where": [["name", "==", Self::ovn_pg_name(sg_id)]]
+                })],
+            )
+            .await;
+        Ok(())
+    }
+
+    async fn sync_sg_rule_create(&self, spec: &OvnSgRuleSpec) -> Result<(), OvnError> {
+        if !self.nb.is_configured() {
+            return Ok(());
+        }
+        let pg = Self::ovn_pg_name(&spec.sg_id);
+        let (direction, port_dir) = if spec.direction == "ingress" {
+            ("to-lport", "outport")
+        } else {
+            ("from-lport", "inport")
+        };
+        let ip_ver = if spec.ethertype.eq_ignore_ascii_case("IPv6") {
+            "ip6"
+        } else {
+            "ip4"
+        };
+        let mut match_parts = vec![format!("{port_dir} == @{pg}"), ip_ver.to_string()];
+        if let Some(cidr) = &spec.remote_ip_prefix {
+            let field = if spec.direction == "ingress" { "src" } else { "dst" };
+            match_parts.push(format!("{ip_ver}.{field} == {cidr}"));
+        }
+        if let Some(proto) = &spec.protocol {
+            match_parts.push(proto.to_lowercase());
+            if let (Some(min), Some(max)) = (spec.port_range_min, spec.port_range_max) {
+                let p = proto.to_lowercase();
+                if matches!(p.as_str(), "tcp" | "udp" | "sctp") {
+                    if min == max {
+                        match_parts.push(format!("{p}.dst == {min}"));
+                    } else {
+                        match_parts.push(format!("{min} <= {p}.dst <= {max}"));
+                    }
+                }
+            }
+        }
+        let match_expr = match_parts.join(" && ");
+        let _ = self
+            .nb
+            .transact(
+                OVN_NB_DB,
+                vec![
+                    json!({
+                        "op": "insert",
+                        "table": "ACL",
+                        "uuid-name": "acl_new",
+                        "row": {
+                            "direction": direction,
+                            "priority": 1002,
+                            "match": match_expr,
+                            "action": "allow-related",
+                            "external_ids": ovsdb_map(&[("neutron:security_group_rule_id", &spec.rule_id)])
+                        }
+                    }),
+                    json!({
+                        "op": "mutate",
+                        "table": "Port_Group",
+                        "where": [["name", "==", pg]],
+                        "mutations": [["acls", "insert", ["named-uuid", "acl_new"]]]
+                    }),
+                ],
+            )
+            .await;
+        Ok(())
+    }
+
+    async fn sync_sg_rule_delete(&self, rule_id: &str, sg_id: &str) -> Result<(), OvnError> {
+        if !self.nb.is_configured() {
+            return Ok(());
+        }
+        let acls = self
+            .nb
+            .select(OVN_NB_DB, "ACL", vec![], Some(vec!["_uuid", "external_ids"]))
+            .await
+            .unwrap_or_default();
+        let found = acls.into_iter().find(|r| {
+            r.get("external_ids")
+                .and_then(|m| ovsdb_map_get(m, "neutron:security_group_rule_id"))
+                == Some(rule_id)
+        });
+        if let Some(uuid_val) = found.and_then(|r| r.get("_uuid").cloned()) {
+            let _ = self
+                .nb
+                .transact(
+                    OVN_NB_DB,
+                    vec![
+                        json!({
+                            "op": "mutate",
+                            "table": "Port_Group",
+                            "where": [["name", "==", Self::ovn_pg_name(sg_id)]],
+                            "mutations": [["acls", "delete", uuid_val]]
+                        }),
+                        json!({
+                            "op": "delete",
+                            "table": "ACL",
+                            "where": [["_uuid", "==", uuid_val]]
+                        }),
+                    ],
+                )
+                .await;
+        }
+        Ok(())
+    }
+
+    async fn sync_router_create(&self, router_id: &str, name: &str) -> Result<(), OvnError> {
+        if !self.nb.is_configured() {
+            return Ok(());
+        }
+        let _ = self
+            .nb
+            .transact(
+                OVN_NB_DB,
+                vec![json!({
+                    "op": "insert",
+                    "table": "Logical_Router",
+                    "row": {
+                        "name": Self::ovn_lr_name(router_id),
+                        "external_ids": ovsdb_map(&[("neutron:router_name", name)])
+                    }
+                })],
+            )
+            .await;
+        Ok(())
+    }
+
+    async fn sync_router_delete(&self, router_id: &str) -> Result<(), OvnError> {
+        if !self.nb.is_configured() {
+            return Ok(());
+        }
+        let _ = self
+            .nb
+            .transact(
+                OVN_NB_DB,
+                vec![json!({
+                    "op": "delete",
+                    "table": "Logical_Router",
+                    "where": [["name", "==", Self::ovn_lr_name(router_id)]]
+                })],
+            )
+            .await;
+        Ok(())
+    }
+
+    async fn sync_floatingip_associate(
+        &self,
+        router_id: &str,
+        floating_ip: &str,
+        fixed_ip: &str,
+        port_id: &str,
+    ) -> Result<(), OvnError> {
+        if !self.nb.is_configured() {
+            return Ok(());
+        }
+        let _ = self
+            .nb
+            .transact(
+                OVN_NB_DB,
+                vec![
+                    json!({
+                        "op": "insert",
+                        "table": "NAT",
+                        "uuid-name": "nat_fip",
+                        "row": {
+                            "type": "dnat_and_snat",
+                            "external_ip": floating_ip,
+                            "logical_ip": fixed_ip,
+                            "logical_port": port_id
+                        }
+                    }),
+                    json!({
+                        "op": "mutate",
+                        "table": "Logical_Router",
+                        "where": [["name", "==", Self::ovn_lr_name(router_id)]],
+                        "mutations": [["nat", "insert", ["named-uuid", "nat_fip"]]]
+                    }),
+                ],
+            )
+            .await;
+        Ok(())
+    }
+
+    async fn sync_floatingip_disassociate(
+        &self,
+        router_id: &str,
+        floating_ip: &str,
+    ) -> Result<(), OvnError> {
+        if !self.nb.is_configured() {
+            return Ok(());
+        }
+        let rows = self
+            .nb
+            .select(
+                OVN_NB_DB,
+                "NAT",
+                vec![
+                    json!(["type", "==", "dnat_and_snat"]),
+                    json!(["external_ip", "==", floating_ip]),
+                ],
+                Some(vec!["_uuid"]),
+            )
+            .await
+            .unwrap_or_default();
+        if let Some(uuid_val) = rows.first().and_then(|r| r.get("_uuid")).cloned() {
+            let _ = self
+                .nb
+                .transact(
+                    OVN_NB_DB,
+                    vec![
+                        json!({
+                            "op": "mutate",
+                            "table": "Logical_Router",
+                            "where": [["name", "==", Self::ovn_lr_name(router_id)]],
+                            "mutations": [["nat", "delete", uuid_val]]
+                        }),
+                        json!({
+                            "op": "delete",
+                            "table": "NAT",
+                            "where": [["_uuid", "==", uuid_val]]
+                        }),
+                    ],
+                )
+                .await;
+        }
+        Ok(())
+    }
+
+    async fn sync_address_group_upsert(
+        &self,
+        group_id: &str,
+        addresses: &[String],
+    ) -> Result<(), OvnError> {
+        if !self.nb.is_configured() {
+            return Ok(());
+        }
+        let name = Self::ovn_as_name(group_id);
+        let addrs: Vec<Value> = addresses.iter().map(|a| json!(a)).collect();
+        let existing = self
+            .nb
+            .select(
+                OVN_NB_DB,
+                "Address_Set",
+                vec![json!(["name", "==", name])],
+                Some(vec!["_uuid"]),
+            )
+            .await
+            .unwrap_or_default();
+        if existing.is_empty() {
+            let _ = self
+                .nb
+                .transact(
+                    OVN_NB_DB,
+                    vec![json!({
+                        "op": "insert",
+                        "table": "Address_Set",
+                        "row": { "name": name, "addresses": ovsdb_set(addrs) }
+                    })],
+                )
+                .await;
+        } else {
+            let _ = self
+                .nb
+                .transact(
+                    OVN_NB_DB,
+                    vec![json!({
+                        "op": "update",
+                        "table": "Address_Set",
+                        "where": [["name", "==", name]],
+                        "row": { "addresses": ovsdb_set(addrs) }
+                    })],
+                )
+                .await;
+        }
+        Ok(())
+    }
+
+    async fn sync_address_group_delete(&self, group_id: &str) -> Result<(), OvnError> {
+        if !self.nb.is_configured() {
+            return Ok(());
+        }
+        let _ = self
+            .nb
+            .transact(
+                OVN_NB_DB,
+                vec![json!({
+                    "op": "delete",
+                    "table": "Address_Set",
+                    "where": [["name", "==", Self::ovn_as_name(group_id)]]
+                })],
+            )
+            .await;
+        Ok(())
+    }
+
+    async fn list_sb_agents(&self) -> Result<Vec<OvnAgentInfo>, OvnError> {
+        if !self.sb.is_configured() {
+            return Ok(Vec::new());
+        }
+        let chassis_rows = self
+            .sb
+            .select(
+                OVN_SB_DB,
+                "Chassis",
+                vec![],
+                Some(vec!["name", "hostname", "other_config", "external_ids"]),
+            )
+            .await
+            .unwrap_or_default();
+        let priv_rows = self
+            .sb
+            .select(
+                OVN_SB_DB,
+                "Chassis_Private",
+                vec![],
+                Some(vec!["name", "nb_cfg_timestamp", "external_ids"]),
+            )
+            .await
+            .unwrap_or_default();
+
+        let mut priv_by_name: HashMap<String, Value> = HashMap::new();
+        for p in priv_rows {
+            if let Some(n) = p["name"].as_str() {
+                priv_by_name.insert(n.to_string(), p);
+            }
+        }
+
+        let now = Utc::now();
+        let mut agents = Vec::new();
+        for ch in chassis_rows {
+            let cname = ch["name"].as_str().unwrap_or_default().to_string();
+            let host = ch["hostname"].as_str().unwrap_or(&cname).to_string();
+            let cms_opts = ch
+                .get("other_config")
+                .and_then(|m| ovsdb_map_get(m, "ovn-cms-options"))
+                .unwrap_or("");
+            let is_gw = cms_opts.contains("enable-chassis-as-gw");
+            let bridge_maps = ch
+                .get("other_config")
+                .and_then(|m| ovsdb_map_get(m, "ovn-bridge-mappings"))
+                .unwrap_or("");
+            let agent_type = if is_gw {
+                "OVN Controller Gateway agent"
+            } else {
+                "OVN Controller agent"
+            };
+
+            let hb = priv_by_name
+                .get(&cname)
+                .and_then(|p| p["nb_cfg_timestamp"].as_i64())
+                .and_then(DateTime::<Utc>::from_timestamp_millis)
+                .unwrap_or(now);
+
+            agents.push(OvnAgentInfo {
+                id: cname.clone(),
+                agent_type: agent_type.to_string(),
+                binary: "ovn-controller".to_string(),
+                topic: "n/a".to_string(),
+                host: host.clone(),
+                admin_state_up: true,
+                alive: true,
+                availability_zone: "nova".to_string(),
+                description: String::new(),
+                created_at: hb,
+                heartbeat_timestamp: hb,
+                configurations: json!({
+                    "chassis_name": cname,
+                    "bridge-mappings": bridge_maps,
+                    "enable-chassis-as-gw": is_gw
+                }),
+            });
+
+            if let Some(priv_row) = priv_by_name.get(&cname) {
+                if let Some(meta_id) = priv_row
+                    .get("external_ids")
+                    .and_then(|m| ovsdb_map_get(m, "neutron:ovn-metadata-id"))
+                {
+                    agents.push(OvnAgentInfo {
+                        id: meta_id.to_string(),
+                        agent_type: "OVN Metadata agent".to_string(),
+                        binary: "neutron-ovn-metadata-agent".to_string(),
+                        topic: "n/a".to_string(),
+                        host,
+                        admin_state_up: true,
+                        alive: true,
+                        availability_zone: "nova".to_string(),
+                        description: String::new(),
+                        created_at: hb,
+                        heartbeat_timestamp: hb,
+                        configurations: json!({ "chassis_name": cname }),
+                    });
+                }
+            }
+        }
+        Ok(agents)
+    }
+
+    async fn list_sb_port_up_map(&self) -> Result<HashMap<String, bool>, OvnError> {
+        if !self.sb.is_configured() {
+            return Ok(HashMap::new());
+        }
+        let rows = self
+            .sb
+            .select(
+                OVN_SB_DB,
+                "Port_Binding",
+                vec![],
+                Some(vec!["logical_port", "up"]),
+            )
+            .await
+            .unwrap_or_default();
+        let mut map = HashMap::with_capacity(rows.len());
+        for r in rows {
+            if let Some(lp) = r["logical_port"].as_str() {
+                let up = r["up"].as_bool().unwrap_or(false);
+                map.insert(lp.to_string(), up);
+            }
+        }
+        Ok(map)
+    }
+}
