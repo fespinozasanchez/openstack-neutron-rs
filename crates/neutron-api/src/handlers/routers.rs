@@ -27,7 +27,7 @@ pub async fn list_routers(
         .await?
         .into_iter()
         .filter(|r| auth.is_admin || Some(r.project_id.as_str()) == pid)
-        .map(|r| router_json(&r))
+        .map(|r| router_json(&r, &st.cfg.default_availability_zones))
         .collect();
     Ok((
         StatusCode::OK,
@@ -41,12 +41,15 @@ pub async fn get_router(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "get_router", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "get_router", &PolicyTarget::default()).await?;
     let r = st.db()?.get_router(&id).await?;
+    if !auth.is_owner(&r.project_id) {
+        return Err(ApiError::not_found(format!("Router {id}")));
+    }
     Ok((
         StatusCode::OK,
         standard_headers(),
-        Json(json!({ "router": router_json(&r) })),
+        Json(json!({ "router": router_json(&r, &st.cfg.default_availability_zones) })),
     ))
 }
 
@@ -80,7 +83,7 @@ pub async fn create_router(
     Ok((
         StatusCode::CREATED,
         standard_headers(),
-        Json(json!({ "router": router_json(&r) })),
+        Json(json!({ "router": router_json(&r, &st.cfg.default_availability_zones) })),
     ))
 }
 
@@ -90,7 +93,11 @@ pub async fn update_router(
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "update_router", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "update_router", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_router(&id).await?;
+    if !auth.is_owner(&existing.project_id) {
+        return Err(ApiError::forbidden("Not allowed to update router"));
+    }
     let req = body
         .get("router")
         .ok_or_else(|| ApiError::bad_request("Missing 'router' body"))?;
@@ -121,7 +128,7 @@ pub async fn update_router(
     Ok((
         StatusCode::OK,
         standard_headers(),
-        Json(json!({ "router": router_json(&r) })),
+        Json(json!({ "router": router_json(&r, &st.cfg.default_availability_zones) })),
     ))
 }
 
@@ -130,7 +137,11 @@ pub async fn delete_router(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "delete_router", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "delete_router", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_router(&id).await?;
+    if !auth.is_owner(&existing.project_id) {
+        return Err(ApiError::forbidden("Not allowed to delete router"));
+    }
     st.db()?.delete_router(&id).await?;
     let _ = st.ovn.sync_router_delete(&id).await;
     st.metrics.inc_ovn();
@@ -143,7 +154,11 @@ pub async fn add_router_interface(
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "add_router_interface", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "add_router_interface", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_router(&id).await?;
+    if !auth.is_owner(&existing.project_id) {
+        return Err(ApiError::forbidden("Not allowed to modify router"));
+    }
     let res = st
         .db()?
         .add_router_interface(&id, body["subnet_id"].as_str(), body["port_id"].as_str())
@@ -157,7 +172,11 @@ pub async fn remove_router_interface(
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "remove_router_interface", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "remove_router_interface", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_router(&id).await?;
+    if !auth.is_owner(&existing.project_id) {
+        return Err(ApiError::forbidden("Not allowed to modify router"));
+    }
     let res = st
         .db()?
         .remove_router_interface(&id, body["subnet_id"].as_str(), body["port_id"].as_str())
@@ -171,8 +190,11 @@ pub async fn add_extraroutes(
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "update_router", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "update_router", &PolicyTarget::default()).await?;
     let cur = st.db()?.get_router(&id).await?;
+    if !auth.is_owner(&cur.project_id) {
+        return Err(ApiError::forbidden("Not allowed to update router"));
+    }
     let mut routes = cur.routes;
     if let Some(arr) = body["router"]["routes"].as_array() {
         for x in arr {
@@ -193,7 +215,7 @@ pub async fn add_extraroutes(
     Ok((
         StatusCode::OK,
         standard_headers(),
-        Json(json!({ "router": router_json(&r) })),
+        Json(json!({ "router": router_json(&r, &st.cfg.default_availability_zones) })),
     ))
 }
 
@@ -203,8 +225,11 @@ pub async fn remove_extraroutes(
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "update_router", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "update_router", &PolicyTarget::default()).await?;
     let cur = st.db()?.get_router(&id).await?;
+    if !auth.is_owner(&cur.project_id) {
+        return Err(ApiError::forbidden("Not allowed to update router"));
+    }
     let mut routes = cur.routes;
     if let Some(arr) = body["router"]["routes"].as_array() {
         for x in arr {
@@ -220,7 +245,85 @@ pub async fn remove_extraroutes(
     Ok((
         StatusCode::OK,
         standard_headers(),
-        Json(json!({ "router": router_json(&r) })),
+        Json(json!({ "router": router_json(&r, &st.cfg.default_availability_zones) })),
+    ))
+}
+
+pub async fn add_external_gateways(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_router", &PolicyTarget::default()).await?;
+    let cur = st.db()?.get_router(&id).await?;
+    if !auth.is_owner(&cur.project_id) {
+        return Err(ApiError::forbidden("Not allowed to update router"));
+    }
+    let gw = body["router"]["external_gateways"]
+        .as_array()
+        .and_then(|a| a.first());
+    let r = if let Some(g) = gw {
+        st.db()?
+            .update_router(&id, None, None, None, None, Some(Some(g)))
+            .await?
+    } else {
+        cur
+    };
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "router": router_json(&r, &st.cfg.default_availability_zones) })),
+    ))
+}
+
+pub async fn update_external_gateways(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_router", &PolicyTarget::default()).await?;
+    let cur = st.db()?.get_router(&id).await?;
+    if !auth.is_owner(&cur.project_id) {
+        return Err(ApiError::forbidden("Not allowed to update router"));
+    }
+    let gw = body["router"]["external_gateways"]
+        .as_array()
+        .and_then(|a| a.first());
+    let r = if let Some(g) = gw {
+        st.db()?
+            .update_router(&id, None, None, None, None, Some(Some(g)))
+            .await?
+    } else {
+        cur
+    };
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "router": router_json(&r, &st.cfg.default_availability_zones) })),
+    ))
+}
+
+pub async fn remove_external_gateways(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(_body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_router", &PolicyTarget::default()).await?;
+    let cur = st.db()?.get_router(&id).await?;
+    if !auth.is_owner(&cur.project_id) {
+        return Err(ApiError::forbidden("Not allowed to update router"));
+    }
+    let r = st
+        .db()?
+        .update_router(&id, None, None, None, None, Some(None))
+        .await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "router": router_json(&r, &st.cfg.default_availability_zones) })),
     ))
 }
 
@@ -253,8 +356,11 @@ pub async fn get_floatingip(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "get_floatingip", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "get_floatingip", &PolicyTarget::default()).await?;
     let f = st.db()?.get_floatingip(&id).await?;
+    if !auth.is_owner(&f.project_id) {
+        return Err(ApiError::not_found(format!("FloatingIP {id}")));
+    }
     Ok((
         StatusCode::OK,
         standard_headers(),
@@ -311,8 +417,11 @@ pub async fn update_floatingip(
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "update_floatingip", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "update_floatingip", &PolicyTarget::default()).await?;
     let prev = st.db()?.get_floatingip(&id).await?;
+    if !auth.is_owner(&prev.project_id) {
+        return Err(ApiError::forbidden("Not allowed to update floating IP"));
+    }
     let req = body
         .get("floatingip")
         .ok_or_else(|| ApiError::bad_request("Missing 'floatingip' body"))?;
@@ -350,7 +459,11 @@ pub async fn delete_floatingip(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "delete_floatingip", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "delete_floatingip", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_floatingip(&id).await?;
+    if !auth.is_owner(&existing.project_id) {
+        return Err(ApiError::forbidden("Not allowed to delete floating IP"));
+    }
     let deleted = st.db()?.delete_floatingip(&id).await?;
     if let Some(rid) = &deleted.router_id {
         let _ = st
@@ -368,13 +481,36 @@ pub async fn list_port_forwardings(
     State(st): State<SharedState>,
     headers: HeaderMap,
     Path(fip_id): Path<String>,
+    Query(params): Query<Vec<(String, String)>>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "get_floatingip", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "get_floatingip", &PolicyTarget::default()).await?;
+    let fip = st.db()?.get_floatingip(&fip_id).await?;
+    if !auth.is_owner(&fip.project_id) {
+        return Err(ApiError::not_found(format!("FloatingIP {fip_id}")));
+    }
     let list = st.db()?.list_port_forwardings(&fip_id).await?;
     Ok((
         StatusCode::OK,
         standard_headers(),
-        Json(json!({ "port_forwardings": list })),
+        Json(json!({ "port_forwardings": filter_json_list(list, &params) })),
+    ))
+}
+
+pub async fn get_port_forwarding(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path((fip_id, pf_id)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "get_floatingip", &PolicyTarget::default()).await?;
+    let fip = st.db()?.get_floatingip(&fip_id).await?;
+    if !auth.is_owner(&fip.project_id) {
+        return Err(ApiError::not_found(format!("FloatingIP {fip_id}")));
+    }
+    let pf = st.db()?.get_port_forwarding(&fip_id, &pf_id).await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "port_forwarding": pf })),
     ))
 }
 
@@ -384,7 +520,11 @@ pub async fn create_port_forwarding(
     Path(fip_id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "create_floatingip_port_forwarding", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "create_floatingip_port_forwarding", &PolicyTarget::default()).await?;
+    let fip = st.db()?.get_floatingip(&fip_id).await?;
+    if !auth.is_owner(&fip.project_id) {
+        return Err(ApiError::forbidden("Not allowed to create port forwarding on this floating IP"));
+    }
     let req = body
         .get("port_forwarding")
         .ok_or_else(|| ApiError::bad_request("Missing 'port_forwarding' body"))?;
@@ -406,12 +546,49 @@ pub async fn create_port_forwarding(
     ))
 }
 
+pub async fn update_port_forwarding(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path((fip_id, pf_id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_floatingip_port_forwarding", &PolicyTarget::default()).await?;
+    let fip = st.db()?.get_floatingip(&fip_id).await?;
+    if !auth.is_owner(&fip.project_id) {
+        return Err(ApiError::forbidden("Not allowed to update port forwarding on this floating IP"));
+    }
+    let req = body
+        .get("port_forwarding")
+        .ok_or_else(|| ApiError::bad_request("Missing 'port_forwarding' body"))?;
+    let pf = st
+        .db()?
+        .update_port_forwarding(
+            &fip_id,
+            &pf_id,
+            req["internal_port_id"].as_str(),
+            req["protocol"].as_str(),
+            req["internal_ip_address"].as_str(),
+            req["internal_port"].as_i64().map(|v| v as i32),
+            req["external_port"].as_i64().map(|v| v as i32),
+        )
+        .await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "port_forwarding": pf })),
+    ))
+}
+
 pub async fn delete_port_forwarding(
     State(st): State<SharedState>,
     headers: HeaderMap,
     Path((fip_id, pf_id)): Path<(String, String)>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "delete_floatingip_port_forwarding", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "delete_floatingip_port_forwarding", &PolicyTarget::default()).await?;
+    let fip = st.db()?.get_floatingip(&fip_id).await?;
+    if !auth.is_owner(&fip.project_id) {
+        return Err(ApiError::forbidden("Not allowed to delete port forwarding on this floating IP"));
+    }
     st.db()?.delete_port_forwarding(&fip_id, &pf_id).await?;
     Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
@@ -420,12 +597,110 @@ pub async fn list_conntrack_helpers(
     State(st): State<SharedState>,
     headers: HeaderMap,
     Path(router_id): Path<String>,
+    Query(params): Query<Vec<(String, String)>>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "get_router", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "get_router", &PolicyTarget::default()).await?;
+    let r = st.db()?.get_router(&router_id).await?;
+    if !auth.is_owner(&r.project_id) {
+        return Err(ApiError::not_found(format!("Router {router_id}")));
+    }
     let list = st.db()?.list_conntrack_helpers(&router_id).await?;
     Ok((
         StatusCode::OK,
         standard_headers(),
-        Json(json!({ "conntrack_helpers": list })),
+        Json(json!({ "conntrack_helpers": filter_json_list(list, &params) })),
     ))
+}
+
+pub async fn get_conntrack_helper(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path((router_id, ch_id)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "get_router", &PolicyTarget::default()).await?;
+    let r = st.db()?.get_router(&router_id).await?;
+    if !auth.is_owner(&r.project_id) {
+        return Err(ApiError::not_found(format!("Router {router_id}")));
+    }
+    let ch = st.db()?.get_conntrack_helper(&router_id, &ch_id).await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "conntrack_helper": ch })),
+    ))
+}
+
+pub async fn create_conntrack_helper(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(router_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "create_conntrack_helper", &PolicyTarget::default()).await?;
+    let r = st.db()?.get_router(&router_id).await?;
+    if !auth.is_owner(&r.project_id) {
+        return Err(ApiError::forbidden("Not allowed to modify router conntrack helpers"));
+    }
+    let req = body
+        .get("conntrack_helper")
+        .ok_or_else(|| ApiError::bad_request("Missing 'conntrack_helper' body"))?;
+    let ch = st
+        .db()?
+        .create_conntrack_helper(
+            &router_id,
+            req["protocol"].as_str().unwrap_or("tcp"),
+            req["port"].as_i64().unwrap_or(0) as i32,
+            req["helper"].as_str().unwrap_or_default(),
+        )
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        standard_headers(),
+        Json(json!({ "conntrack_helper": ch })),
+    ))
+}
+
+pub async fn update_conntrack_helper(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path((router_id, ch_id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_conntrack_helper", &PolicyTarget::default()).await?;
+    let r = st.db()?.get_router(&router_id).await?;
+    if !auth.is_owner(&r.project_id) {
+        return Err(ApiError::forbidden("Not allowed to modify router conntrack helpers"));
+    }
+    let req = body
+        .get("conntrack_helper")
+        .ok_or_else(|| ApiError::bad_request("Missing 'conntrack_helper' body"))?;
+    let ch = st
+        .db()?
+        .update_conntrack_helper(
+            &router_id,
+            &ch_id,
+            req["protocol"].as_str(),
+            req["port"].as_i64().map(|v| v as i32),
+            req["helper"].as_str(),
+        )
+        .await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "conntrack_helper": ch })),
+    ))
+}
+
+pub async fn delete_conntrack_helper(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path((router_id, ch_id)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "delete_conntrack_helper", &PolicyTarget::default()).await?;
+    let r = st.db()?.get_router(&router_id).await?;
+    if !auth.is_owner(&r.project_id) {
+        return Err(ApiError::forbidden("Not allowed to delete router conntrack helpers"));
+    }
+    st.db()?.delete_conntrack_helper(&router_id, &ch_id).await?;
+    Ok((StatusCode::NO_CONTENT, standard_headers()))
 }

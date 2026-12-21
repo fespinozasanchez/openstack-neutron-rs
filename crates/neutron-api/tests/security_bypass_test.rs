@@ -97,6 +97,118 @@ async fn all_protected_endpoints_reject_missing_or_invalid_token() {
         (Method::GET, "/v2.0/metering/metering-labels"),
         (Method::GET, "/v2.0/bgp-speakers"),
         (Method::GET, "/v2.0/bgp-peers"),
+        // Newly added routes & verbs
+        (Method::PUT, "/v2.0/subnetpools/sp-1"),
+        (Method::GET, "/v2.0/address-scopes/as-1"),
+        (Method::PUT, "/v2.0/address-scopes/as-1"),
+        (Method::GET, "/v2.0/address-groups/ag-1"),
+        (Method::PUT, "/v2.0/address-groups/ag-1"),
+        (Method::PUT, "/v2.0/trunks/tr-1"),
+        (Method::PUT, "/v2.0/rbac-policies/rp-1"),
+        (Method::PUT, "/v2.0/policies/rp-1"),
+        (Method::PUT, "/v2.0/agents/ag-1"),
+        (Method::DELETE, "/v2.0/agents/ag-1"),
+        (Method::PUT, "/v2.0/qos/policies/qp-1"),
+        (Method::GET, "/v2.0/qos/rule-types/bandwidth_limit"),
+        (Method::GET, "/v2.0/qos/policies/qp-1/bandwidth_limit_rules"),
+        (Method::GET, "/v2.0/qos/policies/qp-1/bandwidth_limit_rules/r-1"),
+        (Method::PUT, "/v2.0/qos/policies/qp-1/bandwidth_limit_rules/r-1"),
+        (Method::GET, "/v2.0/qos/policies/qp-1/dscp_marking_rules"),
+        (Method::GET, "/v2.0/qos/policies/qp-1/dscp_marking_rules/r-1"),
+        (Method::PUT, "/v2.0/qos/policies/qp-1/dscp_marking_rules/r-1"),
+        (Method::GET, "/v2.0/qos/policies/qp-1/tags"),
+        (Method::PUT, "/v2.0/qos/policies/qp-1/tags"),
+        (Method::DELETE, "/v2.0/qos/policies/qp-1/tags"),
+        (Method::GET, "/v2.0/qos/policies/qp-1/tags/prod"),
+        (Method::PUT, "/v2.0/qos/policies/qp-1/tags/prod"),
+        (Method::DELETE, "/v2.0/qos/policies/qp-1/tags/prod"),
+        (Method::GET, "/v2.0/floatingips/f-1/port_forwardings/pf-1"),
+        (Method::PUT, "/v2.0/floatingips/f-1/port_forwardings/pf-1"),
+        (Method::POST, "/v2.0/routers/r-1/conntrack_helpers"),
+        (Method::GET, "/v2.0/routers/r-1/conntrack_helpers/ch-1"),
+        (Method::PUT, "/v2.0/routers/r-1/conntrack_helpers/ch-1"),
+        (Method::DELETE, "/v2.0/routers/r-1/conntrack_helpers/ch-1"),
+        (Method::PUT, "/v2.0/routers/r-1/add_external_gateways"),
+        (Method::PUT, "/v2.0/routers/r-1/update_external_gateways"),
+        (Method::PUT, "/v2.0/routers/r-1/remove_external_gateways"),
+        (Method::GET, "/v2.0/default-security-group-rules"),
+        (Method::POST, "/v2.0/default-security-group-rules"),
+        (Method::GET, "/v2.0/default-security-group-rules/dsgr-1"),
+        (Method::DELETE, "/v2.0/default-security-group-rules/dsgr-1"),
+        (Method::GET, "/v2.0/auto-allocated-topology/p-tenant"),
+        (Method::DELETE, "/v2.0/auto-allocated-topology/p-tenant"),
+        (Method::GET, "/v2.0/vpn/vpnservices/v-1"),
+        (Method::PUT, "/v2.0/vpn/vpnservices/v-1"),
+        (Method::POST, "/v2.0/vpn/ikepolicies"),
+        (Method::GET, "/v2.0/vpn/ikepolicies/ike-1"),
+        (Method::PUT, "/v2.0/vpn/ikepolicies/ike-1"),
+        (Method::DELETE, "/v2.0/vpn/ikepolicies/ike-1"),
+        (Method::POST, "/v2.0/vpn/ipsecpolicies"),
+        (Method::GET, "/v2.0/vpn/ipsecpolicies/ips-1"),
+        (Method::PUT, "/v2.0/vpn/ipsecpolicies/ips-1"),
+        (Method::DELETE, "/v2.0/vpn/ipsecpolicies/ips-1"),
+        (Method::POST, "/v2.0/vpn/endpoint-groups"),
+        (Method::GET, "/v2.0/vpn/endpoint-groups/ep-1"),
+        (Method::PUT, "/v2.0/vpn/endpoint-groups/ep-1"),
+        (Method::DELETE, "/v2.0/vpn/endpoint-groups/ep-1"),
+        (Method::POST, "/v2.0/vpn/ipsec-site-connections"),
+        (Method::GET, "/v2.0/vpn/ipsec-site-connections/conn-1"),
+        (Method::PUT, "/v2.0/vpn/ipsec-site-connections/conn-1"),
+        (Method::DELETE, "/v2.0/vpn/ipsec-site-connections/conn-1"),
+        (Method::POST, "/v2.0/segments"),
+        (Method::GET, "/v2.0/segments/s-1"),
+        (Method::PUT, "/v2.0/segments/s-1"),
+        (Method::DELETE, "/v2.0/segments/s-1"),
+        (Method::POST, "/v2.0/network-segment-ranges"),
+        (Method::GET, "/v2.0/network-segment-ranges/nsr-1"),
+        (Method::PUT, "/v2.0/network-segment-ranges/nsr-1"),
+        (Method::DELETE, "/v2.0/network-segment-ranges/nsr-1"),
+        (Method::POST, "/v2.0/flavors"),
+        (Method::GET, "/v2.0/flavors/fl-1"),
+        (Method::PUT, "/v2.0/flavors/fl-1"),
+        (Method::DELETE, "/v2.0/flavors/fl-1"),
+        (Method::POST, "/v2.0/service_profiles"),
+        (Method::GET, "/v2.0/service_profiles/sp-1"),
+        (Method::PUT, "/v2.0/service_profiles/sp-1"),
+        (Method::DELETE, "/v2.0/service_profiles/sp-1"),
+        (Method::POST, "/v2.0/local_ips"),
+        (Method::GET, "/v2.0/local_ips/lip-1"),
+        (Method::PUT, "/v2.0/local_ips/lip-1"),
+        (Method::DELETE, "/v2.0/local_ips/lip-1"),
+        (Method::POST, "/v2.0/ndp_proxies"),
+        (Method::GET, "/v2.0/ndp_proxies/ndp-1"),
+        (Method::PUT, "/v2.0/ndp_proxies/ndp-1"),
+        (Method::DELETE, "/v2.0/ndp_proxies/ndp-1"),
+        (Method::POST, "/v2.0/log/logs"),
+        (Method::GET, "/v2.0/log/logs/l-1"),
+        (Method::PUT, "/v2.0/log/logs/l-1"),
+        (Method::DELETE, "/v2.0/log/logs/l-1"),
+        (Method::POST, "/v2.0/metering/metering-labels"),
+        (Method::GET, "/v2.0/metering/metering-labels/ml-1"),
+        (Method::DELETE, "/v2.0/metering/metering-labels/ml-1"),
+        (Method::POST, "/v2.0/bgp-speakers"),
+        (Method::GET, "/v2.0/bgp-speakers/bs-1"),
+        (Method::PUT, "/v2.0/bgp-speakers/bs-1"),
+        (Method::DELETE, "/v2.0/bgp-speakers/bs-1"),
+        (Method::POST, "/v2.0/bgp-peers"),
+        (Method::GET, "/v2.0/bgp-peers/bp-1"),
+        (Method::PUT, "/v2.0/bgp-peers/bp-1"),
+        (Method::DELETE, "/v2.0/bgp-peers/bp-1"),
+        (Method::GET, "/v2.0/fwaas/firewall_groups"),
+        (Method::POST, "/v2.0/fwaas/firewall_groups"),
+        (Method::GET, "/v2.0/fwaas/firewall_groups/fg-1"),
+        (Method::PUT, "/v2.0/fwaas/firewall_groups/fg-1"),
+        (Method::DELETE, "/v2.0/fwaas/firewall_groups/fg-1"),
+        (Method::GET, "/v2.0/fwaas/firewall_policies"),
+        (Method::POST, "/v2.0/fwaas/firewall_policies"),
+        (Method::GET, "/v2.0/fwaas/firewall_policies/fp-1"),
+        (Method::PUT, "/v2.0/fwaas/firewall_policies/fp-1"),
+        (Method::DELETE, "/v2.0/fwaas/firewall_policies/fp-1"),
+        (Method::GET, "/v2.0/fwaas/firewall_rules"),
+        (Method::POST, "/v2.0/fwaas/firewall_rules"),
+        (Method::GET, "/v2.0/fwaas/firewall_rules/fr-1"),
+        (Method::PUT, "/v2.0/fwaas/firewall_rules/fr-1"),
+        (Method::DELETE, "/v2.0/fwaas/firewall_rules/fr-1"),
     ];
 
     for (method, path) in protected {
@@ -153,6 +265,23 @@ async fn member_cannot_bypass_admin_only_endpoints() {
         (Method::DELETE, "/v2.0/quotas/p-tenant"),
         (Method::GET, "/v2.0/bgp-speakers"),
         (Method::GET, "/v2.0/bgp-peers"),
+        (Method::PUT, "/v2.0/agents/ag-1"),
+        (Method::DELETE, "/v2.0/agents/ag-1"),
+        (Method::POST, "/v2.0/segments"),
+        (Method::POST, "/v2.0/network-segment-ranges"),
+        (Method::POST, "/v2.0/flavors"),
+        (Method::POST, "/v2.0/service_profiles"),
+        (Method::POST, "/v2.0/default-security-group-rules"),
+        (Method::DELETE, "/v2.0/default-security-group-rules/dsgr-1"),
+        (Method::POST, "/v2.0/metering/metering-labels"),
+        (Method::DELETE, "/v2.0/metering/metering-labels/ml-1"),
+        (Method::POST, "/v2.0/bgp-speakers"),
+        (Method::POST, "/v2.0/bgp-peers"),
+        // Cross-tenant isolation checks
+        (Method::GET, "/v2.0/quotas/p-other"),
+        (Method::GET, "/v2.0/quotas/p-other/details"),
+        (Method::GET, "/v2.0/auto-allocated-topology/p-other"),
+        (Method::DELETE, "/v2.0/auto-allocated-topology/p-other"),
     ];
 
     for (method, path) in admin_only {
@@ -207,4 +336,74 @@ async fn valid_token_can_list_all_extensions_and_qos_rule_types() {
         .await
         .unwrap();
     assert_eq!(resp2.status(), StatusCode::OK);
+
+    let resp3 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v2.0/qos/rule-types/bandwidth_limit")
+                .header("X-Auth-Token", "member-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp3.status(), StatusCode::OK);
+
+    let resp4 = app
+        .oneshot(
+            Request::builder()
+                .uri("/v2.0/service-providers?service_type=VPN")
+                .header("X-Auth-Token", "member-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp4.status(), StatusCode::OK);
+    let sp_body = axum::body::to_bytes(resp4.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let sp_json: Value = serde_json::from_slice(&sp_body).unwrap();
+    assert_eq!(sp_json["service_providers"].as_array().unwrap().len(), 1);
+    assert_eq!(sp_json["service_providers"][0]["name"], "strongswan");
+}
+
+#[tokio::test]
+async fn v2_root_advertises_core_and_extension_resources() {
+    let app = test_app();
+    let resp = app
+        .oneshot(Request::builder().uri("/v2.0/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let json: Value = serde_json::from_slice(&body).unwrap();
+    let cols: Vec<&str> = json["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["collection"].as_str())
+        .collect();
+    for expected in [
+        "networks",
+        "subnets",
+        "subnetpools",
+        "ports",
+        "routers",
+        "floatingips",
+        "security-groups",
+        "default-security-group-rules",
+        "address-groups",
+        "qos/policies",
+        "trunks",
+        "rbac-policies",
+        "vpn/vpnservices",
+        "fwaas/firewall_groups",
+        "bgp-speakers",
+    ] {
+        assert!(cols.contains(&expected), "missing resource {expected} in /v2.0/");
+    }
 }

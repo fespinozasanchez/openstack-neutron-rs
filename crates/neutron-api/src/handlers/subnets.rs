@@ -2,7 +2,7 @@ use crate::{
     authz::{authenticate_and_enforce, standard_headers},
     error::ApiError,
     state::SharedState,
-    views::{filter_json_list, fmt_ts, subnet_json},
+    views::{address_scope_json, filter_json_list, subnet_json, subnetpool_json},
 };
 use axum::{
     Json,
@@ -48,8 +48,14 @@ pub async fn get_subnet(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "get_subnet", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "get_subnet", &PolicyTarget::default()).await?;
     let s = st.db()?.get_subnet(&id).await?;
+    if !auth.is_owner(&s.project_id) {
+        let net = st.db()?.get_network(&s.network_id).await?;
+        if !net.shared && !net.external && !auth.is_owner(&net.project_id) {
+            return Err(ApiError::not_found(format!("Subnet {id}")));
+        }
+    }
     Ok((
         StatusCode::OK,
         standard_headers(),
@@ -144,7 +150,11 @@ pub async fn update_subnet(
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "update_subnet", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "update_subnet", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_subnet(&id).await?;
+    if !auth.is_owner(&existing.project_id) {
+        return Err(ApiError::forbidden("Not allowed to update subnet"));
+    }
     let req = body
         .get("subnet")
         .ok_or_else(|| ApiError::bad_request("Missing 'subnet' body"))?;
@@ -186,7 +196,11 @@ pub async fn delete_subnet(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "delete_subnet", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "delete_subnet", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_subnet(&id).await?;
+    if !auth.is_owner(&existing.project_id) {
+        return Err(ApiError::forbidden("Not allowed to delete subnet"));
+    }
     st.db()?.delete_subnet(&id).await?;
     Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
@@ -198,34 +212,14 @@ pub async fn list_subnetpools(
     headers: HeaderMap,
     Query(params): Query<Vec<(String, String)>>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "get_subnetpool", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "get_subnetpool", &PolicyTarget::default()).await?;
     let list: Vec<Value> = st
         .db()?
         .list_subnetpools()
         .await?
         .into_iter()
-        .map(|sp| {
-            json!({
-                "id": sp.id,
-                "name": sp.name,
-                "tenant_id": sp.project_id,
-                "project_id": sp.project_id,
-                "ip_version": sp.ip_version,
-                "default_prefixlen": sp.default_prefixlen,
-                "min_prefixlen": sp.min_prefixlen,
-                "max_prefixlen": sp.max_prefixlen,
-                "shared": sp.shared,
-                "default_quota": sp.default_quota,
-                "address_scope_id": sp.address_scope_id,
-                "is_default": sp.is_default,
-                "prefixes": sp.prefixes,
-                "description": sp.description,
-                "tags": sp.tags,
-                "revision_number": sp.revision_number,
-                "created_at": fmt_ts(sp.created_at),
-                "updated_at": fmt_ts(sp.updated_at)
-            })
-        })
+        .filter(|sp| auth.is_owner(&sp.project_id) || sp.shared)
+        .map(|sp| subnetpool_json(&sp))
         .collect();
     Ok((
         StatusCode::OK,
@@ -239,18 +233,15 @@ pub async fn get_subnetpool(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "get_subnetpool", &PolicyTarget::default()).await?;
-    let sp = st
-        .db()?
-        .list_subnetpools()
-        .await?
-        .into_iter()
-        .find(|x| x.id == id)
-        .ok_or_else(|| ApiError::not_found(format!("SubnetPool {id}")))?;
+    let auth = authenticate_and_enforce(&st, &headers, "get_subnetpool", &PolicyTarget::default()).await?;
+    let sp = st.db()?.get_subnetpool(&id).await?;
+    if !auth.is_owner(&sp.project_id) && !sp.shared {
+        return Err(ApiError::not_found(format!("SubnetPool {id}")));
+    }
     Ok((
         StatusCode::OK,
         standard_headers(),
-        Json(json!({ "subnetpool": sp })),
+        Json(json!({ "subnetpool": subnetpool_json(&sp) })),
     ))
 }
 
@@ -292,7 +283,47 @@ pub async fn create_subnetpool(
     Ok((
         StatusCode::CREATED,
         standard_headers(),
-        Json(json!({ "subnetpool": sp })),
+        Json(json!({ "subnetpool": subnetpool_json(&sp) })),
+    ))
+}
+
+pub async fn update_subnetpool(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_subnetpool", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_subnetpool(&id).await?;
+    if !auth.is_owner(&existing.project_id) {
+        return Err(ApiError::forbidden("Not allowed to update subnetpool"));
+    }
+    let req = body
+        .get("subnetpool")
+        .ok_or_else(|| ApiError::bad_request("Missing 'subnetpool' body"))?;
+    let prefixes: Option<Vec<String>> = req
+        .get("prefixes")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect());
+    let scope_opt = req.get("address_scope_id").map(|v| v.as_str());
+    let sp = st
+        .db()?
+        .update_subnetpool(
+            &id,
+            req["name"].as_str(),
+            req["description"].as_str(),
+            prefixes.as_deref(),
+            req["default_prefixlen"].as_i64().map(|v| v as i32),
+            req["min_prefixlen"].as_i64().map(|v| v as i32),
+            req["max_prefixlen"].as_i64().map(|v| v as i32),
+            scope_opt,
+            req["is_default"].as_bool(),
+        )
+        .await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "subnetpool": subnetpool_json(&sp) })),
     ))
 }
 
@@ -301,7 +332,11 @@ pub async fn delete_subnetpool(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "delete_subnetpool", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "delete_subnetpool", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_subnetpool(&id).await?;
+    if !auth.is_owner(&existing.project_id) {
+        return Err(ApiError::forbidden("Not allowed to delete subnetpool"));
+    }
     st.db()?.delete_subnetpool(&id).await?;
     Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
@@ -311,28 +346,38 @@ pub async fn delete_subnetpool(
 pub async fn list_address_scopes(
     State(st): State<SharedState>,
     headers: HeaderMap,
+    Query(params): Query<Vec<(String, String)>>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "get_address_scope", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "get_address_scope", &PolicyTarget::default()).await?;
     let list: Vec<Value> = st
         .db()?
         .list_address_scopes()
         .await?
         .into_iter()
-        .map(|a| {
-            json!({
-                "id": a.id,
-                "name": a.name,
-                "tenant_id": a.project_id,
-                "project_id": a.project_id,
-                "shared": a.shared,
-                "ip_version": a.ip_version
-            })
-        })
+        .filter(|a| auth.is_owner(&a.project_id) || a.shared)
+        .map(|a| address_scope_json(&a))
         .collect();
     Ok((
         StatusCode::OK,
         standard_headers(),
-        Json(json!({ "address_scopes": list })),
+        Json(json!({ "address_scopes": filter_json_list(list, &params) })),
+    ))
+}
+
+pub async fn get_address_scope(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "get_address_scope", &PolicyTarget::default()).await?;
+    let a = st.db()?.get_address_scope(&id).await?;
+    if !auth.is_owner(&a.project_id) && !a.shared {
+        return Err(ApiError::not_found(format!("AddressScope {id}")));
+    }
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "address_scope": address_scope_json(&a) })),
     ))
 }
 
@@ -357,16 +402,32 @@ pub async fn create_address_scope(
     Ok((
         StatusCode::CREATED,
         standard_headers(),
-        Json(json!({
-            "address_scope": {
-                "id": a.id,
-                "name": a.name,
-                "tenant_id": a.project_id,
-                "project_id": a.project_id,
-                "shared": a.shared,
-                "ip_version": a.ip_version
-            }
-        })),
+        Json(json!({ "address_scope": address_scope_json(&a) })),
+    ))
+}
+
+pub async fn update_address_scope(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_address_scope", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_address_scope(&id).await?;
+    if !auth.is_owner(&existing.project_id) {
+        return Err(ApiError::forbidden("Not allowed to update address scope"));
+    }
+    let req = body
+        .get("address_scope")
+        .ok_or_else(|| ApiError::bad_request("Missing 'address_scope' body"))?;
+    let a = st
+        .db()?
+        .update_address_scope(&id, req["name"].as_str(), req["shared"].as_bool())
+        .await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "address_scope": address_scope_json(&a) })),
     ))
 }
 
@@ -375,7 +436,11 @@ pub async fn delete_address_scope(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "delete_address_scope", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "delete_address_scope", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_address_scope(&id).await?;
+    if !auth.is_owner(&existing.project_id) {
+        return Err(ApiError::forbidden("Not allowed to delete address scope"));
+    }
     st.db()?.delete_address_scope(&id).await?;
     Ok((StatusCode::NO_CONTENT, standard_headers()))
 }

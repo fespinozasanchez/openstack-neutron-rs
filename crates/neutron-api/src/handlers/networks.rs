@@ -26,7 +26,7 @@ pub async fn list_networks(
         .await?
         .into_iter()
         .filter(|n| auth.is_admin || n.shared || n.external || Some(n.project_id.as_str()) == pid)
-        .map(|n| network_json(&n))
+        .map(|n| network_json(&n, &st.cfg.default_availability_zones))
         .collect();
     let filtered = filter_json_list(nets, &params);
     Ok((
@@ -53,7 +53,7 @@ pub async fn get_network(
     Ok((
         StatusCode::OK,
         standard_headers(),
-        Json(json!({ "network": network_json(&n) })),
+        Json(json!({ "network": network_json(&n, &st.cfg.default_availability_zones) })),
     ))
 }
 
@@ -124,7 +124,7 @@ pub async fn create_network(
     Ok((
         StatusCode::CREATED,
         standard_headers(),
-        Json(json!({ "network": network_json(&n) })),
+        Json(json!({ "network": network_json(&n, &st.cfg.default_availability_zones) })),
     ))
 }
 
@@ -158,7 +158,7 @@ pub async fn update_network(
     Ok((
         StatusCode::OK,
         standard_headers(),
-        Json(json!({ "network": network_json(&n) })),
+        Json(json!({ "network": network_json(&n, &st.cfg.default_availability_zones) })),
     ))
 }
 
@@ -181,26 +181,112 @@ pub async fn delete_network(
 pub async fn list_segments(
     State(st): State<SharedState>,
     headers: HeaderMap,
+    Query(params): Query<Vec<(String, String)>>,
 ) -> Result<impl IntoResponse, ApiError> {
     let _ = authenticate_and_enforce(&st, &headers, "get_segment", &PolicyTarget::default()).await?;
-    let segs = st.db()?.list_segments().await?;
+    let segs: Vec<Value> = st
+        .db()?
+        .list_segments()
+        .await?
+        .into_iter()
+        .map(|s| json!(s))
+        .collect();
     Ok((
         StatusCode::OK,
         standard_headers(),
-        Json(json!({ "segments": segs })),
+        Json(json!({ "segments": filter_json_list(segs, &params) })),
     ))
+}
+
+pub async fn get_segment(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "get_segment", &PolicyTarget::default()).await?;
+    let seg = st.db()?.get_segment(&id).await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "segment": seg })),
+    ))
+}
+
+pub async fn create_segment(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "create_segment", &PolicyTarget::default()).await?;
+    let req = body
+        .get("segment")
+        .ok_or_else(|| ApiError::bad_request("Missing 'segment' body"))?;
+    let network_id = req["network_id"]
+        .as_str()
+        .ok_or_else(|| ApiError::bad_request("Missing segment.network_id"))?;
+    let network_type = req["network_type"]
+        .as_str()
+        .ok_or_else(|| ApiError::bad_request("Missing segment.network_type"))?;
+    let seg = st
+        .db()?
+        .create_segment(
+            network_id,
+            network_type,
+            req["physical_network"].as_str(),
+            req["segmentation_id"].as_i64().map(|v| v as i32),
+            req["name"].as_str(),
+            req["description"].as_str().unwrap_or(""),
+        )
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        standard_headers(),
+        Json(json!({ "segment": seg })),
+    ))
+}
+
+pub async fn update_segment(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "update_segment", &PolicyTarget::default()).await?;
+    let req = body
+        .get("segment")
+        .ok_or_else(|| ApiError::bad_request("Missing 'segment' body"))?;
+    let seg = st
+        .db()?
+        .update_segment(&id, req["name"].as_str(), req["description"].as_str())
+        .await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "segment": seg })),
+    ))
+}
+
+pub async fn delete_segment(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "delete_segment", &PolicyTarget::default()).await?;
+    st.db()?.delete_segment(&id).await?;
+    Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
 
 pub async fn list_network_ip_availabilities(
     State(st): State<SharedState>,
     headers: HeaderMap,
+    Query(params): Query<Vec<(String, String)>>,
 ) -> Result<impl IntoResponse, ApiError> {
     let _ = authenticate_and_enforce(&st, &headers, "get_network_ip_availability", &PolicyTarget::default()).await?;
     let list = st.db()?.network_ip_availabilities().await?;
     Ok((
         StatusCode::OK,
         standard_headers(),
-        Json(json!({ "network_ip_availabilities": list })),
+        Json(json!({ "network_ip_availabilities": filter_json_list(list, &params) })),
     ))
 }
 
@@ -227,6 +313,7 @@ pub async fn get_network_ip_availability(
 pub async fn list_availability_zones(
     State(st): State<SharedState>,
     headers: HeaderMap,
+    Query(params): Query<Vec<(String, String)>>,
 ) -> Result<impl IntoResponse, ApiError> {
     let _ = authenticate_and_enforce(&st, &headers, "get_availability_zone", &PolicyTarget::default()).await?;
     let mut azs = Vec::new();
@@ -242,26 +329,113 @@ pub async fn list_availability_zones(
     Ok((
         StatusCode::OK,
         standard_headers(),
-        Json(json!({ "availability_zones": azs })),
+        Json(json!({ "availability_zones": filter_json_list(azs, &params) })),
     ))
 }
 
 pub async fn list_network_segment_ranges(
     State(st): State<SharedState>,
     headers: HeaderMap,
+    Query(params): Query<Vec<(String, String)>>,
 ) -> Result<impl IntoResponse, ApiError> {
     let _ = authenticate_and_enforce(&st, &headers, "get_network_segment_range", &PolicyTarget::default()).await?;
     let list = st.db()?.list_network_segment_ranges().await?;
     Ok((
         StatusCode::OK,
         standard_headers(),
-        Json(json!({ "network_segment_ranges": list })),
+        Json(json!({ "network_segment_ranges": filter_json_list(list, &params) })),
     ))
+}
+
+pub async fn get_network_segment_range(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "get_network_segment_range", &PolicyTarget::default()).await?;
+    let item = st.db()?.get_network_segment_range(&id).await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "network_segment_range": item })),
+    ))
+}
+
+pub async fn create_network_segment_range(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "create_network_segment_range", &PolicyTarget::default()).await?;
+    let req = body
+        .get("network_segment_range")
+        .ok_or_else(|| ApiError::bad_request("Missing 'network_segment_range' body"))?;
+    let net_type = req["network_type"]
+        .as_str()
+        .ok_or_else(|| ApiError::bad_request("Missing network_segment_range.network_type"))?;
+    let pid = req["project_id"]
+        .as_str()
+        .or_else(|| req["tenant_id"].as_str())
+        .unwrap_or(auth.project_id()?);
+    let item = st
+        .db()?
+        .create_network_segment_range(
+            pid,
+            req["name"].as_str().unwrap_or(""),
+            req["shared"].as_bool().unwrap_or(false),
+            net_type,
+            req["physical_network"].as_str(),
+            req["minimum"].as_i64().map(|v| v as i32),
+            req["maximum"].as_i64().map(|v| v as i32),
+        )
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        standard_headers(),
+        Json(json!({ "network_segment_range": item })),
+    ))
+}
+
+pub async fn update_network_segment_range(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "update_network_segment_range", &PolicyTarget::default()).await?;
+    let req = body
+        .get("network_segment_range")
+        .ok_or_else(|| ApiError::bad_request("Missing 'network_segment_range' body"))?;
+    let item = st
+        .db()?
+        .update_network_segment_range(
+            &id,
+            req["name"].as_str(),
+            req["minimum"].as_i64().map(|v| v as i32),
+            req["maximum"].as_i64().map(|v| v as i32),
+        )
+        .await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "network_segment_range": item })),
+    ))
+}
+
+pub async fn delete_network_segment_range(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "delete_network_segment_range", &PolicyTarget::default()).await?;
+    st.db()?.delete_network_segment_range(&id).await?;
+    Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
 
 pub async fn list_floatingip_pools(
     State(st): State<SharedState>,
     headers: HeaderMap,
+    Query(params): Query<Vec<(String, String)>>,
 ) -> Result<impl IntoResponse, ApiError> {
     let _ = authenticate_and_enforce(&st, &headers, "get_network", &PolicyTarget::default()).await?;
     let nets = st.db()?.list_networks().await?;
@@ -282,6 +456,36 @@ pub async fn list_floatingip_pools(
     Ok((
         StatusCode::OK,
         standard_headers(),
-        Json(json!({ "floatingip_pools": pools })),
+        Json(json!({ "floatingip_pools": filter_json_list(pools, &params) })),
     ))
+}
+
+pub async fn get_auto_allocated_topology(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "get_auto_allocated_topology", &PolicyTarget::default()).await?;
+    if !auth.is_owner(&project_id) {
+        return Err(ApiError::forbidden("Not allowed to view auto-allocated topology for another project"));
+    }
+    let topo = st.db()?.get_auto_allocated_topology(&project_id).await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "auto_allocated_topology": topo })),
+    ))
+}
+
+pub async fn delete_auto_allocated_topology(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "delete_auto_allocated_topology", &PolicyTarget::default()).await?;
+    if !auth.is_owner(&project_id) {
+        return Err(ApiError::forbidden("Not allowed to delete auto-allocated topology for another project"));
+    }
+    st.db()?.delete_auto_allocated_topology(&project_id).await?;
+    Ok((StatusCode::NO_CONTENT, standard_headers()))
 }

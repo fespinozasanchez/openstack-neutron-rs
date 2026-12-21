@@ -2,7 +2,7 @@ use crate::{handlers, state::SharedState};
 use axum::{
     Router,
     http::{HeaderValue, Method},
-    routing::{delete, get, post, put},
+    routing::{get, put},
 };
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
@@ -16,7 +16,7 @@ pub fn build_router(state: SharedState) -> Router {
         // Extensions
         .route("/v2.0/extensions", get(handlers::discovery::list_extensions))
         .route("/v2.0/extensions/{alias}", get(handlers::discovery::get_extension))
-        // Networks, Segments, IP Availabilities, AZs, Segment Ranges, FloatingIP Pools
+        // Networks, Segments, IP Availabilities, AZs, Segment Ranges, FloatingIP Pools, Auto-Allocated Topology
         .route(
             "/v2.0/networks",
             get(handlers::networks::list_networks).post(handlers::networks::create_network),
@@ -27,7 +27,16 @@ pub fn build_router(state: SharedState) -> Router {
                 .put(handlers::networks::update_network)
                 .delete(handlers::networks::delete_network),
         )
-        .route("/v2.0/segments", get(handlers::networks::list_segments))
+        .route(
+            "/v2.0/segments",
+            get(handlers::networks::list_segments).post(handlers::networks::create_segment),
+        )
+        .route(
+            "/v2.0/segments/{id}",
+            get(handlers::networks::get_segment)
+                .put(handlers::networks::update_segment)
+                .delete(handlers::networks::delete_segment),
+        )
         .route(
             "/v2.0/network-ip-availabilities",
             get(handlers::networks::list_network_ip_availabilities),
@@ -42,11 +51,23 @@ pub fn build_router(state: SharedState) -> Router {
         )
         .route(
             "/v2.0/network-segment-ranges",
-            get(handlers::networks::list_network_segment_ranges),
+            get(handlers::networks::list_network_segment_ranges)
+                .post(handlers::networks::create_network_segment_range),
+        )
+        .route(
+            "/v2.0/network-segment-ranges/{id}",
+            get(handlers::networks::get_network_segment_range)
+                .put(handlers::networks::update_network_segment_range)
+                .delete(handlers::networks::delete_network_segment_range),
         )
         .route(
             "/v2.0/floatingip-pools",
             get(handlers::networks::list_floatingip_pools),
+        )
+        .route(
+            "/v2.0/auto-allocated-topology/{project_id}",
+            get(handlers::networks::get_auto_allocated_topology)
+                .delete(handlers::networks::delete_auto_allocated_topology),
         )
         // Subnets, Subnet Pools, Address Scopes
         .route(
@@ -65,7 +86,9 @@ pub fn build_router(state: SharedState) -> Router {
         )
         .route(
             "/v2.0/subnetpools/{id}",
-            get(handlers::subnets::get_subnetpool).delete(handlers::subnets::delete_subnetpool),
+            get(handlers::subnets::get_subnetpool)
+                .put(handlers::subnets::update_subnetpool)
+                .delete(handlers::subnets::delete_subnetpool),
         )
         .route(
             "/v2.0/address-scopes",
@@ -74,7 +97,9 @@ pub fn build_router(state: SharedState) -> Router {
         )
         .route(
             "/v2.0/address-scopes/{id}",
-            delete(handlers::subnets::delete_address_scope),
+            get(handlers::subnets::get_address_scope)
+                .put(handlers::subnets::update_address_scope)
+                .delete(handlers::subnets::delete_address_scope),
         )
         // Ports & Port Bindings
         .route(
@@ -91,7 +116,7 @@ pub fn build_router(state: SharedState) -> Router {
             "/v2.0/ports/{id}/bindings",
             get(handlers::ports::list_port_bindings),
         )
-        // Security Groups, Rules, Address Groups
+        // Security Groups, Rules, Default Security Group Rules, Address Groups
         .route(
             "/v2.0/security-groups",
             get(handlers::security_groups::list_security_groups)
@@ -114,13 +139,25 @@ pub fn build_router(state: SharedState) -> Router {
                 .delete(handlers::security_groups::delete_security_group_rule),
         )
         .route(
+            "/v2.0/default-security-group-rules",
+            get(handlers::security_groups::list_default_security_group_rules)
+                .post(handlers::security_groups::create_default_security_group_rule),
+        )
+        .route(
+            "/v2.0/default-security-group-rules/{id}",
+            get(handlers::security_groups::get_default_security_group_rule)
+                .delete(handlers::security_groups::delete_default_security_group_rule),
+        )
+        .route(
             "/v2.0/address-groups",
             get(handlers::security_groups::list_address_groups)
                 .post(handlers::security_groups::create_address_group),
         )
         .route(
             "/v2.0/address-groups/{id}",
-            delete(handlers::security_groups::delete_address_group),
+            get(handlers::security_groups::get_address_group)
+                .put(handlers::security_groups::update_address_group)
+                .delete(handlers::security_groups::delete_address_group),
         )
         .route(
             "/v2.0/address-groups/{id}/add_addresses",
@@ -130,7 +167,7 @@ pub fn build_router(state: SharedState) -> Router {
             "/v2.0/address-groups/{id}/remove_addresses",
             put(handlers::security_groups::remove_address_group_addresses),
         )
-        // Routers, Interfaces, Extraroutes, Floating IPs, Port Forwardings, Conntrack Helpers
+        // Routers, Interfaces, Extraroutes, External Gateways, Floating IPs, Port Forwardings, Conntrack Helpers
         .route(
             "/v2.0/routers",
             get(handlers::routers::list_routers).post(handlers::routers::create_router),
@@ -158,8 +195,27 @@ pub fn build_router(state: SharedState) -> Router {
             put(handlers::routers::remove_extraroutes),
         )
         .route(
+            "/v2.0/routers/{id}/add_external_gateways",
+            put(handlers::routers::add_external_gateways),
+        )
+        .route(
+            "/v2.0/routers/{id}/update_external_gateways",
+            put(handlers::routers::update_external_gateways),
+        )
+        .route(
+            "/v2.0/routers/{id}/remove_external_gateways",
+            put(handlers::routers::remove_external_gateways),
+        )
+        .route(
             "/v2.0/routers/{id}/conntrack_helpers",
-            get(handlers::routers::list_conntrack_helpers),
+            get(handlers::routers::list_conntrack_helpers)
+                .post(handlers::routers::create_conntrack_helper),
+        )
+        .route(
+            "/v2.0/routers/{id}/conntrack_helpers/{ch_id}",
+            get(handlers::routers::get_conntrack_helper)
+                .put(handlers::routers::update_conntrack_helper)
+                .delete(handlers::routers::delete_conntrack_helper),
         )
         .route(
             "/v2.0/floatingips",
@@ -178,9 +234,11 @@ pub fn build_router(state: SharedState) -> Router {
         )
         .route(
             "/v2.0/floatingips/{fip_id}/port_forwardings/{pf_id}",
-            delete(handlers::routers::delete_port_forwarding),
+            get(handlers::routers::get_port_forwarding)
+                .put(handlers::routers::update_port_forwarding)
+                .delete(handlers::routers::delete_port_forwarding),
         )
-        // QoS Policies & Rules
+        // QoS Policies, Rules, Rule Types & Two-Segment QoS Policy Tags
         .route(
             "/v2.0/qos/policies",
             get(handlers::qos_trunk::list_qos_policies)
@@ -189,27 +247,50 @@ pub fn build_router(state: SharedState) -> Router {
         .route(
             "/v2.0/qos/policies/{id}",
             get(handlers::qos_trunk::get_qos_policy)
+                .put(handlers::qos_trunk::update_qos_policy)
                 .delete(handlers::qos_trunk::delete_qos_policy),
+        )
+        .route(
+            "/v2.0/qos/policies/{id}/tags",
+            get(handlers::qos_trunk::list_qos_policy_tags)
+                .put(handlers::qos_trunk::replace_qos_policy_tags)
+                .delete(handlers::qos_trunk::delete_all_qos_policy_tags),
+        )
+        .route(
+            "/v2.0/qos/policies/{id}/tags/{tag}",
+            get(handlers::qos_trunk::check_qos_policy_tag)
+                .put(handlers::qos_trunk::add_qos_policy_tag)
+                .delete(handlers::qos_trunk::delete_qos_policy_tag),
         )
         .route(
             "/v2.0/qos/rule-types",
             get(handlers::qos_trunk::list_qos_rule_types),
         )
         .route(
+            "/v2.0/qos/rule-types/{rule_type}",
+            get(handlers::qos_trunk::get_qos_rule_type),
+        )
+        .route(
             "/v2.0/qos/policies/{policy_id}/bandwidth_limit_rules",
-            post(handlers::qos_trunk::create_qos_bandwidth_rule),
+            get(handlers::qos_trunk::list_qos_bandwidth_rules)
+                .post(handlers::qos_trunk::create_qos_bandwidth_rule),
         )
         .route(
             "/v2.0/qos/policies/{policy_id}/bandwidth_limit_rules/{rule_id}",
-            delete(handlers::qos_trunk::delete_qos_bandwidth_rule),
+            get(handlers::qos_trunk::get_qos_bandwidth_rule)
+                .put(handlers::qos_trunk::update_qos_bandwidth_rule)
+                .delete(handlers::qos_trunk::delete_qos_bandwidth_rule),
         )
         .route(
             "/v2.0/qos/policies/{policy_id}/dscp_marking_rules",
-            post(handlers::qos_trunk::create_qos_dscp_rule),
+            get(handlers::qos_trunk::list_qos_dscp_rules)
+                .post(handlers::qos_trunk::create_qos_dscp_rule),
         )
         .route(
             "/v2.0/qos/policies/{policy_id}/dscp_marking_rules/{rule_id}",
-            delete(handlers::qos_trunk::delete_qos_dscp_rule),
+            get(handlers::qos_trunk::get_qos_dscp_rule)
+                .put(handlers::qos_trunk::update_qos_dscp_rule)
+                .delete(handlers::qos_trunk::delete_qos_dscp_rule),
         )
         // Trunks & Subports
         .route(
@@ -218,7 +299,9 @@ pub fn build_router(state: SharedState) -> Router {
         )
         .route(
             "/v2.0/trunks/{id}",
-            get(handlers::qos_trunk::get_trunk).delete(handlers::qos_trunk::delete_trunk),
+            get(handlers::qos_trunk::get_trunk)
+                .put(handlers::qos_trunk::update_trunk)
+                .delete(handlers::qos_trunk::delete_trunk),
         )
         .route(
             "/v2.0/trunks/{id}/add_subports",
@@ -241,6 +324,7 @@ pub fn build_router(state: SharedState) -> Router {
         .route(
             "/v2.0/rbac-policies/{id}",
             get(handlers::admin_vpn::get_rbac_policy)
+                .put(handlers::admin_vpn::update_rbac_policy)
                 .delete(handlers::admin_vpn::delete_rbac_policy),
         )
         .route(
@@ -251,6 +335,7 @@ pub fn build_router(state: SharedState) -> Router {
         .route(
             "/v2.0/policies/{id}",
             get(handlers::admin_vpn::get_rbac_policy)
+                .put(handlers::admin_vpn::update_rbac_policy)
                 .delete(handlers::admin_vpn::delete_rbac_policy),
         )
         // DHCP & L3 Agent Scheduler routes (used by Horizon Admin Networks / Routers)
@@ -288,15 +373,36 @@ pub fn build_router(state: SharedState) -> Router {
         )
         // Agents, Service Providers, Flavors, Service Profiles
         .route("/v2.0/agents", get(handlers::admin_vpn::list_agents))
-        .route("/v2.0/agents/{id}", get(handlers::admin_vpn::get_agent))
+        .route(
+            "/v2.0/agents/{id}",
+            get(handlers::admin_vpn::get_agent)
+                .put(handlers::admin_vpn::update_agent)
+                .delete(handlers::admin_vpn::delete_agent),
+        )
         .route(
             "/v2.0/service-providers",
             get(handlers::admin_vpn::list_service_providers),
         )
-        .route("/v2.0/flavors", get(handlers::admin_vpn::list_flavors))
+        .route(
+            "/v2.0/flavors",
+            get(handlers::admin_vpn::list_flavors).post(handlers::admin_vpn::create_flavor),
+        )
+        .route(
+            "/v2.0/flavors/{id}",
+            get(handlers::admin_vpn::get_flavor)
+                .put(handlers::admin_vpn::update_flavor)
+                .delete(handlers::admin_vpn::delete_flavor),
+        )
         .route(
             "/v2.0/service_profiles",
-            get(handlers::admin_vpn::list_service_profiles),
+            get(handlers::admin_vpn::list_service_profiles)
+                .post(handlers::admin_vpn::create_service_profile),
+        )
+        .route(
+            "/v2.0/service_profiles/{id}",
+            get(handlers::admin_vpn::get_service_profile)
+                .put(handlers::admin_vpn::update_service_profile)
+                .delete(handlers::admin_vpn::delete_service_profile),
         )
         // VPNaaS
         .route(
@@ -306,44 +412,155 @@ pub fn build_router(state: SharedState) -> Router {
         )
         .route(
             "/v2.0/vpn/vpnservices/{id}",
-            delete(handlers::admin_vpn::delete_vpnservice),
+            get(handlers::admin_vpn::get_vpnservice)
+                .put(handlers::admin_vpn::update_vpnservice)
+                .delete(handlers::admin_vpn::delete_vpnservice),
         )
         .route(
             "/v2.0/vpn/ikepolicies",
-            get(handlers::admin_vpn::list_ikepolicies),
+            get(handlers::admin_vpn::list_ikepolicies)
+                .post(handlers::admin_vpn::create_ikepolicy),
+        )
+        .route(
+            "/v2.0/vpn/ikepolicies/{id}",
+            get(handlers::admin_vpn::get_ikepolicy)
+                .put(handlers::admin_vpn::update_ikepolicy)
+                .delete(handlers::admin_vpn::delete_ikepolicy),
         )
         .route(
             "/v2.0/vpn/ipsecpolicies",
-            get(handlers::admin_vpn::list_ipsecpolicies),
+            get(handlers::admin_vpn::list_ipsecpolicies)
+                .post(handlers::admin_vpn::create_ipsecpolicy),
+        )
+        .route(
+            "/v2.0/vpn/ipsecpolicies/{id}",
+            get(handlers::admin_vpn::get_ipsecpolicy)
+                .put(handlers::admin_vpn::update_ipsecpolicy)
+                .delete(handlers::admin_vpn::delete_ipsecpolicy),
         )
         .route(
             "/v2.0/vpn/ipsec-site-connections",
-            get(handlers::admin_vpn::list_ipsec_site_connections),
+            get(handlers::admin_vpn::list_ipsec_site_connections)
+                .post(handlers::admin_vpn::create_ipsec_site_connection),
+        )
+        .route(
+            "/v2.0/vpn/ipsec-site-connections/{id}",
+            get(handlers::admin_vpn::get_ipsec_site_connection)
+                .put(handlers::admin_vpn::update_ipsec_site_connection)
+                .delete(handlers::admin_vpn::delete_ipsec_site_connection),
         )
         .route(
             "/v2.0/vpn/endpoint-groups",
-            get(handlers::admin_vpn::list_vpn_endpoint_groups),
+            get(handlers::admin_vpn::list_vpn_endpoint_groups)
+                .post(handlers::admin_vpn::create_vpn_endpoint_group),
+        )
+        .route(
+            "/v2.0/vpn/endpoint-groups/{id}",
+            get(handlers::admin_vpn::get_vpn_endpoint_group)
+                .put(handlers::admin_vpn::update_vpn_endpoint_group)
+                .delete(handlers::admin_vpn::delete_vpn_endpoint_group),
         )
         // Advanced Extensions: Local IPs, NDP Proxies, Logging, Metering, BGP
-        .route("/v2.0/local_ips", get(handlers::admin_vpn::list_local_ips))
+        .route(
+            "/v2.0/local_ips",
+            get(handlers::admin_vpn::list_local_ips).post(handlers::admin_vpn::create_local_ip),
+        )
+        .route(
+            "/v2.0/local_ips/{id}",
+            get(handlers::admin_vpn::get_local_ip)
+                .put(handlers::admin_vpn::update_local_ip)
+                .delete(handlers::admin_vpn::delete_local_ip),
+        )
         .route(
             "/v2.0/ndp_proxies",
-            get(handlers::admin_vpn::list_ndp_proxies),
+            get(handlers::admin_vpn::list_ndp_proxies)
+                .post(handlers::admin_vpn::create_ndp_proxy),
         )
-        .route("/v2.0/log/logs", get(handlers::admin_vpn::list_logs))
+        .route(
+            "/v2.0/ndp_proxies/{id}",
+            get(handlers::admin_vpn::get_ndp_proxy)
+                .put(handlers::admin_vpn::update_ndp_proxy)
+                .delete(handlers::admin_vpn::delete_ndp_proxy),
+        )
+        .route(
+            "/v2.0/log/logs",
+            get(handlers::admin_vpn::list_logs).post(handlers::admin_vpn::create_log),
+        )
+        .route(
+            "/v2.0/log/logs/{id}",
+            get(handlers::admin_vpn::get_log)
+                .put(handlers::admin_vpn::update_log)
+                .delete(handlers::admin_vpn::delete_log),
+        )
         .route(
             "/v2.0/log/loggable-resources",
             get(handlers::admin_vpn::list_loggable_resources),
         )
         .route(
             "/v2.0/metering/metering-labels",
-            get(handlers::admin_vpn::list_metering_labels),
+            get(handlers::admin_vpn::list_metering_labels)
+                .post(handlers::admin_vpn::create_metering_label),
+        )
+        .route(
+            "/v2.0/metering/metering-labels/{id}",
+            get(handlers::admin_vpn::get_metering_label)
+                .delete(handlers::admin_vpn::delete_metering_label),
         )
         .route(
             "/v2.0/bgp-speakers",
-            get(handlers::admin_vpn::list_bgp_speakers),
+            get(handlers::admin_vpn::list_bgp_speakers)
+                .post(handlers::admin_vpn::create_bgp_speaker),
         )
-        .route("/v2.0/bgp-peers", get(handlers::admin_vpn::list_bgp_peers))
+        .route(
+            "/v2.0/bgp-speakers/{id}",
+            get(handlers::admin_vpn::get_bgp_speaker)
+                .put(handlers::admin_vpn::update_bgp_speaker)
+                .delete(handlers::admin_vpn::delete_bgp_speaker),
+        )
+        .route(
+            "/v2.0/bgp-peers",
+            get(handlers::admin_vpn::list_bgp_peers).post(handlers::admin_vpn::create_bgp_peer),
+        )
+        .route(
+            "/v2.0/bgp-peers/{id}",
+            get(handlers::admin_vpn::get_bgp_peer)
+                .put(handlers::admin_vpn::update_bgp_peer)
+                .delete(handlers::admin_vpn::delete_bgp_peer),
+        )
+        // FWaaS v2
+        .route(
+            "/v2.0/fwaas/firewall_groups",
+            get(handlers::admin_vpn::list_firewall_groups)
+                .post(handlers::admin_vpn::create_firewall_group),
+        )
+        .route(
+            "/v2.0/fwaas/firewall_groups/{id}",
+            get(handlers::admin_vpn::get_firewall_group)
+                .put(handlers::admin_vpn::update_firewall_group)
+                .delete(handlers::admin_vpn::delete_firewall_group),
+        )
+        .route(
+            "/v2.0/fwaas/firewall_policies",
+            get(handlers::admin_vpn::list_firewall_policies)
+                .post(handlers::admin_vpn::create_firewall_policy),
+        )
+        .route(
+            "/v2.0/fwaas/firewall_policies/{id}",
+            get(handlers::admin_vpn::get_firewall_policy)
+                .put(handlers::admin_vpn::update_firewall_policy)
+                .delete(handlers::admin_vpn::delete_firewall_policy),
+        )
+        .route(
+            "/v2.0/fwaas/firewall_rules",
+            get(handlers::admin_vpn::list_firewall_rules)
+                .post(handlers::admin_vpn::create_firewall_rule),
+        )
+        .route(
+            "/v2.0/fwaas/firewall_rules/{id}",
+            get(handlers::admin_vpn::get_firewall_rule)
+                .put(handlers::admin_vpn::update_firewall_rule)
+                .delete(handlers::admin_vpn::delete_firewall_rule),
+        )
         // Standard-Attr Tags across all taggable Neutron resources
         .route(
             "/v2.0/{res}/{id}/tags",

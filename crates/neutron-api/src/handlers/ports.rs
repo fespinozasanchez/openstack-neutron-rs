@@ -260,8 +260,11 @@ pub async fn list_port_bindings(
     headers: HeaderMap,
     Path(port_id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "get_port", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "get_port", &PolicyTarget::default()).await?;
     let p = st.db()?.get_port(&port_id).await?;
+    if !auth.is_owner(&p.project_id) {
+        return Err(ApiError::not_found(format!("Port {port_id}")));
+    }
     Ok((
         StatusCode::OK,
         standard_headers(),

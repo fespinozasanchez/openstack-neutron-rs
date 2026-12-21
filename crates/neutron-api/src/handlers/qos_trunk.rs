@@ -2,11 +2,11 @@ use crate::{
     authz::{authenticate_and_enforce, standard_headers},
     error::ApiError,
     state::SharedState,
-    views::{qos_policy_json, trunk_json},
+    views::{filter_json_list, qos_policy_json, trunk_json},
 };
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
 };
@@ -14,22 +14,34 @@ use neutron_db::SubPortRecord;
 use neutron_policy::PolicyTarget;
 use serde_json::{Value, json};
 
+fn all_qos_rule_types() -> Vec<Value> {
+    vec![
+        json!({ "type": "bandwidth_limit", "drivers": [{ "name": "ovn", "supported_parameters": [] }] }),
+        json!({ "type": "dscp_marking", "drivers": [{ "name": "ovn", "supported_parameters": [] }] }),
+        json!({ "type": "minimum_bandwidth", "drivers": [{ "name": "ovn", "supported_parameters": [] }] }),
+        json!({ "type": "minimum_packet_rate", "drivers": [{ "name": "ovn", "supported_parameters": [] }] }),
+        json!({ "type": "packet_rate_limit", "drivers": [{ "name": "ovn", "supported_parameters": [] }] }),
+    ]
+}
+
 pub async fn list_qos_policies(
     State(st): State<SharedState>,
     headers: HeaderMap,
+    Query(params): Query<Vec<(String, String)>>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "get_policy", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "get_policy", &PolicyTarget::default()).await?;
     let list: Vec<Value> = st
         .db()?
         .list_qos_policies()
         .await?
         .into_iter()
+        .filter(|q| auth.is_owner(&q.project_id) || q.shared)
         .map(|q| qos_policy_json(&q))
         .collect();
     Ok((
         StatusCode::OK,
         standard_headers(),
-        Json(json!({ "policies": list })),
+        Json(json!({ "policies": filter_json_list(list, &params) })),
     ))
 }
 
@@ -38,14 +50,11 @@ pub async fn get_qos_policy(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "get_policy", &PolicyTarget::default()).await?;
-    let q = st
-        .db()?
-        .list_qos_policies()
-        .await?
-        .into_iter()
-        .find(|p| p.id == id)
-        .ok_or_else(|| ApiError::not_found(format!("QoS policy {id}")))?;
+    let auth = authenticate_and_enforce(&st, &headers, "get_policy", &PolicyTarget::default()).await?;
+    let q = st.db()?.get_qos_policy(&id).await?;
+    if !auth.is_owner(&q.project_id) && !q.shared {
+        return Err(ApiError::not_found(format!("QoS policy {id}")));
+    }
     Ok((
         StatusCode::OK,
         standard_headers(),
@@ -78,12 +87,47 @@ pub async fn create_qos_policy(
     ))
 }
 
+pub async fn update_qos_policy(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_qos_policy", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_qos_policy(&id).await?;
+    if !auth.is_owner(&existing.project_id) {
+        return Err(ApiError::forbidden("Not allowed to update QoS policy"));
+    }
+    let req = body
+        .get("policy")
+        .ok_or_else(|| ApiError::bad_request("Missing 'policy' body"))?;
+    let q = st
+        .db()?
+        .update_qos_policy(
+            &id,
+            req["name"].as_str(),
+            req["description"].as_str(),
+            req["shared"].as_bool(),
+            req["is_default"].as_bool(),
+        )
+        .await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "policy": qos_policy_json(&q) })),
+    ))
+}
+
 pub async fn delete_qos_policy(
     State(st): State<SharedState>,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "delete_qos_policy", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "delete_qos_policy", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_qos_policy(&id).await?;
+    if !auth.is_owner(&existing.project_id) {
+        return Err(ApiError::forbidden("Not allowed to delete QoS policy"));
+    }
     st.db()?.delete_qos_policy(&id).await?;
     Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
@@ -91,20 +135,67 @@ pub async fn delete_qos_policy(
 pub async fn list_qos_rule_types(
     State(st): State<SharedState>,
     headers: HeaderMap,
+    Query(params): Query<Vec<(String, String)>>,
 ) -> Result<impl IntoResponse, ApiError> {
     let _ = authenticate_and_enforce(&st, &headers, "get_rule_type", &PolicyTarget::default()).await?;
     Ok((
         StatusCode::OK,
         standard_headers(),
-        Json(json!({
-            "rule_types": [
-                { "type": "bandwidth_limit", "drivers": [{ "name": "ovn", "supported_parameters": [] }] },
-                { "type": "dscp_marking", "drivers": [{ "name": "ovn", "supported_parameters": [] }] },
-                { "type": "minimum_bandwidth", "drivers": [{ "name": "ovn", "supported_parameters": [] }] },
-                { "type": "minimum_packet_rate", "drivers": [{ "name": "ovn", "supported_parameters": [] }] },
-                { "type": "packet_rate_limit", "drivers": [{ "name": "ovn", "supported_parameters": [] }] }
-            ]
-        })),
+        Json(json!({ "rule_types": filter_json_list(all_qos_rule_types(), &params) })),
+    ))
+}
+
+pub async fn get_qos_rule_type(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(rule_type): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "get_rule_type", &PolicyTarget::default()).await?;
+    let item = all_qos_rule_types()
+        .into_iter()
+        .find(|r| r["type"].as_str() == Some(rule_type.as_str()))
+        .ok_or_else(|| ApiError::not_found(format!("QoS rule type {rule_type}")))?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "rule_type": item })),
+    ))
+}
+
+pub async fn list_qos_bandwidth_rules(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(policy_id): Path<String>,
+    Query(params): Query<Vec<(String, String)>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "get_policy", &PolicyTarget::default()).await?;
+    let pol = st.db()?.get_qos_policy(&policy_id).await?;
+    if !auth.is_owner(&pol.project_id) && !pol.shared {
+        return Err(ApiError::not_found(format!("QoS policy {policy_id}")));
+    }
+    let list = st.db()?.list_qos_bandwidth_rules(&policy_id).await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "bandwidth_limit_rules": filter_json_list(list, &params) })),
+    ))
+}
+
+pub async fn get_qos_bandwidth_rule(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path((policy_id, rule_id)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "get_policy", &PolicyTarget::default()).await?;
+    let pol = st.db()?.get_qos_policy(&policy_id).await?;
+    if !auth.is_owner(&pol.project_id) && !pol.shared {
+        return Err(ApiError::not_found(format!("QoS policy {policy_id}")));
+    }
+    let r = st.db()?.get_qos_bandwidth_rule(&policy_id, &rule_id).await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "bandwidth_limit_rule": r })),
     ))
 }
 
@@ -114,7 +205,11 @@ pub async fn create_qos_bandwidth_rule(
     Path(policy_id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "update_qos_policy", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "update_qos_policy", &PolicyTarget::default()).await?;
+    let pol = st.db()?.get_qos_policy(&policy_id).await?;
+    if !auth.is_owner(&pol.project_id) {
+        return Err(ApiError::forbidden("Not allowed to modify QoS policy"));
+    }
     let req = body
         .get("bandwidth_limit_rule")
         .ok_or_else(|| ApiError::bad_request("Missing 'bandwidth_limit_rule'"))?;
@@ -134,14 +229,86 @@ pub async fn create_qos_bandwidth_rule(
     ))
 }
 
+pub async fn update_qos_bandwidth_rule(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path((policy_id, rule_id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_qos_policy", &PolicyTarget::default()).await?;
+    let pol = st.db()?.get_qos_policy(&policy_id).await?;
+    if !auth.is_owner(&pol.project_id) {
+        return Err(ApiError::forbidden("Not allowed to modify QoS policy"));
+    }
+    let req = body
+        .get("bandwidth_limit_rule")
+        .ok_or_else(|| ApiError::bad_request("Missing 'bandwidth_limit_rule'"))?;
+    let r = st
+        .db()?
+        .update_qos_bandwidth_rule(
+            &policy_id,
+            &rule_id,
+            req["max_kbps"].as_i64().map(|v| v as i32),
+            req["max_burst_kbps"].as_i64().map(|v| v as i32),
+            req["direction"].as_str(),
+        )
+        .await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "bandwidth_limit_rule": r })),
+    ))
+}
+
 pub async fn delete_qos_bandwidth_rule(
     State(st): State<SharedState>,
     headers: HeaderMap,
     Path((policy_id, rule_id)): Path<(String, String)>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "update_qos_policy", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "update_qos_policy", &PolicyTarget::default()).await?;
+    let pol = st.db()?.get_qos_policy(&policy_id).await?;
+    if !auth.is_owner(&pol.project_id) {
+        return Err(ApiError::forbidden("Not allowed to modify QoS policy"));
+    }
     st.db()?.delete_qos_rule("bandwidth_limit_rules", &policy_id, &rule_id).await?;
     Ok((StatusCode::NO_CONTENT, standard_headers()))
+}
+
+pub async fn list_qos_dscp_rules(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(policy_id): Path<String>,
+    Query(params): Query<Vec<(String, String)>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "get_policy", &PolicyTarget::default()).await?;
+    let pol = st.db()?.get_qos_policy(&policy_id).await?;
+    if !auth.is_owner(&pol.project_id) && !pol.shared {
+        return Err(ApiError::not_found(format!("QoS policy {policy_id}")));
+    }
+    let list = st.db()?.list_qos_dscp_rules(&policy_id).await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "dscp_marking_rules": filter_json_list(list, &params) })),
+    ))
+}
+
+pub async fn get_qos_dscp_rule(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path((policy_id, rule_id)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "get_policy", &PolicyTarget::default()).await?;
+    let pol = st.db()?.get_qos_policy(&policy_id).await?;
+    if !auth.is_owner(&pol.project_id) && !pol.shared {
+        return Err(ApiError::not_found(format!("QoS policy {policy_id}")));
+    }
+    let r = st.db()?.get_qos_dscp_rule(&policy_id, &rule_id).await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "dscp_marking_rule": r })),
+    ))
 }
 
 pub async fn create_qos_dscp_rule(
@@ -150,7 +317,11 @@ pub async fn create_qos_dscp_rule(
     Path(policy_id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "update_qos_policy", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "update_qos_policy", &PolicyTarget::default()).await?;
+    let pol = st.db()?.get_qos_policy(&policy_id).await?;
+    if !auth.is_owner(&pol.project_id) {
+        return Err(ApiError::forbidden("Not allowed to modify QoS policy"));
+    }
     let req = body
         .get("dscp_marking_rule")
         .ok_or_else(|| ApiError::bad_request("Missing 'dscp_marking_rule'"))?;
@@ -165,13 +336,137 @@ pub async fn create_qos_dscp_rule(
     ))
 }
 
+pub async fn update_qos_dscp_rule(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path((policy_id, rule_id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_qos_policy", &PolicyTarget::default()).await?;
+    let pol = st.db()?.get_qos_policy(&policy_id).await?;
+    if !auth.is_owner(&pol.project_id) {
+        return Err(ApiError::forbidden("Not allowed to modify QoS policy"));
+    }
+    let req = body
+        .get("dscp_marking_rule")
+        .ok_or_else(|| ApiError::bad_request("Missing 'dscp_marking_rule'"))?;
+    let r = st
+        .db()?
+        .update_qos_dscp_rule(&policy_id, &rule_id, req["dscp_mark"].as_i64().map(|v| v as i32))
+        .await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "dscp_marking_rule": r })),
+    ))
+}
+
 pub async fn delete_qos_dscp_rule(
     State(st): State<SharedState>,
     headers: HeaderMap,
     Path((policy_id, rule_id)): Path<(String, String)>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "update_qos_policy", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "update_qos_policy", &PolicyTarget::default()).await?;
+    let pol = st.db()?.get_qos_policy(&policy_id).await?;
+    if !auth.is_owner(&pol.project_id) {
+        return Err(ApiError::forbidden("Not allowed to modify QoS policy"));
+    }
     st.db()?.delete_qos_rule("dscp_marking_rules", &policy_id, &rule_id).await?;
+    Ok((StatusCode::NO_CONTENT, standard_headers()))
+}
+
+// --- Two-segment QoS Policy Tags (/v2.0/qos/policies/{id}/tags) ---
+
+pub async fn list_qos_policy_tags(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "get_tag", &PolicyTarget::default()).await?;
+    let pol = st.db()?.get_qos_policy(&id).await?;
+    if !auth.is_owner(&pol.project_id) && !pol.shared {
+        return Err(ApiError::not_found(format!("QoS policy {id}")));
+    }
+    let tags = st.db()?.list_tags(pol.standard_attr_id).await?;
+    Ok((StatusCode::OK, standard_headers(), Json(json!({ "tags": tags }))))
+}
+
+pub async fn replace_qos_policy_tags(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_tag", &PolicyTarget::default()).await?;
+    let pol = st.db()?.get_qos_policy(&id).await?;
+    if !auth.is_owner(&pol.project_id) {
+        return Err(ApiError::forbidden("Not allowed to modify QoS policy tags"));
+    }
+    let tags: Vec<String> = body["tags"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    let out = st.db()?.replace_tags(pol.standard_attr_id, &tags).await?;
+    Ok((StatusCode::OK, standard_headers(), Json(json!({ "tags": out }))))
+}
+
+pub async fn delete_all_qos_policy_tags(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "delete_tag", &PolicyTarget::default()).await?;
+    let pol = st.db()?.get_qos_policy(&id).await?;
+    if !auth.is_owner(&pol.project_id) {
+        return Err(ApiError::forbidden("Not allowed to delete QoS policy tags"));
+    }
+    st.db()?.remove_all_tags(pol.standard_attr_id).await?;
+    Ok((StatusCode::NO_CONTENT, standard_headers()))
+}
+
+pub async fn check_qos_policy_tag(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path((id, tag)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "get_tag", &PolicyTarget::default()).await?;
+    let pol = st.db()?.get_qos_policy(&id).await?;
+    if !auth.is_owner(&pol.project_id) && !pol.shared {
+        return Err(ApiError::not_found(format!("QoS policy {id}")));
+    }
+    let tags = st.db()?.list_tags(pol.standard_attr_id).await?;
+    if tags.iter().any(|t| t == &tag) {
+        Ok((StatusCode::NO_CONTENT, standard_headers()))
+    } else {
+        Err(ApiError::not_found(format!("Tag {tag}")))
+    }
+}
+
+pub async fn add_qos_policy_tag(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path((id, tag)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_tag", &PolicyTarget::default()).await?;
+    let pol = st.db()?.get_qos_policy(&id).await?;
+    if !auth.is_owner(&pol.project_id) {
+        return Err(ApiError::forbidden("Not allowed to add QoS policy tag"));
+    }
+    st.db()?.add_tag(pol.standard_attr_id, &tag).await?;
+    Ok((StatusCode::CREATED, standard_headers()))
+}
+
+pub async fn delete_qos_policy_tag(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path((id, tag)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "delete_tag", &PolicyTarget::default()).await?;
+    let pol = st.db()?.get_qos_policy(&id).await?;
+    if !auth.is_owner(&pol.project_id) {
+        return Err(ApiError::forbidden("Not allowed to delete QoS policy tag"));
+    }
+    st.db()?.remove_tag(pol.standard_attr_id, &tag).await?;
     Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
 
@@ -180,19 +475,21 @@ pub async fn delete_qos_dscp_rule(
 pub async fn list_trunks(
     State(st): State<SharedState>,
     headers: HeaderMap,
+    Query(params): Query<Vec<(String, String)>>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "get_trunk", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "get_trunk", &PolicyTarget::default()).await?;
     let list: Vec<Value> = st
         .db()?
         .list_trunks()
         .await?
         .into_iter()
+        .filter(|t| auth.is_owner(&t.project_id))
         .map(|t| trunk_json(&t))
         .collect();
     Ok((
         StatusCode::OK,
         standard_headers(),
-        Json(json!({ "trunks": list })),
+        Json(json!({ "trunks": filter_json_list(list, &params) })),
     ))
 }
 
@@ -201,14 +498,11 @@ pub async fn get_trunk(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "get_trunk", &PolicyTarget::default()).await?;
-    let t = st
-        .db()?
-        .list_trunks()
-        .await?
-        .into_iter()
-        .find(|x| x.id == id)
-        .ok_or_else(|| ApiError::not_found(format!("Trunk {id}")))?;
+    let auth = authenticate_and_enforce(&st, &headers, "get_trunk", &PolicyTarget::default()).await?;
+    let t = st.db()?.get_trunk(&id).await?;
+    if !auth.is_owner(&t.project_id) {
+        return Err(ApiError::not_found(format!("Trunk {id}")));
+    }
     Ok((
         StatusCode::OK,
         standard_headers(),
@@ -247,13 +541,47 @@ pub async fn create_trunk(
     ))
 }
 
+pub async fn update_trunk(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_trunk", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_trunk(&id).await?;
+    if !auth.is_owner(&existing.project_id) {
+        return Err(ApiError::forbidden("Not allowed to update trunk"));
+    }
+    let req = body
+        .get("trunk")
+        .ok_or_else(|| ApiError::bad_request("Missing 'trunk' body"))?;
+    let t = st
+        .db()?
+        .update_trunk(
+            &id,
+            req["name"].as_str(),
+            req["description"].as_str(),
+            req["admin_state_up"].as_bool(),
+        )
+        .await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "trunk": trunk_json(&t) })),
+    ))
+}
+
 pub async fn add_subports(
     State(st): State<SharedState>,
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "update_trunk", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "update_trunk", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_trunk(&id).await?;
+    if !auth.is_owner(&existing.project_id) {
+        return Err(ApiError::forbidden("Not allowed to update trunk"));
+    }
     let sps = parse_subports(body.get("sub_ports"));
     let t = st.db()?.mutate_trunk_subports(&id, &sps, true).await?;
     Ok((
@@ -269,7 +597,11 @@ pub async fn remove_subports(
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "update_trunk", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "update_trunk", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_trunk(&id).await?;
+    if !auth.is_owner(&existing.project_id) {
+        return Err(ApiError::forbidden("Not allowed to update trunk"));
+    }
     let sps = parse_subports(body.get("sub_ports"));
     let t = st.db()?.mutate_trunk_subports(&id, &sps, false).await?;
     Ok((
@@ -284,14 +616,11 @@ pub async fn get_subports(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "get_trunk", &PolicyTarget::default()).await?;
-    let t = st
-        .db()?
-        .list_trunks()
-        .await?
-        .into_iter()
-        .find(|x| x.id == id)
-        .ok_or_else(|| ApiError::not_found(format!("Trunk {id}")))?;
+    let auth = authenticate_and_enforce(&st, &headers, "get_trunk", &PolicyTarget::default()).await?;
+    let t = st.db()?.get_trunk(&id).await?;
+    if !auth.is_owner(&t.project_id) {
+        return Err(ApiError::not_found(format!("Trunk {id}")));
+    }
     Ok((
         StatusCode::OK,
         standard_headers(),
@@ -304,7 +633,11 @@ pub async fn delete_trunk(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "delete_trunk", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "delete_trunk", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_trunk(&id).await?;
+    if !auth.is_owner(&existing.project_id) {
+        return Err(ApiError::forbidden("Not allowed to delete trunk"));
+    }
     st.db()?.delete_trunk(&id).await?;
     Ok((StatusCode::NO_CONTENT, standard_headers()))
 }

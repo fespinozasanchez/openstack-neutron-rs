@@ -7,7 +7,7 @@ pub fn fmt_ts(dt: Option<NaiveDateTime>) -> Option<String> {
     dt.map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())
 }
 
-pub fn network_json(n: &NetworkRecord) -> Value {
+pub fn network_json(n: &NetworkRecord, default_azs: &[String]) -> Value {
     let mut obj = serde_json::Map::new();
     obj.insert("id".into(), json!(n.id));
     obj.insert("name".into(), json!(n.name));
@@ -22,7 +22,7 @@ pub fn network_json(n: &NetworkRecord) -> Value {
     obj.insert("is_default".into(), json!(n.is_default));
     obj.insert("port_security_enabled".into(), json!(n.port_security_enabled));
     obj.insert("availability_zone_hints".into(), json!(n.availability_zone_hints));
-    obj.insert("availability_zones".into(), json!(["nova"]));
+    obj.insert("availability_zones".into(), json!(default_azs));
     obj.insert("ipv4_address_scope".into(), Value::Null);
     obj.insert("ipv6_address_scope".into(), Value::Null);
     obj.insert("dns_domain".into(), json!(n.dns_domain.as_deref().unwrap_or("")));
@@ -165,7 +165,7 @@ pub fn sg_json(g: &SecurityGroupRecord) -> Value {
     })
 }
 
-pub fn router_json(r: &RouterRecord) -> Value {
+pub fn router_json(r: &RouterRecord, default_azs: &[String]) -> Value {
     json!({
         "id": r.id,
         "name": r.name,
@@ -179,7 +179,7 @@ pub fn router_json(r: &RouterRecord) -> Value {
         "ha": r.ha,
         "flavor_id": r.flavor_id,
         "availability_zone_hints": r.availability_zone_hints,
-        "availability_zones": ["nova"],
+        "availability_zones": default_azs,
         "enable_default_route_ecmp": r.enable_default_route_ecmp,
         "enable_default_route_bfd": r.enable_default_route_bfd,
         "description": r.description,
@@ -255,6 +255,94 @@ pub fn trunk_json(t: &TrunkRecord) -> Value {
         "revision_number": t.revision_number,
         "created_at": fmt_ts(t.created_at),
         "updated_at": fmt_ts(t.updated_at)
+    })
+}
+
+pub fn subnetpool_json(sp: &SubnetPoolRecord) -> Value {
+    json!({
+        "id": sp.id,
+        "name": sp.name,
+        "tenant_id": sp.project_id,
+        "project_id": sp.project_id,
+        "ip_version": sp.ip_version,
+        "default_prefixlen": sp.default_prefixlen,
+        "min_prefixlen": sp.min_prefixlen,
+        "max_prefixlen": sp.max_prefixlen,
+        "shared": sp.shared,
+        "default_quota": sp.default_quota,
+        "address_scope_id": sp.address_scope_id,
+        "is_default": sp.is_default,
+        "prefixes": sp.prefixes,
+        "description": sp.description,
+        "tags": sp.tags,
+        "revision_number": sp.revision_number,
+        "created_at": fmt_ts(sp.created_at),
+        "updated_at": fmt_ts(sp.updated_at)
+    })
+}
+
+pub fn address_scope_json(a: &AddressScopeRecord) -> Value {
+    json!({
+        "id": a.id,
+        "name": a.name,
+        "tenant_id": a.project_id,
+        "project_id": a.project_id,
+        "shared": a.shared,
+        "ip_version": a.ip_version
+    })
+}
+
+pub fn address_group_json(g: &AddressGroupRecord) -> Value {
+    json!({
+        "id": g.id,
+        "name": g.name,
+        "tenant_id": g.project_id,
+        "project_id": g.project_id,
+        "addresses": g.addresses,
+        "description": g.description,
+        "revision_number": g.revision_number,
+        "created_at": fmt_ts(g.created_at),
+        "updated_at": fmt_ts(g.updated_at)
+    })
+}
+
+pub fn db_agent_json(a: &AgentRecord) -> Value {
+    json!({
+        "id": a.id,
+        "agent_type": a.agent_type,
+        "binary": a.binary,
+        "topic": a.topic,
+        "host": a.host,
+        "admin_state_up": a.admin_state_up,
+        "alive": a.alive,
+        "created_at": fmt_ts(a.created_at),
+        "started_at": fmt_ts(a.started_at),
+        "heartbeat_timestamp": fmt_ts(a.heartbeat_timestamp),
+        "description": a.description,
+        "configurations": a.configurations,
+        "availability_zone": a.availability_zone,
+        "resources_synced": a.resources_synced
+    })
+}
+
+pub fn ovn_agent_json(oa: &neutron_ovn::OvnAgentInfo) -> Value {
+    let created = oa.created_at.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let hb = oa.heartbeat_timestamp.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    json!({
+        "id": oa.id,
+        "agent_type": oa.agent_type,
+        "binary": oa.binary,
+        "topic": oa.topic,
+        "host": oa.host,
+        "admin_state_up": oa.admin_state_up,
+        "alive": oa.alive,
+        "created_at": created,
+        "started_at": created,
+        "heartbeat_timestamp": hb,
+        "description": oa.description,
+        "configurations": oa.configurations,
+        "availability_zone": oa.availability_zone,
+        "resources_synced": true
     })
 }
 

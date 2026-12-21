@@ -18,6 +18,10 @@ impl RequestAuth {
             .as_deref()
             .ok_or_else(|| ApiError::unauthorized("Token is not project-scoped"))
     }
+
+    pub fn is_owner(&self, owner_project_id: &str) -> bool {
+        self.is_admin || Some(owner_project_id) == self.identity.project_id.as_deref()
+    }
 }
 
 pub fn standard_headers() -> HeaderMap {
@@ -41,7 +45,7 @@ pub fn resolve_public_endpoint(cfg: &NeutronConfig, headers: &HeaderMap) -> Stri
         .get("x-forwarded-host")
         .or_else(|| headers.get("host"))
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("localhost:9696");
+        .unwrap_or(cfg.bind_addr.as_str());
     format!("{proto}://{host}")
 }
 

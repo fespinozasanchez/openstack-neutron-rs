@@ -2,7 +2,7 @@ use crate::{
     authz::{authenticate_and_enforce, standard_headers},
     error::ApiError,
     state::SharedState,
-    views::{filter_json_list, fmt_ts, rbac_json},
+    views::{db_agent_json, filter_json_list, ovn_agent_json, rbac_json},
 };
 use axum::{
     Json,
@@ -14,6 +14,14 @@ use neutron_policy::PolicyTarget;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
+fn json_owner_matches(auth: &crate::authz::RequestAuth, item: &Value) -> bool {
+    let owner = item["project_id"]
+        .as_str()
+        .or_else(|| item["tenant_id"].as_str())
+        .unwrap_or_default();
+    auth.is_owner(owner)
+}
+
 // --- RBAC Policies ---
 
 pub async fn list_rbac_policies(
@@ -22,13 +30,12 @@ pub async fn list_rbac_policies(
     Query(params): Query<Vec<(String, String)>>,
 ) -> Result<impl IntoResponse, ApiError> {
     let auth = authenticate_and_enforce(&st, &headers, "get_rbac_policy", &PolicyTarget::default()).await?;
-    let pid = auth.identity.project_id.as_deref();
     let list: Vec<Value> = st
         .db()?
         .list_rbac_policies()
         .await?
         .into_iter()
-        .filter(|p| auth.is_admin || Some(p.project_id.as_str()) == pid)
+        .filter(|p| auth.is_owner(&p.project_id))
         .map(|p| rbac_json(&p))
         .collect();
     Ok((
@@ -43,14 +50,11 @@ pub async fn get_rbac_policy(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "get_rbac_policy", &PolicyTarget::default()).await?;
-    let p = st
-        .db()?
-        .list_rbac_policies()
-        .await?
-        .into_iter()
-        .find(|x| x.id == id)
-        .ok_or_else(|| ApiError::not_found(format!("RBAC policy {id}")))?;
+    let auth = authenticate_and_enforce(&st, &headers, "get_rbac_policy", &PolicyTarget::default()).await?;
+    let p = st.db()?.get_rbac_policy(&id).await?;
+    if !auth.is_owner(&p.project_id) {
+        return Err(ApiError::not_found(format!("RBAC policy {id}")));
+    }
     Ok((
         StatusCode::OK,
         standard_headers(),
@@ -86,12 +90,41 @@ pub async fn create_rbac_policy(
     ))
 }
 
+pub async fn update_rbac_policy(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_rbac_policy", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_rbac_policy(&id).await?;
+    if !auth.is_owner(&existing.project_id) {
+        return Err(ApiError::forbidden("Not allowed to update RBAC policy"));
+    }
+    let req = body
+        .get("rbac_policy")
+        .ok_or_else(|| ApiError::bad_request("Missing 'rbac_policy' body"))?;
+    let target = req["target_tenant"]
+        .as_str()
+        .ok_or_else(|| ApiError::bad_request("Missing rbac_policy.target_tenant"))?;
+    let p = st.db()?.update_rbac_policy(&id, target).await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "rbac_policy": rbac_json(&p) })),
+    ))
+}
+
 pub async fn delete_rbac_policy(
     State(st): State<SharedState>,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "delete_rbac_policy", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "delete_rbac_policy", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_rbac_policy(&id).await?;
+    if !auth.is_owner(&existing.project_id) {
+        return Err(ApiError::forbidden("Not allowed to delete RBAC policy"));
+    }
     st.db()?.delete_rbac_policy(&id).await?;
     Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
@@ -117,11 +150,13 @@ fn merge_quotas(defaults: &neutron_config::QuotaDefaults, overrides: &HashMap<St
 pub async fn list_quotas(
     State(st): State<SharedState>,
     headers: HeaderMap,
+    Query(params): Query<Vec<(String, String)>>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "get_quota", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "get_quota", &PolicyTarget::default()).await?;
     let all = st.db()?.list_all_quotas().await?;
     let list: Vec<Value> = all
         .into_iter()
+        .filter(|(pid, _)| auth.is_owner(pid))
         .map(|(pid, ov)| {
             let mut q = merge_quotas(&st.cfg.quota_defaults, &ov);
             if let Some(m) = q.as_object_mut() {
@@ -134,7 +169,7 @@ pub async fn list_quotas(
     Ok((
         StatusCode::OK,
         standard_headers(),
-        Json(json!({ "quotas": list })),
+        Json(json!({ "quotas": filter_json_list(list, &params) })),
     ))
 }
 
@@ -143,7 +178,10 @@ pub async fn get_quota(
     headers: HeaderMap,
     Path(project_id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "get_quota", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "get_quota", &PolicyTarget::default()).await?;
+    if !auth.is_owner(&project_id) {
+        return Err(ApiError::forbidden("Not allowed to view quotas for another project"));
+    }
     let ov = st.db()?.get_project_quotas(&project_id).await?;
     let q = merge_quotas(&st.cfg.quota_defaults, &ov);
     Ok((
@@ -172,7 +210,10 @@ pub async fn get_quota_details(
     headers: HeaderMap,
     Path(project_id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "get_quota", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "get_quota", &PolicyTarget::default()).await?;
+    if !auth.is_owner(&project_id) {
+        return Err(ApiError::forbidden("Not allowed to view quota details for another project"));
+    }
     let ov = st.db()?.get_project_quotas(&project_id).await?;
     let used = st.db()?.get_project_usage(&project_id).await?;
     let q = merge_quotas(&st.cfg.quota_defaults, &ov);
@@ -242,40 +283,10 @@ pub async fn list_agents(
     let _ = authenticate_and_enforce(&st, &headers, "get_agent", &PolicyTarget::default()).await?;
     let mut out = Vec::new();
     for a in st.db()?.list_db_agents().await? {
-        out.push(json!({
-            "id": a.id,
-            "agent_type": a.agent_type,
-            "binary": a.binary,
-            "topic": a.topic,
-            "host": a.host,
-            "admin_state_up": a.admin_state_up,
-            "alive": a.alive,
-            "created_at": fmt_ts(a.created_at),
-            "started_at": fmt_ts(a.started_at),
-            "heartbeat_timestamp": fmt_ts(a.heartbeat_timestamp),
-            "description": a.description,
-            "configurations": a.configurations,
-            "availability_zone": a.availability_zone,
-            "resources_synced": a.resources_synced
-        }));
+        out.push(db_agent_json(&a));
     }
     for oa in st.ovn.list_sb_agents().await.unwrap_or_default() {
-        out.push(json!({
-            "id": oa.id,
-            "agent_type": oa.agent_type,
-            "binary": oa.binary,
-            "topic": oa.topic,
-            "host": oa.host,
-            "admin_state_up": oa.admin_state_up,
-            "alive": oa.alive,
-            "created_at": oa.created_at.format("%Y-%m-%d %H:%M:%S").to_string(),
-            "started_at": oa.created_at.format("%Y-%m-%d %H:%M:%S").to_string(),
-            "heartbeat_timestamp": oa.heartbeat_timestamp.format("%Y-%m-%d %H:%M:%S").to_string(),
-            "description": oa.description,
-            "configurations": oa.configurations,
-            "availability_zone": oa.availability_zone,
-            "resources_synced": true
-        }));
+        out.push(ovn_agent_json(&oa));
     }
     Ok((
         StatusCode::OK,
@@ -295,7 +306,7 @@ pub async fn get_agent(
             return Ok((
                 StatusCode::OK,
                 standard_headers(),
-                Json(json!({ "agent": a })),
+                Json(json!({ "agent": db_agent_json(&a) })),
             ));
         }
     }
@@ -304,11 +315,42 @@ pub async fn get_agent(
             return Ok((
                 StatusCode::OK,
                 standard_headers(),
-                Json(json!({ "agent": oa })),
+                Json(json!({ "agent": ovn_agent_json(&oa) })),
             ));
         }
     }
     Err(ApiError::not_found(format!("Agent {id}")))
+}
+
+pub async fn update_agent(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "update_agent", &PolicyTarget::default()).await?;
+    let req = body
+        .get("agent")
+        .ok_or_else(|| ApiError::bad_request("Missing 'agent' body"))?;
+    let a = st
+        .db()?
+        .update_db_agent(&id, req["admin_state_up"].as_bool(), req["description"].as_str())
+        .await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "agent": db_agent_json(&a) })),
+    ))
+}
+
+pub async fn delete_agent(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "delete_agent", &PolicyTarget::default()).await?;
+    st.db()?.delete_db_agent(&id).await?;
+    Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
 
 // --- DHCP & L3 Agent Scheduler endpoints (OVN handles DHCP & L3 natively) ---
@@ -351,47 +393,219 @@ pub async fn list_agent_l3_routers(
 
 // --- Service Providers, Flavors, Service Profiles ---
 
+fn parse_service_providers(configured: &[String]) -> Vec<Value> {
+    if configured.is_empty() {
+        return vec![
+            json!({ "service_type": "VPN", "name": "strongswan", "default": true }),
+            json!({ "service_type": "L3_ROUTER_NAT", "name": "ovn", "default": true }),
+        ];
+    }
+    configured
+        .iter()
+        .filter_map(|raw| {
+            let parts: Vec<&str> = raw.split(':').collect();
+            if parts.len() < 2 {
+                return None;
+            }
+            let is_default = parts
+                .get(3)
+                .map(|s| s.eq_ignore_ascii_case("default"))
+                .unwrap_or(false);
+            Some(json!({
+                "service_type": parts[0].trim(),
+                "name": parts[1].trim(),
+                "default": is_default
+            }))
+        })
+        .collect()
+}
+
 pub async fn list_service_providers(
     State(st): State<SharedState>,
     headers: HeaderMap,
+    Query(params): Query<Vec<(String, String)>>,
 ) -> Result<impl IntoResponse, ApiError> {
     let _ = authenticate_and_enforce(&st, &headers, "get_service_provider", &PolicyTarget::default()).await?;
+    let providers = parse_service_providers(&st.cfg.service_providers);
     Ok((
         StatusCode::OK,
         standard_headers(),
-        Json(json!({
-            "service_providers": [
-                { "service_type": "VPN", "name": "strongswan", "default": true },
-                { "service_type": "L3_ROUTER_NAT", "name": "ovn", "default": true }
-            ]
-        })),
+        Json(json!({ "service_providers": filter_json_list(providers, &params) })),
     ))
 }
 
 pub async fn list_flavors(
     State(st): State<SharedState>,
     headers: HeaderMap,
+    Query(params): Query<Vec<(String, String)>>,
 ) -> Result<impl IntoResponse, ApiError> {
     let _ = authenticate_and_enforce(&st, &headers, "get_flavor", &PolicyTarget::default()).await?;
     let list = st.db()?.list_flavors().await?;
     Ok((
         StatusCode::OK,
         standard_headers(),
-        Json(json!({ "flavors": list })),
+        Json(json!({ "flavors": filter_json_list(list, &params) })),
     ))
+}
+
+pub async fn get_flavor(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "get_flavor", &PolicyTarget::default()).await?;
+    let item = st.db()?.get_flavor(&id).await?;
+    Ok((StatusCode::OK, standard_headers(), Json(json!({ "flavor": item }))))
+}
+
+pub async fn create_flavor(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "create_flavor", &PolicyTarget::default()).await?;
+    let req = body
+        .get("flavor")
+        .ok_or_else(|| ApiError::bad_request("Missing 'flavor' body"))?;
+    let service_type = req["service_type"]
+        .as_str()
+        .ok_or_else(|| ApiError::bad_request("Missing flavor.service_type"))?;
+    let item = st
+        .db()?
+        .create_flavor(
+            req["name"].as_str().unwrap_or(""),
+            req["description"].as_str().unwrap_or(""),
+            service_type,
+            req["enabled"].as_bool().unwrap_or(true),
+        )
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        standard_headers(),
+        Json(json!({ "flavor": item })),
+    ))
+}
+
+pub async fn update_flavor(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "update_flavor", &PolicyTarget::default()).await?;
+    let req = body
+        .get("flavor")
+        .ok_or_else(|| ApiError::bad_request("Missing 'flavor' body"))?;
+    let item = st
+        .db()?
+        .update_flavor(
+            &id,
+            req["name"].as_str(),
+            req["description"].as_str(),
+            req["enabled"].as_bool(),
+        )
+        .await?;
+    Ok((StatusCode::OK, standard_headers(), Json(json!({ "flavor": item }))))
+}
+
+pub async fn delete_flavor(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "delete_flavor", &PolicyTarget::default()).await?;
+    st.db()?.delete_flavor(&id).await?;
+    Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
 
 pub async fn list_service_profiles(
     State(st): State<SharedState>,
     headers: HeaderMap,
+    Query(params): Query<Vec<(String, String)>>,
 ) -> Result<impl IntoResponse, ApiError> {
     let _ = authenticate_and_enforce(&st, &headers, "get_service_profile", &PolicyTarget::default()).await?;
     let list = st.db()?.list_service_profiles().await?;
     Ok((
         StatusCode::OK,
         standard_headers(),
-        Json(json!({ "service_profiles": list })),
+        Json(json!({ "service_profiles": filter_json_list(list, &params) })),
     ))
+}
+
+pub async fn get_service_profile(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "get_service_profile", &PolicyTarget::default()).await?;
+    let item = st.db()?.get_service_profile(&id).await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "service_profile": item })),
+    ))
+}
+
+pub async fn create_service_profile(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "create_service_profile", &PolicyTarget::default()).await?;
+    let req = body
+        .get("service_profile")
+        .ok_or_else(|| ApiError::bad_request("Missing 'service_profile' body"))?;
+    let driver = req["driver"].as_str().unwrap_or("");
+    let item = st
+        .db()?
+        .create_service_profile(
+            req["description"].as_str().unwrap_or(""),
+            driver,
+            req["enabled"].as_bool().unwrap_or(true),
+            req["metainfo"].as_str().unwrap_or(""),
+        )
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        standard_headers(),
+        Json(json!({ "service_profile": item })),
+    ))
+}
+
+pub async fn update_service_profile(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "update_service_profile", &PolicyTarget::default()).await?;
+    let req = body
+        .get("service_profile")
+        .ok_or_else(|| ApiError::bad_request("Missing 'service_profile' body"))?;
+    let item = st
+        .db()?
+        .update_service_profile(
+            &id,
+            req["description"].as_str(),
+            req["enabled"].as_bool(),
+            req["metainfo"].as_str(),
+        )
+        .await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "service_profile": item })),
+    ))
+}
+
+pub async fn delete_service_profile(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "delete_service_profile", &PolicyTarget::default()).await?;
+    st.db()?.delete_service_profile(&id).await?;
+    Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
 
 // --- VPNaaS ---
@@ -399,14 +613,34 @@ pub async fn list_service_profiles(
 pub async fn list_vpnservices(
     State(st): State<SharedState>,
     headers: HeaderMap,
+    Query(params): Query<Vec<(String, String)>>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "get_vpnservice", &PolicyTarget::default()).await?;
-    let list = st.db()?.list_vpnservices().await?;
+    let auth = authenticate_and_enforce(&st, &headers, "get_vpnservice", &PolicyTarget::default()).await?;
+    let list: Vec<Value> = st
+        .db()?
+        .list_vpnservices()
+        .await?
+        .into_iter()
+        .filter(|v| json_owner_matches(&auth, v))
+        .collect();
     Ok((
         StatusCode::OK,
         standard_headers(),
-        Json(json!({ "vpnservices": list })),
+        Json(json!({ "vpnservices": filter_json_list(list, &params) })),
     ))
+}
+
+pub async fn get_vpnservice(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "get_vpnservice", &PolicyTarget::default()).await?;
+    let v = st.db()?.get_vpnservice(&id).await?;
+    if !json_owner_matches(&auth, &v) {
+        return Err(ApiError::not_found(format!("VPNService {id}")));
+    }
+    Ok((StatusCode::OK, standard_headers(), Json(json!({ "vpnservice": v }))))
 }
 
 pub async fn create_vpnservice(
@@ -438,12 +672,42 @@ pub async fn create_vpnservice(
     ))
 }
 
+pub async fn update_vpnservice(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_vpnservice", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_vpnservice(&id).await?;
+    if !json_owner_matches(&auth, &existing) {
+        return Err(ApiError::forbidden("Not allowed to update VPN service"));
+    }
+    let req = body
+        .get("vpnservice")
+        .ok_or_else(|| ApiError::bad_request("Missing 'vpnservice' body"))?;
+    let v = st
+        .db()?
+        .update_vpnservice(
+            &id,
+            req["name"].as_str(),
+            req["description"].as_str(),
+            req["admin_state_up"].as_bool(),
+        )
+        .await?;
+    Ok((StatusCode::OK, standard_headers(), Json(json!({ "vpnservice": v }))))
+}
+
 pub async fn delete_vpnservice(
     State(st): State<SharedState>,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "delete_vpnservice", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "delete_vpnservice", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_vpnservice(&id).await?;
+    if !json_owner_matches(&auth, &existing) {
+        return Err(ApiError::forbidden("Not allowed to delete VPN service"));
+    }
     st.db()?.delete_vpnservice(&id).await?;
     Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
@@ -451,63 +715,728 @@ pub async fn delete_vpnservice(
 pub async fn list_ikepolicies(
     State(st): State<SharedState>,
     headers: HeaderMap,
+    Query(params): Query<Vec<(String, String)>>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "get_ikepolicy", &PolicyTarget::default()).await?;
-    let list = st.db()?.list_ikepolicies().await?;
-    Ok((StatusCode::OK, standard_headers(), Json(json!({ "ikepolicies": list }))))
+    let auth = authenticate_and_enforce(&st, &headers, "get_ikepolicy", &PolicyTarget::default()).await?;
+    let list: Vec<Value> = st
+        .db()?
+        .list_ikepolicies()
+        .await?
+        .into_iter()
+        .filter(|v| json_owner_matches(&auth, v))
+        .collect();
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "ikepolicies": filter_json_list(list, &params) })),
+    ))
+}
+
+pub async fn get_ikepolicy(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "get_ikepolicy", &PolicyTarget::default()).await?;
+    let v = st.db()?.get_ikepolicy(&id).await?;
+    if !json_owner_matches(&auth, &v) {
+        return Err(ApiError::not_found(format!("IKEPolicy {id}")));
+    }
+    Ok((StatusCode::OK, standard_headers(), Json(json!({ "ikepolicy": v }))))
+}
+
+pub async fn create_ikepolicy(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "create_ikepolicy", &PolicyTarget::default()).await?;
+    let req = body
+        .get("ikepolicy")
+        .ok_or_else(|| ApiError::bad_request("Missing 'ikepolicy' body"))?;
+    let lifetime_units = req["lifetime"]["units"].as_str().unwrap_or("seconds");
+    let lifetime_value = req["lifetime"]["value"].as_i64().unwrap_or(3600) as i32;
+    let v = st
+        .db()?
+        .create_ikepolicy(
+            auth.project_id()?,
+            req["name"].as_str().unwrap_or(""),
+            req["description"].as_str().unwrap_or(""),
+            req["auth_algorithm"].as_str().unwrap_or("sha1"),
+            req["encryption_algorithm"].as_str().unwrap_or("aes-128"),
+            req["phase1_negotiation_mode"].as_str().unwrap_or("main"),
+            lifetime_units,
+            lifetime_value,
+            req["ike_version"].as_str().unwrap_or("v1"),
+            req["pfs"].as_str().unwrap_or("group5"),
+        )
+        .await?;
+    Ok((StatusCode::CREATED, standard_headers(), Json(json!({ "ikepolicy": v }))))
+}
+
+pub async fn update_ikepolicy(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_ikepolicy", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_ikepolicy(&id).await?;
+    if !json_owner_matches(&auth, &existing) {
+        return Err(ApiError::forbidden("Not allowed to update IKE policy"));
+    }
+    let req = body
+        .get("ikepolicy")
+        .ok_or_else(|| ApiError::bad_request("Missing 'ikepolicy' body"))?;
+    let v = st
+        .db()?
+        .update_ikepolicy(
+            &id,
+            req["name"].as_str(),
+            req["description"].as_str(),
+            req["auth_algorithm"].as_str(),
+            req["encryption_algorithm"].as_str(),
+            req["pfs"].as_str(),
+        )
+        .await?;
+    Ok((StatusCode::OK, standard_headers(), Json(json!({ "ikepolicy": v }))))
+}
+
+pub async fn delete_ikepolicy(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "delete_ikepolicy", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_ikepolicy(&id).await?;
+    if !json_owner_matches(&auth, &existing) {
+        return Err(ApiError::forbidden("Not allowed to delete IKE policy"));
+    }
+    st.db()?.delete_ikepolicy(&id).await?;
+    Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
 
 pub async fn list_ipsecpolicies(
     State(st): State<SharedState>,
     headers: HeaderMap,
+    Query(params): Query<Vec<(String, String)>>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "get_ipsecpolicy", &PolicyTarget::default()).await?;
-    let list = st.db()?.list_ipsecpolicies().await?;
-    Ok((StatusCode::OK, standard_headers(), Json(json!({ "ipsecpolicies": list }))))
+    let auth = authenticate_and_enforce(&st, &headers, "get_ipsecpolicy", &PolicyTarget::default()).await?;
+    let list: Vec<Value> = st
+        .db()?
+        .list_ipsecpolicies()
+        .await?
+        .into_iter()
+        .filter(|v| json_owner_matches(&auth, v))
+        .collect();
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "ipsecpolicies": filter_json_list(list, &params) })),
+    ))
+}
+
+pub async fn get_ipsecpolicy(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "get_ipsecpolicy", &PolicyTarget::default()).await?;
+    let v = st.db()?.get_ipsecpolicy(&id).await?;
+    if !json_owner_matches(&auth, &v) {
+        return Err(ApiError::not_found(format!("IPSecPolicy {id}")));
+    }
+    Ok((StatusCode::OK, standard_headers(), Json(json!({ "ipsecpolicy": v }))))
+}
+
+pub async fn create_ipsecpolicy(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "create_ipsecpolicy", &PolicyTarget::default()).await?;
+    let req = body
+        .get("ipsecpolicy")
+        .ok_or_else(|| ApiError::bad_request("Missing 'ipsecpolicy' body"))?;
+    let lifetime_units = req["lifetime"]["units"].as_str().unwrap_or("seconds");
+    let lifetime_value = req["lifetime"]["value"].as_i64().unwrap_or(3600) as i32;
+    let v = st
+        .db()?
+        .create_ipsecpolicy(
+            auth.project_id()?,
+            req["name"].as_str().unwrap_or(""),
+            req["description"].as_str().unwrap_or(""),
+            req["transform_protocol"].as_str().unwrap_or("esp"),
+            req["auth_algorithm"].as_str().unwrap_or("sha1"),
+            req["encryption_algorithm"].as_str().unwrap_or("aes-128"),
+            req["encapsulation_mode"].as_str().unwrap_or("tunnel"),
+            lifetime_units,
+            lifetime_value,
+            req["pfs"].as_str().unwrap_or("group5"),
+        )
+        .await?;
+    Ok((StatusCode::CREATED, standard_headers(), Json(json!({ "ipsecpolicy": v }))))
+}
+
+pub async fn update_ipsecpolicy(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_ipsecpolicy", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_ipsecpolicy(&id).await?;
+    if !json_owner_matches(&auth, &existing) {
+        return Err(ApiError::forbidden("Not allowed to update IPSec policy"));
+    }
+    let req = body
+        .get("ipsecpolicy")
+        .ok_or_else(|| ApiError::bad_request("Missing 'ipsecpolicy' body"))?;
+    let v = st
+        .db()?
+        .update_ipsecpolicy(
+            &id,
+            req["name"].as_str(),
+            req["description"].as_str(),
+            req["auth_algorithm"].as_str(),
+            req["encryption_algorithm"].as_str(),
+            req["pfs"].as_str(),
+        )
+        .await?;
+    Ok((StatusCode::OK, standard_headers(), Json(json!({ "ipsecpolicy": v }))))
+}
+
+pub async fn delete_ipsecpolicy(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "delete_ipsecpolicy", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_ipsecpolicy(&id).await?;
+    if !json_owner_matches(&auth, &existing) {
+        return Err(ApiError::forbidden("Not allowed to delete IPSec policy"));
+    }
+    st.db()?.delete_ipsecpolicy(&id).await?;
+    Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
 
 pub async fn list_ipsec_site_connections(
     State(st): State<SharedState>,
     headers: HeaderMap,
+    Query(params): Query<Vec<(String, String)>>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "get_ipsec_site_connection", &PolicyTarget::default()).await?;
-    let list = st.db()?.list_ipsec_site_connections().await?;
-    Ok((StatusCode::OK, standard_headers(), Json(json!({ "ipsec_site_connections": list }))))
+    let auth = authenticate_and_enforce(&st, &headers, "get_ipsec_site_connection", &PolicyTarget::default()).await?;
+    let list: Vec<Value> = st
+        .db()?
+        .list_ipsec_site_connections()
+        .await?
+        .into_iter()
+        .filter(|v| json_owner_matches(&auth, v))
+        .collect();
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "ipsec_site_connections": filter_json_list(list, &params) })),
+    ))
+}
+
+pub async fn get_ipsec_site_connection(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "get_ipsec_site_connection", &PolicyTarget::default()).await?;
+    let v = st.db()?.get_ipsec_site_connection(&id).await?;
+    if !json_owner_matches(&auth, &v) {
+        return Err(ApiError::not_found(format!("IPSecSiteConnection {id}")));
+    }
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "ipsec_site_connection": v })),
+    ))
+}
+
+pub async fn create_ipsec_site_connection(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "create_ipsec_site_connection", &PolicyTarget::default()).await?;
+    let req = body
+        .get("ipsec_site_connection")
+        .ok_or_else(|| ApiError::bad_request("Missing 'ipsec_site_connection' body"))?;
+    let v = st
+        .db()?
+        .create_ipsec_site_connection(
+            auth.project_id()?,
+            req["name"].as_str().unwrap_or(""),
+            req["description"].as_str().unwrap_or(""),
+            req["peer_address"]
+                .as_str()
+                .ok_or_else(|| ApiError::bad_request("Missing peer_address"))?,
+            req["peer_id"]
+                .as_str()
+                .ok_or_else(|| ApiError::bad_request("Missing peer_id"))?,
+            req["psk"].as_str().unwrap_or(""),
+            req["vpnservice_id"]
+                .as_str()
+                .ok_or_else(|| ApiError::bad_request("Missing vpnservice_id"))?,
+            req["ipsecpolicy_id"]
+                .as_str()
+                .ok_or_else(|| ApiError::bad_request("Missing ipsecpolicy_id"))?,
+            req["ikepolicy_id"]
+                .as_str()
+                .ok_or_else(|| ApiError::bad_request("Missing ikepolicy_id"))?,
+            req["local_ep_group_id"].as_str(),
+            req["peer_ep_group_id"].as_str(),
+            req["mtu"].as_i64().unwrap_or(1500) as i32,
+            req["initiator"].as_str().unwrap_or("bi-directional"),
+            req["admin_state_up"].as_bool().unwrap_or(true),
+        )
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        standard_headers(),
+        Json(json!({ "ipsec_site_connection": v })),
+    ))
+}
+
+pub async fn update_ipsec_site_connection(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_ipsec_site_connection", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_ipsec_site_connection(&id).await?;
+    if !json_owner_matches(&auth, &existing) {
+        return Err(ApiError::forbidden("Not allowed to update IPSec site connection"));
+    }
+    let req = body
+        .get("ipsec_site_connection")
+        .ok_or_else(|| ApiError::bad_request("Missing 'ipsec_site_connection' body"))?;
+    let v = st
+        .db()?
+        .update_ipsec_site_connection(
+            &id,
+            req["name"].as_str(),
+            req["description"].as_str(),
+            req["mtu"].as_i64().map(|m| m as i32),
+            req["admin_state_up"].as_bool(),
+        )
+        .await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "ipsec_site_connection": v })),
+    ))
+}
+
+pub async fn delete_ipsec_site_connection(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "delete_ipsec_site_connection", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_ipsec_site_connection(&id).await?;
+    if !json_owner_matches(&auth, &existing) {
+        return Err(ApiError::forbidden("Not allowed to delete IPSec site connection"));
+    }
+    st.db()?.delete_ipsec_site_connection(&id).await?;
+    Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
 
 pub async fn list_vpn_endpoint_groups(
     State(st): State<SharedState>,
     headers: HeaderMap,
+    Query(params): Query<Vec<(String, String)>>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "get_endpoint_group", &PolicyTarget::default()).await?;
-    let list = st.db()?.list_vpn_endpoint_groups().await?;
-    Ok((StatusCode::OK, standard_headers(), Json(json!({ "endpoint_groups": list }))))
+    let auth = authenticate_and_enforce(&st, &headers, "get_endpoint_group", &PolicyTarget::default()).await?;
+    let list: Vec<Value> = st
+        .db()?
+        .list_vpn_endpoint_groups()
+        .await?
+        .into_iter()
+        .filter(|v| json_owner_matches(&auth, v))
+        .collect();
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "endpoint_groups": filter_json_list(list, &params) })),
+    ))
 }
 
-// --- Advanced Neutron Extensions ---
+pub async fn get_vpn_endpoint_group(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "get_endpoint_group", &PolicyTarget::default()).await?;
+    let v = st.db()?.get_vpn_endpoint_group(&id).await?;
+    if !json_owner_matches(&auth, &v) {
+        return Err(ApiError::not_found(format!("EndpointGroup {id}")));
+    }
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "endpoint_group": v })),
+    ))
+}
+
+pub async fn create_vpn_endpoint_group(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "create_endpoint_group", &PolicyTarget::default()).await?;
+    let req = body
+        .get("endpoint_group")
+        .ok_or_else(|| ApiError::bad_request("Missing 'endpoint_group' body"))?;
+    let eps: Vec<String> = req["endpoints"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    let v = st
+        .db()?
+        .create_vpn_endpoint_group(
+            auth.project_id()?,
+            req["name"].as_str().unwrap_or(""),
+            req["description"].as_str().unwrap_or(""),
+            req["type"].as_str().unwrap_or("cidr"),
+            &eps,
+        )
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        standard_headers(),
+        Json(json!({ "endpoint_group": v })),
+    ))
+}
+
+pub async fn update_vpn_endpoint_group(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_endpoint_group", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_vpn_endpoint_group(&id).await?;
+    if !json_owner_matches(&auth, &existing) {
+        return Err(ApiError::forbidden("Not allowed to update VPN endpoint group"));
+    }
+    let req = body
+        .get("endpoint_group")
+        .ok_or_else(|| ApiError::bad_request("Missing 'endpoint_group' body"))?;
+    let v = st
+        .db()?
+        .update_vpn_endpoint_group(&id, req["name"].as_str(), req["description"].as_str())
+        .await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "endpoint_group": v })),
+    ))
+}
+
+pub async fn delete_vpn_endpoint_group(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "delete_endpoint_group", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_vpn_endpoint_group(&id).await?;
+    if !json_owner_matches(&auth, &existing) {
+        return Err(ApiError::forbidden("Not allowed to delete VPN endpoint group"));
+    }
+    st.db()?.delete_vpn_endpoint_group(&id).await?;
+    Ok((StatusCode::NO_CONTENT, standard_headers()))
+}
+
+// --- Advanced Neutron Extensions: Local IPs, NDP Proxies, Logging, Metering, BGP ---
 
 pub async fn list_local_ips(
     State(st): State<SharedState>,
     headers: HeaderMap,
+    Query(params): Query<Vec<(String, String)>>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "get_local_ip", &PolicyTarget::default()).await?;
-    Ok((StatusCode::OK, standard_headers(), Json(json!({ "local_ips": st.db()?.list_local_ips().await? }))))
+    let auth = authenticate_and_enforce(&st, &headers, "get_local_ip", &PolicyTarget::default()).await?;
+    let list: Vec<Value> = st
+        .db()?
+        .list_local_ips()
+        .await?
+        .into_iter()
+        .filter(|v| json_owner_matches(&auth, v))
+        .collect();
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "local_ips": filter_json_list(list, &params) })),
+    ))
+}
+
+pub async fn get_local_ip(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "get_local_ip", &PolicyTarget::default()).await?;
+    let v = st.db()?.get_local_ip(&id).await?;
+    if !json_owner_matches(&auth, &v) {
+        return Err(ApiError::not_found(format!("LocalIP {id}")));
+    }
+    Ok((StatusCode::OK, standard_headers(), Json(json!({ "local_ip": v }))))
+}
+
+pub async fn create_local_ip(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "create_local_ip", &PolicyTarget::default()).await?;
+    let req = body
+        .get("local_ip")
+        .ok_or_else(|| ApiError::bad_request("Missing 'local_ip' body"))?;
+    let v = st
+        .db()?
+        .create_local_ip(
+            auth.project_id()?,
+            req["name"].as_str().unwrap_or(""),
+            req["network_id"]
+                .as_str()
+                .ok_or_else(|| ApiError::bad_request("Missing network_id"))?,
+            req["local_port_id"].as_str().unwrap_or(""),
+            req["local_ip_address"].as_str().unwrap_or(""),
+            req["ip_mode"].as_str().unwrap_or("translate"),
+        )
+        .await?;
+    Ok((StatusCode::CREATED, standard_headers(), Json(json!({ "local_ip": v }))))
+}
+
+pub async fn update_local_ip(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_local_ip", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_local_ip(&id).await?;
+    if !json_owner_matches(&auth, &existing) {
+        return Err(ApiError::forbidden("Not allowed to update Local IP"));
+    }
+    let req = body
+        .get("local_ip")
+        .ok_or_else(|| ApiError::bad_request("Missing 'local_ip' body"))?;
+    let v = st
+        .db()?
+        .update_local_ip(&id, req["name"].as_str(), req["description"].as_str())
+        .await?;
+    Ok((StatusCode::OK, standard_headers(), Json(json!({ "local_ip": v }))))
+}
+
+pub async fn delete_local_ip(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "delete_local_ip", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_local_ip(&id).await?;
+    if !json_owner_matches(&auth, &existing) {
+        return Err(ApiError::forbidden("Not allowed to delete Local IP"));
+    }
+    st.db()?.delete_local_ip(&id).await?;
+    Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
 
 pub async fn list_ndp_proxies(
     State(st): State<SharedState>,
     headers: HeaderMap,
+    Query(params): Query<Vec<(String, String)>>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "get_ndp_proxy", &PolicyTarget::default()).await?;
-    Ok((StatusCode::OK, standard_headers(), Json(json!({ "ndp_proxies": st.db()?.list_ndp_proxies().await? }))))
+    let auth = authenticate_and_enforce(&st, &headers, "get_ndp_proxy", &PolicyTarget::default()).await?;
+    let list: Vec<Value> = st
+        .db()?
+        .list_ndp_proxies()
+        .await?
+        .into_iter()
+        .filter(|v| json_owner_matches(&auth, v))
+        .collect();
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "ndp_proxies": filter_json_list(list, &params) })),
+    ))
+}
+
+pub async fn get_ndp_proxy(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "get_ndp_proxy", &PolicyTarget::default()).await?;
+    let v = st.db()?.get_ndp_proxy(&id).await?;
+    if !json_owner_matches(&auth, &v) {
+        return Err(ApiError::not_found(format!("NDPProxy {id}")));
+    }
+    Ok((StatusCode::OK, standard_headers(), Json(json!({ "ndp_proxy": v }))))
+}
+
+pub async fn create_ndp_proxy(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "create_ndp_proxy", &PolicyTarget::default()).await?;
+    let req = body
+        .get("ndp_proxy")
+        .ok_or_else(|| ApiError::bad_request("Missing 'ndp_proxy' body"))?;
+    let v = st
+        .db()?
+        .create_ndp_proxy(
+            auth.project_id()?,
+            req["name"].as_str().unwrap_or(""),
+            req["router_id"]
+                .as_str()
+                .ok_or_else(|| ApiError::bad_request("Missing router_id"))?,
+            req["port_id"]
+                .as_str()
+                .ok_or_else(|| ApiError::bad_request("Missing port_id"))?,
+            req["ip_address"].as_str().unwrap_or(""),
+        )
+        .await?;
+    Ok((StatusCode::CREATED, standard_headers(), Json(json!({ "ndp_proxy": v }))))
+}
+
+pub async fn update_ndp_proxy(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_ndp_proxy", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_ndp_proxy(&id).await?;
+    if !json_owner_matches(&auth, &existing) {
+        return Err(ApiError::forbidden("Not allowed to update NDP proxy"));
+    }
+    let req = body
+        .get("ndp_proxy")
+        .ok_or_else(|| ApiError::bad_request("Missing 'ndp_proxy' body"))?;
+    let v = st
+        .db()?
+        .update_ndp_proxy(&id, req["name"].as_str(), req["description"].as_str())
+        .await?;
+    Ok((StatusCode::OK, standard_headers(), Json(json!({ "ndp_proxy": v }))))
+}
+
+pub async fn delete_ndp_proxy(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "delete_ndp_proxy", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_ndp_proxy(&id).await?;
+    if !json_owner_matches(&auth, &existing) {
+        return Err(ApiError::forbidden("Not allowed to delete NDP proxy"));
+    }
+    st.db()?.delete_ndp_proxy(&id).await?;
+    Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
 
 pub async fn list_logs(
     State(st): State<SharedState>,
     headers: HeaderMap,
+    Query(params): Query<Vec<(String, String)>>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "get_log", &PolicyTarget::default()).await?;
-    Ok((StatusCode::OK, standard_headers(), Json(json!({ "logs": st.db()?.list_logs().await? }))))
+    let auth = authenticate_and_enforce(&st, &headers, "get_log", &PolicyTarget::default()).await?;
+    let list: Vec<Value> = st
+        .db()?
+        .list_logs()
+        .await?
+        .into_iter()
+        .filter(|v| json_owner_matches(&auth, v))
+        .collect();
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "logs": filter_json_list(list, &params) })),
+    ))
+}
+
+pub async fn get_log(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "get_log", &PolicyTarget::default()).await?;
+    let v = st.db()?.get_log(&id).await?;
+    if !json_owner_matches(&auth, &v) {
+        return Err(ApiError::not_found(format!("Log {id}")));
+    }
+    Ok((StatusCode::OK, standard_headers(), Json(json!({ "log": v }))))
+}
+
+pub async fn create_log(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "create_log", &PolicyTarget::default()).await?;
+    let req = body
+        .get("log")
+        .ok_or_else(|| ApiError::bad_request("Missing 'log' body"))?;
+    let v = st
+        .db()?
+        .create_log(
+            auth.project_id()?,
+            req["name"].as_str().unwrap_or(""),
+            req["resource_type"].as_str().unwrap_or("security_group"),
+            req["resource_id"].as_str(),
+            req["target_id"].as_str(),
+            req["event"].as_str().unwrap_or("ALL"),
+            req["enabled"].as_bool().unwrap_or(true),
+        )
+        .await?;
+    Ok((StatusCode::CREATED, standard_headers(), Json(json!({ "log": v }))))
+}
+
+pub async fn update_log(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_log", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_log(&id).await?;
+    if !json_owner_matches(&auth, &existing) {
+        return Err(ApiError::forbidden("Not allowed to update log"));
+    }
+    let req = body
+        .get("log")
+        .ok_or_else(|| ApiError::bad_request("Missing 'log' body"))?;
+    let v = st
+        .db()?
+        .update_log(
+            &id,
+            req["name"].as_str(),
+            req["enabled"].as_bool(),
+            req["description"].as_str(),
+        )
+        .await?;
+    Ok((StatusCode::OK, standard_headers(), Json(json!({ "log": v }))))
+}
+
+pub async fn delete_log(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "delete_log", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_log(&id).await?;
+    if !json_owner_matches(&auth, &existing) {
+        return Err(ApiError::forbidden("Not allowed to delete log"));
+    }
+    st.db()?.delete_log(&id).await?;
+    Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
 
 pub async fn list_loggable_resources(
@@ -525,25 +1454,561 @@ pub async fn list_loggable_resources(
 pub async fn list_metering_labels(
     State(st): State<SharedState>,
     headers: HeaderMap,
+    Query(params): Query<Vec<(String, String)>>,
 ) -> Result<impl IntoResponse, ApiError> {
     let _ = authenticate_and_enforce(&st, &headers, "get_metering_label", &PolicyTarget::default()).await?;
-    Ok((StatusCode::OK, standard_headers(), Json(json!({ "metering_labels": st.db()?.list_metering_labels().await? }))))
+    let list = st.db()?.list_metering_labels().await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "metering_labels": filter_json_list(list, &params) })),
+    ))
+}
+
+pub async fn get_metering_label(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "get_metering_label", &PolicyTarget::default()).await?;
+    let v = st.db()?.get_metering_label(&id).await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "metering_label": v })),
+    ))
+}
+
+pub async fn create_metering_label(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "create_metering_label", &PolicyTarget::default()).await?;
+    let req = body
+        .get("metering_label")
+        .ok_or_else(|| ApiError::bad_request("Missing 'metering_label' body"))?;
+    let v = st
+        .db()?
+        .create_metering_label(
+            auth.project_id()?,
+            req["name"].as_str().unwrap_or(""),
+            req["description"].as_str().unwrap_or(""),
+            req["shared"].as_bool().unwrap_or(false),
+        )
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        standard_headers(),
+        Json(json!({ "metering_label": v })),
+    ))
+}
+
+pub async fn delete_metering_label(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "delete_metering_label", &PolicyTarget::default()).await?;
+    st.db()?.delete_metering_label(&id).await?;
+    Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
 
 pub async fn list_bgp_speakers(
     State(st): State<SharedState>,
     headers: HeaderMap,
+    Query(params): Query<Vec<(String, String)>>,
 ) -> Result<impl IntoResponse, ApiError> {
     let _ = authenticate_and_enforce(&st, &headers, "get_bgp_speaker", &PolicyTarget::default()).await?;
-    Ok((StatusCode::OK, standard_headers(), Json(json!({ "bgp_speakers": st.db()?.list_bgp_speakers().await? }))))
+    let list = st.db()?.list_bgp_speakers().await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "bgp_speakers": filter_json_list(list, &params) })),
+    ))
+}
+
+pub async fn get_bgp_speaker(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "get_bgp_speaker", &PolicyTarget::default()).await?;
+    let v = st.db()?.get_bgp_speaker(&id).await?;
+    Ok((StatusCode::OK, standard_headers(), Json(json!({ "bgp_speaker": v }))))
+}
+
+pub async fn create_bgp_speaker(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "create_bgp_speaker", &PolicyTarget::default()).await?;
+    let req = body
+        .get("bgp_speaker")
+        .ok_or_else(|| ApiError::bad_request("Missing 'bgp_speaker' body"))?;
+    let v = st
+        .db()?
+        .create_bgp_speaker(
+            auth.project_id()?,
+            req["name"].as_str().unwrap_or(""),
+            req["local_as"].as_i64().unwrap_or(64512) as i32,
+            req["ip_version"].as_i64().unwrap_or(4) as i32,
+            req["advertise_floating_ip_host_routes"].as_bool().unwrap_or(true),
+            req["advertise_tenant_networks"].as_bool().unwrap_or(true),
+        )
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        standard_headers(),
+        Json(json!({ "bgp_speaker": v })),
+    ))
+}
+
+pub async fn update_bgp_speaker(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "update_bgp_speaker", &PolicyTarget::default()).await?;
+    let req = body
+        .get("bgp_speaker")
+        .ok_or_else(|| ApiError::bad_request("Missing 'bgp_speaker' body"))?;
+    let v = st
+        .db()?
+        .update_bgp_speaker(
+            &id,
+            req["name"].as_str(),
+            req["advertise_floating_ip_host_routes"].as_bool(),
+            req["advertise_tenant_networks"].as_bool(),
+        )
+        .await?;
+    Ok((StatusCode::OK, standard_headers(), Json(json!({ "bgp_speaker": v }))))
+}
+
+pub async fn delete_bgp_speaker(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "delete_bgp_speaker", &PolicyTarget::default()).await?;
+    st.db()?.delete_bgp_speaker(&id).await?;
+    Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
 
 pub async fn list_bgp_peers(
     State(st): State<SharedState>,
     headers: HeaderMap,
+    Query(params): Query<Vec<(String, String)>>,
 ) -> Result<impl IntoResponse, ApiError> {
     let _ = authenticate_and_enforce(&st, &headers, "get_bgp_peer", &PolicyTarget::default()).await?;
-    Ok((StatusCode::OK, standard_headers(), Json(json!({ "bgp_peers": st.db()?.list_bgp_peers().await? }))))
+    let list = st.db()?.list_bgp_peers().await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "bgp_peers": filter_json_list(list, &params) })),
+    ))
+}
+
+pub async fn get_bgp_peer(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "get_bgp_peer", &PolicyTarget::default()).await?;
+    let v = st.db()?.get_bgp_peer(&id).await?;
+    Ok((StatusCode::OK, standard_headers(), Json(json!({ "bgp_peer": v }))))
+}
+
+pub async fn create_bgp_peer(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "create_bgp_peer", &PolicyTarget::default()).await?;
+    let req = body
+        .get("bgp_peer")
+        .ok_or_else(|| ApiError::bad_request("Missing 'bgp_peer' body"))?;
+    let v = st
+        .db()?
+        .create_bgp_peer(
+            auth.project_id()?,
+            req["name"].as_str().unwrap_or(""),
+            req["peer_ip"]
+                .as_str()
+                .ok_or_else(|| ApiError::bad_request("Missing peer_ip"))?,
+            req["remote_as"].as_i64().unwrap_or(64513) as i32,
+            req["auth_type"].as_str().unwrap_or("none"),
+            req["password"].as_str(),
+        )
+        .await?;
+    Ok((StatusCode::CREATED, standard_headers(), Json(json!({ "bgp_peer": v }))))
+}
+
+pub async fn update_bgp_peer(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "update_bgp_peer", &PolicyTarget::default()).await?;
+    let req = body
+        .get("bgp_peer")
+        .ok_or_else(|| ApiError::bad_request("Missing 'bgp_peer' body"))?;
+    let v = st
+        .db()?
+        .update_bgp_peer(&id, req["name"].as_str(), req["password"].as_str())
+        .await?;
+    Ok((StatusCode::OK, standard_headers(), Json(json!({ "bgp_peer": v }))))
+}
+
+pub async fn delete_bgp_peer(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "delete_bgp_peer", &PolicyTarget::default()).await?;
+    st.db()?.delete_bgp_peer(&id).await?;
+    Ok((StatusCode::NO_CONTENT, standard_headers()))
+}
+
+// --- FWaaS v2: Firewall Groups, Policies, Rules ---
+
+pub async fn list_firewall_groups(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Query(params): Query<Vec<(String, String)>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "get_firewall_group", &PolicyTarget::default()).await?;
+    let list: Vec<Value> = st
+        .db()?
+        .list_firewall_groups()
+        .await?
+        .into_iter()
+        .filter(|v| json_owner_matches(&auth, v) || v["shared"].as_bool().unwrap_or(false))
+        .collect();
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "firewall_groups": filter_json_list(list, &params) })),
+    ))
+}
+
+pub async fn get_firewall_group(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "get_firewall_group", &PolicyTarget::default()).await?;
+    let v = st.db()?.get_firewall_group(&id).await?;
+    if !json_owner_matches(&auth, &v) && !v["shared"].as_bool().unwrap_or(false) {
+        return Err(ApiError::not_found(format!("FirewallGroup {id}")));
+    }
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "firewall_group": v })),
+    ))
+}
+
+pub async fn create_firewall_group(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "create_firewall_group", &PolicyTarget::default()).await?;
+    let req = body
+        .get("firewall_group")
+        .ok_or_else(|| ApiError::bad_request("Missing 'firewall_group' body"))?;
+    let v = st
+        .db()?
+        .create_firewall_group(
+            auth.project_id()?,
+            req["name"].as_str().unwrap_or(""),
+            req["description"].as_str().unwrap_or(""),
+            req["ingress_firewall_policy_id"].as_str(),
+            req["egress_firewall_policy_id"].as_str(),
+            req["admin_state_up"].as_bool().unwrap_or(true),
+            req["shared"].as_bool().unwrap_or(false),
+        )
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        standard_headers(),
+        Json(json!({ "firewall_group": v })),
+    ))
+}
+
+pub async fn update_firewall_group(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_firewall_group", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_firewall_group(&id).await?;
+    if !json_owner_matches(&auth, &existing) {
+        return Err(ApiError::forbidden("Not allowed to update firewall group"));
+    }
+    let req = body
+        .get("firewall_group")
+        .ok_or_else(|| ApiError::bad_request("Missing 'firewall_group' body"))?;
+    let ing = req.get("ingress_firewall_policy_id").map(|v| v.as_str());
+    let egr = req.get("egress_firewall_policy_id").map(|v| v.as_str());
+    let v = st
+        .db()?
+        .update_firewall_group(
+            &id,
+            req["name"].as_str(),
+            req["description"].as_str(),
+            ing,
+            egr,
+            req["admin_state_up"].as_bool(),
+            req["shared"].as_bool(),
+        )
+        .await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "firewall_group": v })),
+    ))
+}
+
+pub async fn delete_firewall_group(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "delete_firewall_group", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_firewall_group(&id).await?;
+    if !json_owner_matches(&auth, &existing) {
+        return Err(ApiError::forbidden("Not allowed to delete firewall group"));
+    }
+    st.db()?.delete_firewall_group(&id).await?;
+    Ok((StatusCode::NO_CONTENT, standard_headers()))
+}
+
+pub async fn list_firewall_policies(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Query(params): Query<Vec<(String, String)>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "get_firewall_policy", &PolicyTarget::default()).await?;
+    let list: Vec<Value> = st
+        .db()?
+        .list_firewall_policies()
+        .await?
+        .into_iter()
+        .filter(|v| json_owner_matches(&auth, v) || v["shared"].as_bool().unwrap_or(false))
+        .collect();
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "firewall_policies": filter_json_list(list, &params) })),
+    ))
+}
+
+pub async fn get_firewall_policy(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "get_firewall_policy", &PolicyTarget::default()).await?;
+    let v = st.db()?.get_firewall_policy(&id).await?;
+    if !json_owner_matches(&auth, &v) && !v["shared"].as_bool().unwrap_or(false) {
+        return Err(ApiError::not_found(format!("FirewallPolicy {id}")));
+    }
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "firewall_policy": v })),
+    ))
+}
+
+pub async fn create_firewall_policy(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "create_firewall_policy", &PolicyTarget::default()).await?;
+    let req = body
+        .get("firewall_policy")
+        .ok_or_else(|| ApiError::bad_request("Missing 'firewall_policy' body"))?;
+    let v = st
+        .db()?
+        .create_firewall_policy(
+            auth.project_id()?,
+            req["name"].as_str().unwrap_or(""),
+            req["description"].as_str().unwrap_or(""),
+            req["shared"].as_bool().unwrap_or(false),
+            req["audited"].as_bool().unwrap_or(false),
+        )
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        standard_headers(),
+        Json(json!({ "firewall_policy": v })),
+    ))
+}
+
+pub async fn update_firewall_policy(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_firewall_policy", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_firewall_policy(&id).await?;
+    if !json_owner_matches(&auth, &existing) {
+        return Err(ApiError::forbidden("Not allowed to update firewall policy"));
+    }
+    let req = body
+        .get("firewall_policy")
+        .ok_or_else(|| ApiError::bad_request("Missing 'firewall_policy' body"))?;
+    let v = st
+        .db()?
+        .update_firewall_policy(
+            &id,
+            req["name"].as_str(),
+            req["description"].as_str(),
+            req["shared"].as_bool(),
+            req["audited"].as_bool(),
+        )
+        .await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "firewall_policy": v })),
+    ))
+}
+
+pub async fn delete_firewall_policy(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "delete_firewall_policy", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_firewall_policy(&id).await?;
+    if !json_owner_matches(&auth, &existing) {
+        return Err(ApiError::forbidden("Not allowed to delete firewall policy"));
+    }
+    st.db()?.delete_firewall_policy(&id).await?;
+    Ok((StatusCode::NO_CONTENT, standard_headers()))
+}
+
+pub async fn list_firewall_rules(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Query(params): Query<Vec<(String, String)>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "get_firewall_rule", &PolicyTarget::default()).await?;
+    let list: Vec<Value> = st
+        .db()?
+        .list_firewall_rules()
+        .await?
+        .into_iter()
+        .filter(|v| json_owner_matches(&auth, v) || v["shared"].as_bool().unwrap_or(false))
+        .collect();
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "firewall_rules": filter_json_list(list, &params) })),
+    ))
+}
+
+pub async fn get_firewall_rule(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "get_firewall_rule", &PolicyTarget::default()).await?;
+    let v = st.db()?.get_firewall_rule(&id).await?;
+    if !json_owner_matches(&auth, &v) && !v["shared"].as_bool().unwrap_or(false) {
+        return Err(ApiError::not_found(format!("FirewallRule {id}")));
+    }
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "firewall_rule": v })),
+    ))
+}
+
+pub async fn create_firewall_rule(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "create_firewall_rule", &PolicyTarget::default()).await?;
+    let req = body
+        .get("firewall_rule")
+        .ok_or_else(|| ApiError::bad_request("Missing 'firewall_rule' body"))?;
+    let v = st
+        .db()?
+        .create_firewall_rule(
+            auth.project_id()?,
+            req["name"].as_str().unwrap_or(""),
+            req["description"].as_str().unwrap_or(""),
+            req["protocol"].as_str(),
+            req["ip_version"].as_i64().unwrap_or(4) as i32,
+            req["source_ip_address"].as_str(),
+            req["destination_ip_address"].as_str(),
+            req["action"].as_str().unwrap_or("deny"),
+            req["enabled"].as_bool().unwrap_or(true),
+            req["shared"].as_bool().unwrap_or(false),
+        )
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        standard_headers(),
+        Json(json!({ "firewall_rule": v })),
+    ))
+}
+
+pub async fn update_firewall_rule(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_firewall_rule", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_firewall_rule(&id).await?;
+    if !json_owner_matches(&auth, &existing) {
+        return Err(ApiError::forbidden("Not allowed to update firewall rule"));
+    }
+    let req = body
+        .get("firewall_rule")
+        .ok_or_else(|| ApiError::bad_request("Missing 'firewall_rule' body"))?;
+    let v = st
+        .db()?
+        .update_firewall_rule(
+            &id,
+            req["name"].as_str(),
+            req["description"].as_str(),
+            req["action"].as_str(),
+            req["enabled"].as_bool(),
+            req["shared"].as_bool(),
+        )
+        .await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "firewall_rule": v })),
+    ))
+}
+
+pub async fn delete_firewall_rule(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "delete_firewall_rule", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_firewall_rule(&id).await?;
+    if !json_owner_matches(&auth, &existing) {
+        return Err(ApiError::forbidden("Not allowed to delete firewall rule"));
+    }
+    st.db()?.delete_firewall_rule(&id).await?;
+    Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
 
 // --- Standard-Attr Tags (for ALL taggable Neutron resources) ---

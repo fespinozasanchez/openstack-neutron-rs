@@ -2,7 +2,7 @@ use crate::{
     authz::{authenticate_and_enforce, standard_headers},
     error::ApiError,
     state::SharedState,
-    views::{filter_json_list, fmt_ts, sg_json, sg_rule_json},
+    views::{address_group_json, filter_json_list, sg_json, sg_rule_json},
 };
 use axum::{
     Json,
@@ -41,8 +41,11 @@ pub async fn get_security_group(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "get_security_group", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "get_security_group", &PolicyTarget::default()).await?;
     let g = st.db()?.get_security_group(&id).await?;
+    if !auth.is_owner(&g.project_id) && !g.shared {
+        return Err(ApiError::not_found(format!("SecurityGroup {id}")));
+    }
     Ok((
         StatusCode::OK,
         standard_headers(),
@@ -88,7 +91,11 @@ pub async fn update_security_group(
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "update_security_group", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "update_security_group", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_security_group(&id).await?;
+    if !auth.is_owner(&existing.project_id) {
+        return Err(ApiError::forbidden("Not allowed to update security group"));
+    }
     let req = body
         .get("security_group")
         .ok_or_else(|| ApiError::bad_request("Missing 'security_group' body"))?;
@@ -113,7 +120,11 @@ pub async fn delete_security_group(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "delete_security_group", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "delete_security_group", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_security_group(&id).await?;
+    if !auth.is_owner(&existing.project_id) {
+        return Err(ApiError::forbidden("Not allowed to delete security group"));
+    }
     st.db()?.delete_security_group(&id).await?;
     let _ = st.ovn.sync_sg_delete(&id).await;
     st.metrics.inc_ovn();
@@ -147,7 +158,7 @@ pub async fn get_security_group_rule(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "get_security_group_rule", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "get_security_group_rule", &PolicyTarget::default()).await?;
     let r = st
         .db()?
         .list_security_group_rules()
@@ -155,6 +166,9 @@ pub async fn get_security_group_rule(
         .into_iter()
         .find(|x| x.id == id)
         .ok_or_else(|| ApiError::not_found(format!("SecurityGroupRule {id}")))?;
+    if !auth.is_owner(&r.project_id) {
+        return Err(ApiError::not_found(format!("SecurityGroupRule {id}")));
+    }
     Ok((
         StatusCode::OK,
         standard_headers(),
@@ -228,7 +242,17 @@ pub async fn delete_security_group_rule(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "delete_security_group_rule", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "delete_security_group_rule", &PolicyTarget::default()).await?;
+    let existing = st
+        .db()?
+        .list_security_group_rules()
+        .await?
+        .into_iter()
+        .find(|x| x.id == id)
+        .ok_or_else(|| ApiError::not_found(format!("SecurityGroupRule {id}")))?;
+    if !auth.is_owner(&existing.project_id) {
+        return Err(ApiError::forbidden("Not allowed to delete security group rule"));
+    }
     let deleted = st.db()?.delete_security_group_rule(&id).await?;
     let _ = st.ovn.sync_sg_rule_delete(&deleted.id, &deleted.security_group_id).await;
     st.metrics.inc_ovn();
@@ -240,31 +264,38 @@ pub async fn delete_security_group_rule(
 pub async fn list_address_groups(
     State(st): State<SharedState>,
     headers: HeaderMap,
+    Query(params): Query<Vec<(String, String)>>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "get_address_group", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "get_address_group", &PolicyTarget::default()).await?;
     let list: Vec<Value> = st
         .db()?
         .list_address_groups()
         .await?
         .into_iter()
-        .map(|g| {
-            json!({
-                "id": g.id,
-                "name": g.name,
-                "tenant_id": g.project_id,
-                "project_id": g.project_id,
-                "addresses": g.addresses,
-                "description": g.description,
-                "revision_number": g.revision_number,
-                "created_at": fmt_ts(g.created_at),
-                "updated_at": fmt_ts(g.updated_at)
-            })
-        })
+        .filter(|g| auth.is_owner(&g.project_id))
+        .map(|g| address_group_json(&g))
         .collect();
     Ok((
         StatusCode::OK,
         standard_headers(),
-        Json(json!({ "address_groups": list })),
+        Json(json!({ "address_groups": filter_json_list(list, &params) })),
+    ))
+}
+
+pub async fn get_address_group(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "get_address_group", &PolicyTarget::default()).await?;
+    let g = st.db()?.get_address_group(&id).await?;
+    if !auth.is_owner(&g.project_id) {
+        return Err(ApiError::not_found(format!("AddressGroup {id}")));
+    }
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "address_group": address_group_json(&g) })),
     ))
 }
 
@@ -294,16 +325,32 @@ pub async fn create_address_group(
     Ok((
         StatusCode::CREATED,
         standard_headers(),
-        Json(json!({
-            "address_group": {
-                "id": g.id,
-                "name": g.name,
-                "tenant_id": g.project_id,
-                "project_id": g.project_id,
-                "addresses": g.addresses,
-                "description": g.description
-            }
-        })),
+        Json(json!({ "address_group": address_group_json(&g) })),
+    ))
+}
+
+pub async fn update_address_group(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(&st, &headers, "update_address_group", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_address_group(&id).await?;
+    if !auth.is_owner(&existing.project_id) {
+        return Err(ApiError::forbidden("Not allowed to update address group"));
+    }
+    let req = body
+        .get("address_group")
+        .ok_or_else(|| ApiError::bad_request("Missing 'address_group' body"))?;
+    let g = st
+        .db()?
+        .update_address_group(&id, req["name"].as_str(), req["description"].as_str())
+        .await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "address_group": address_group_json(&g) })),
     ))
 }
 
@@ -313,7 +360,11 @@ pub async fn add_address_group_addresses(
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "update_address_group", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "update_address_group", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_address_group(&id).await?;
+    if !auth.is_owner(&existing.project_id) {
+        return Err(ApiError::forbidden("Not allowed to update address group"));
+    }
     let addrs: Vec<String> = body["addresses"]
         .as_array()
         .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
@@ -323,7 +374,7 @@ pub async fn add_address_group_addresses(
     Ok((
         StatusCode::OK,
         standard_headers(),
-        Json(json!({ "address_group": g })),
+        Json(json!({ "address_group": address_group_json(&g) })),
     ))
 }
 
@@ -333,7 +384,11 @@ pub async fn remove_address_group_addresses(
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "update_address_group", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "update_address_group", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_address_group(&id).await?;
+    if !auth.is_owner(&existing.project_id) {
+        return Err(ApiError::forbidden("Not allowed to update address group"));
+    }
     let addrs: Vec<String> = body["addresses"]
         .as_array()
         .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
@@ -343,7 +398,7 @@ pub async fn remove_address_group_addresses(
     Ok((
         StatusCode::OK,
         standard_headers(),
-        Json(json!({ "address_group": g })),
+        Json(json!({ "address_group": address_group_json(&g) })),
     ))
 }
 
@@ -352,8 +407,88 @@ pub async fn delete_address_group(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let _ = authenticate_and_enforce(&st, &headers, "delete_address_group", &PolicyTarget::default()).await?;
+    let auth = authenticate_and_enforce(&st, &headers, "delete_address_group", &PolicyTarget::default()).await?;
+    let existing = st.db()?.get_address_group(&id).await?;
+    if !auth.is_owner(&existing.project_id) {
+        return Err(ApiError::forbidden("Not allowed to delete address group"));
+    }
     st.db()?.delete_address_group(&id).await?;
     let _ = st.ovn.sync_address_group_delete(&id).await;
+    Ok((StatusCode::NO_CONTENT, standard_headers()))
+}
+
+// --- Default Security Group Rules ---
+
+pub async fn list_default_security_group_rules(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Query(params): Query<Vec<(String, String)>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "get_default_security_group_rule", &PolicyTarget::default()).await?;
+    let list = st.db()?.list_default_security_group_rules().await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "default_security_group_rules": filter_json_list(list, &params) })),
+    ))
+}
+
+pub async fn get_default_security_group_rule(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "get_default_security_group_rule", &PolicyTarget::default()).await?;
+    let item = st.db()?.get_default_security_group_rule(&id).await?;
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({ "default_security_group_rule": item })),
+    ))
+}
+
+pub async fn create_default_security_group_rule(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "create_default_security_group_rule", &PolicyTarget::default()).await?;
+    let req = body
+        .get("default_security_group_rule")
+        .ok_or_else(|| ApiError::bad_request("Missing 'default_security_group_rule' body"))?;
+    let direction = req["direction"]
+        .as_str()
+        .ok_or_else(|| ApiError::bad_request("Missing direction"))?;
+    let ethertype = req["ethertype"].as_str().unwrap_or("IPv4");
+    let item = st
+        .db()?
+        .create_default_security_group_rule(
+            direction,
+            ethertype,
+            req["protocol"].as_str(),
+            req["port_range_min"].as_i64().map(|v| v as i32),
+            req["port_range_max"].as_i64().map(|v| v as i32),
+            req["remote_ip_prefix"].as_str(),
+            req["remote_group_id"].as_str(),
+            req["remote_address_group_id"].as_str(),
+            req["used_in_default_sg"].as_bool().unwrap_or(true),
+            req["used_in_non_default_sg"].as_bool().unwrap_or(false),
+            req["description"].as_str().unwrap_or(""),
+        )
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        standard_headers(),
+        Json(json!({ "default_security_group_rule": item })),
+    ))
+}
+
+pub async fn delete_default_security_group_rule(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "delete_default_security_group_rule", &PolicyTarget::default()).await?;
+    st.db()?.delete_default_security_group_rule(&id).await?;
     Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
