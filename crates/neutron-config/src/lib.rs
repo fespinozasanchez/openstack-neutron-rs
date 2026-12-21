@@ -24,14 +24,14 @@ pub struct IniDocument {
 impl IniDocument {
     pub fn parse(content: &str) -> Self {
         let mut doc = Self::default();
-        let mut current = "DEFAULT".to_string();
+        let mut current = "default".to_string();
         for raw_line in content.lines() {
             let line = raw_line.trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
                 continue;
             }
             if line.starts_with('[') && line.ends_with(']') {
-                current = line[1..line.len() - 1].trim().to_string();
+                current = line[1..line.len() - 1].trim().to_lowercase();
                 continue;
             }
             if let Some((k, v)) = line.split_once('=') {
@@ -50,7 +50,7 @@ impl IniDocument {
 
     pub fn merge(&mut self, other: IniDocument) {
         for (sec, kvs) in other.sections {
-            let target = self.sections.entry(sec).or_default();
+            let target = self.sections.entry(sec.to_lowercase()).or_default();
             for (k, vals) in kvs {
                 target.insert(k, vals);
             }
@@ -59,7 +59,7 @@ impl IniDocument {
 
     pub fn get(&self, section: &str, key: &str) -> Option<&str> {
         self.sections
-            .get(section)
+            .get(&section.to_lowercase())
             .and_then(|m| m.get(&key.to_lowercase()))
             .and_then(|v| v.last())
             .map(String::as_str)
@@ -67,7 +67,7 @@ impl IniDocument {
 
     pub fn get_all(&self, section: &str, key: &str) -> Vec<String> {
         self.sections
-            .get(section)
+            .get(&section.to_lowercase())
             .and_then(|m| m.get(&key.to_lowercase()))
             .cloned()
             .unwrap_or_default()
@@ -95,6 +95,10 @@ impl IniDocument {
     }
 
     pub fn get_u32(&self, section: &str, key: &str) -> Option<u32> {
+        self.get(section, key).and_then(|v| v.parse().ok())
+    }
+
+    pub fn get_u64(&self, section: &str, key: &str) -> Option<u64> {
         self.get(section, key).and_then(|v| v.parse().ok())
     }
 
@@ -156,11 +160,18 @@ pub struct NeutronConfig {
     pub vxlan_vni_ranges: Vec<String>,
     pub global_physnet_mtu: i32,
     pub dns_domain: String,
+    pub base_mac: String,
+    pub pagination_max_limit: Option<usize>,
+    pub ovsdb_connection_timeout: u64,
+    pub service_providers: Vec<String>,
     pub ovn_nb_connections: Vec<String>,
     pub ovn_sb_connections: Vec<String>,
     pub ovn_nb_private_key: Option<String>,
     pub ovn_nb_certificate: Option<String>,
     pub ovn_nb_ca_cert: Option<String>,
+    pub ovn_sb_private_key: Option<String>,
+    pub ovn_sb_certificate: Option<String>,
+    pub ovn_sb_ca_cert: Option<String>,
     pub nova_endpoint: Option<String>,
     pub nova_auth_username: Option<String>,
     pub nova_auth_password: Option<String>,
@@ -206,11 +217,18 @@ impl Default for NeutronConfig {
             vxlan_vni_ranges: vec!["1:65536".to_string()],
             global_physnet_mtu: 1500,
             dns_domain: "openstacklocal".to_string(),
+            base_mac: "fa:16:3e:00:00:00".to_string(),
+            pagination_max_limit: None,
+            ovsdb_connection_timeout: 8,
+            service_providers: Vec::new(),
             ovn_nb_connections: Vec::new(),
             ovn_sb_connections: Vec::new(),
             ovn_nb_private_key: None,
             ovn_nb_certificate: None,
             ovn_nb_ca_cert: None,
+            ovn_sb_private_key: None,
+            ovn_sb_certificate: None,
+            ovn_sb_ca_cert: None,
             nova_endpoint: None,
             nova_auth_username: None,
             nova_auth_password: None,
@@ -279,6 +297,9 @@ impl NeutronConfig {
         {
             cfg.keystone_auth_url = url.trim_end_matches('/').to_string();
         }
+        if let Some(ttl) = doc.get_u64("keystone_authtoken", "token_cache_time") {
+            cfg.token_cache_ttl_secs = ttl;
+        }
         if let Some(v) = doc.get("DEFAULT", "core_plugin") {
             cfg.core_plugin = v.to_string();
         }
@@ -320,6 +341,16 @@ impl NeutronConfig {
         if let Some(dns) = doc.get("DEFAULT", "dns_domain") {
             cfg.dns_domain = dns.to_string();
         }
+        if let Some(mac) = doc.get("DEFAULT", "base_mac") {
+            cfg.base_mac = mac.to_string();
+        }
+        if let Some(pml) = doc.get_i32("DEFAULT", "pagination_max_limit") {
+            cfg.pagination_max_limit = if pml > 0 { Some(pml as usize) } else { None };
+        }
+        let sps = doc.get_all("service_providers", "service_provider");
+        if !sps.is_empty() {
+            cfg.service_providers = sps;
+        }
 
         let nb = doc.get_csv("ovn", "ovn_nb_connection");
         if !nb.is_empty() {
@@ -329,9 +360,15 @@ impl NeutronConfig {
         if !sb.is_empty() {
             cfg.ovn_sb_connections = sb;
         }
+        if let Some(t) = doc.get_u64("ovn", "ovsdb_connection_timeout") {
+            cfg.ovsdb_connection_timeout = t;
+        }
         cfg.ovn_nb_private_key = doc.get("ovn", "ovn_nb_private_key").map(String::from);
         cfg.ovn_nb_certificate = doc.get("ovn", "ovn_nb_certificate").map(String::from);
         cfg.ovn_nb_ca_cert = doc.get("ovn", "ovn_nb_ca_cert").map(String::from);
+        cfg.ovn_sb_private_key = doc.get("ovn", "ovn_sb_private_key").map(String::from);
+        cfg.ovn_sb_certificate = doc.get("ovn", "ovn_sb_certificate").map(String::from);
+        cfg.ovn_sb_ca_cert = doc.get("ovn", "ovn_sb_ca_cert").map(String::from);
 
         cfg.nova_endpoint = doc.get("nova", "endpoint_override").map(String::from);
         cfg.nova_auth_username = doc.get("nova", "username").map(String::from);
@@ -438,6 +475,31 @@ impl NeutronConfig {
         }
         if let Ok(v) = std::env::var("NEUTRON_CORS_ALLOWED_ORIGINS") {
             self.cors_allowed_origins = v
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        if let Ok(v) = std::env::var("NEUTRON_BASE_MAC") {
+            self.base_mac = v;
+        }
+        if let Ok(v) = std::env::var("NEUTRON_PAGINATION_MAX_LIMIT") {
+            if let Ok(n) = v.parse::<i32>() {
+                self.pagination_max_limit = if n > 0 { Some(n as usize) } else { None };
+            }
+        }
+        if let Ok(v) = std::env::var("NEUTRON_OVSDB_CONNECTION_TIMEOUT") {
+            if let Ok(n) = v.parse::<u64>() {
+                self.ovsdb_connection_timeout = n;
+            }
+        }
+        if let Ok(v) = std::env::var("NEUTRON_TOKEN_CACHE_TIME") {
+            if let Ok(n) = v.parse::<u64>() {
+                self.token_cache_ttl_secs = n;
+            }
+        }
+        if let Ok(v) = std::env::var("NEUTRON_SERVICE_PROVIDERS") {
+            self.service_providers = v
                 .split(',')
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
