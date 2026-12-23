@@ -171,6 +171,100 @@ async fn send_nova_event(
     Ok(())
 }
 
+/// Watches OVN Southbound continuously for compute port `up: false -> true` transitions
+/// (e.g., during `revert_resize` or `rebuild` on the same host where Nova does not call
+/// `update_port` or `activate_port_binding`) and emits `network-vif-plugged` to Nova.
+pub fn spawn_sb_port_status_watcher(st: SharedState) {
+    if !st.cfg.notify_nova_on_port_status_changes {
+        return;
+    }
+    let Some(username) = st.cfg.nova_auth_username.clone() else {
+        return;
+    };
+    let Some(password) = st.cfg.nova_auth_password.clone() else {
+        return;
+    };
+    let project_name = st
+        .cfg
+        .nova_auth_project_name
+        .clone()
+        .unwrap_or_else(|| "service".to_string());
+    let auth_url = st
+        .cfg
+        .nova_endpoint
+        .clone()
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| st.cfg.keystone_auth_url.clone());
+    if auth_url.is_empty() {
+        return;
+    }
+
+    tokio::spawn(async move {
+        let mut prev: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+        let mut initialized = false;
+        info!("Started continuous OVN SB port-status watcher for Nova external events");
+
+        loop {
+            if let Ok(cur) = st.ovn.list_sb_port_up_map().await {
+                if initialized {
+                    for (port_id, is_up) in &cur {
+                        if *is_up && prev.get(port_id).copied() == Some(false) {
+                            if let Ok(db) = st.db() {
+                                if let Ok(p) = db.get_port(port_id).await {
+                                    if !p.device_id.is_empty()
+                                        && p.device_owner.starts_with("compute:")
+                                    {
+                                        let auth_url = auth_url.clone();
+                                        let username = username.clone();
+                                        let password = password.clone();
+                                        let project_name = project_name.clone();
+                                        let user_domain = st.cfg.nova_auth_user_domain_name.clone();
+                                        let project_domain =
+                                            st.cfg.nova_auth_project_domain_name.clone();
+                                        let ssl_ca = st.cfg.keystone_ssl_ca.clone();
+                                        let server_uuid = p.device_id.clone();
+                                        let port_id = p.id.clone();
+                                        tokio::spawn(async move {
+                                            match send_nova_event(
+                                                &auth_url,
+                                                &username,
+                                                &password,
+                                                &project_name,
+                                                &user_domain,
+                                                &project_domain,
+                                                ssl_ca.as_deref(),
+                                                &server_uuid,
+                                                &port_id,
+                                            )
+                                            .await
+                                            {
+                                                Ok(()) => info!(
+                                                    %port_id,
+                                                    %server_uuid,
+                                                    "OVN SB watcher sent network-vif-plugged to Nova"
+                                                ),
+                                                Err(e) => warn!(
+                                                    %port_id,
+                                                    %server_uuid,
+                                                    error = %e,
+                                                    "OVN SB watcher failed to notify Nova"
+                                                ),
+                                            }
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                prev = cur;
+                initialized = true;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    });
+}
+
 fn find_compute_endpoint(token_body: &Value) -> Option<String> {
     let catalog = token_body.get("token")?.get("catalog")?.as_array()?;
     for svc in catalog {

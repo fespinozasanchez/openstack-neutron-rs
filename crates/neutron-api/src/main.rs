@@ -137,6 +137,10 @@ async fn main() -> Result<()> {
         ovn,
     );
 
+    if !cfg.ovn_sb_connections.is_empty() {
+        neutron_api::nova_notifier::spawn_sb_port_status_watcher(state.clone());
+    }
+
     let app = build_router(state);
     let addr: SocketAddr = cfg
         .bind_addr
