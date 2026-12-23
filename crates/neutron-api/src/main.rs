@@ -7,8 +7,42 @@ use neutron_config::NeutronConfig;
 use neutron_db::NeutronStore;
 use neutron_ovn::{LiveOvnClient, NoopOvnBackend, OvnBackend};
 use neutron_policy::PolicyEnforcer;
-use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tracing::{info, warn};
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(e) = tokio::signal::ctrl_c().await {
+            warn!("failed to install Ctrl+C handler: {e}");
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(e) => {
+                warn!("failed to install SIGTERM handler: {e}");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {
+            info!("received SIGINT, starting graceful shutdown");
+        }
+        _ = terminate => {
+            info!("received SIGTERM, starting graceful shutdown");
+        }
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(name = "neutron-rs", about = "OpenStack Neutron 2026.2 API Server in Rust")]
@@ -113,14 +147,23 @@ async fn main() -> Result<()> {
         let tls_cfg = RustlsConfig::from_pem_file(cert, key)
             .await
             .with_context(|| format!("failed to load TLS cert={cert} key={key}"))?;
+        let handle = axum_server::Handle::new();
+        let shutdown_handle = handle.clone();
+        tokio::spawn(async move {
+            shutdown_signal().await;
+            shutdown_handle.graceful_shutdown(Some(Duration::from_secs(5)));
+        });
         info!(%addr, "listening with native rustls TLS");
         axum_server::bind_rustls(addr, tls_cfg)
+            .handle(handle)
             .serve(app.into_make_service())
             .await?;
     } else {
         info!(%addr, "listening on plain HTTP");
         let listener = tokio::net::TcpListener::bind(addr).await?;
-        axum::serve(listener, app).await?;
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown_signal())
+            .await?;
     }
 
     Ok(())

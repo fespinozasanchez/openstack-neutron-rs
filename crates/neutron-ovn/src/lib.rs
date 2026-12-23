@@ -33,6 +33,10 @@ pub struct OvnPortSpec {
     pub network_id: String,
     pub mac_address: String,
     pub ip_addresses: Vec<String>,
+    pub subnet_ids: Vec<String>,
+    pub cidrs: Vec<String>,
+    pub project_id: String,
+    pub revision_number: i64,
     pub port_security_enabled: bool,
     pub host_id: Option<String>,
     pub device_owner: String,
@@ -208,6 +212,84 @@ impl LiveOvnClient {
     pub fn ovn_as_name(group_id: &str) -> String {
         format!("as_v4_{}", group_id.replace('-', "_"))
     }
+
+    pub fn build_port_external_ids(spec: &OvnPortSpec) -> Value {
+        let ls_name = Self::ovn_ls_name(&spec.network_id);
+        let cidrs_joined = spec.cidrs.join(" ");
+        let revision_str = spec.revision_number.to_string();
+        let sg_ids_joined = spec.security_group_ids.join(" ");
+        let host_id_str = spec.host_id.as_deref().unwrap_or("");
+        let mut ext_ids = vec![
+            ("neutron:cidrs", cidrs_joined.as_str()),
+            ("neutron:device_id", spec.device_id.as_str()),
+            ("neutron:device_owner", spec.device_owner.as_str()),
+            ("neutron:network_name", ls_name.as_str()),
+            ("neutron:project_id", spec.project_id.as_str()),
+            ("neutron:revision_number", revision_str.as_str()),
+            ("neutron:security_group_ids", sg_ids_joined.as_str()),
+            ("neutron:vnic_type", "normal"),
+        ];
+        if !host_id_str.is_empty() {
+            ext_ids.push(("neutron:host_id", host_id_str));
+        }
+        ovsdb_map(&ext_ids)
+    }
+
+    pub fn match_dhcp_options_uuids(
+        rows: &[Value],
+        subnet_ids: &[String],
+    ) -> (Option<Value>, Option<Value>) {
+        let mut dhcpv4 = None;
+        let mut dhcpv6 = None;
+        for sid in subnet_ids {
+            if dhcpv4.is_some() && dhcpv6.is_some() {
+                break;
+            }
+            if let Some(row) = rows.iter().find(|r| {
+                r.get("external_ids")
+                    .and_then(|m| ovsdb_map_get(m, "subnet_id"))
+                    == Some(sid.as_str())
+            }) {
+                if let Some(uuid_val) = row.get("_uuid").cloned() {
+                    let is_v6 = row
+                        .get("cidr")
+                        .and_then(|v| v.as_str())
+                        .map(|c| c.contains(':'))
+                        .unwrap_or(false);
+                    if is_v6 {
+                        if dhcpv6.is_none() {
+                            dhcpv6 = Some(uuid_val);
+                        }
+                    } else if dhcpv4.is_none() {
+                        dhcpv4 = Some(uuid_val);
+                    }
+                }
+            }
+        }
+        (dhcpv4, dhcpv6)
+    }
+
+    async fn find_dhcp_options_uuids(
+        &self,
+        subnet_ids: &[String],
+    ) -> (Option<Value>, Option<Value>) {
+        if subnet_ids.is_empty() || !self.nb.is_configured() {
+            return (None, None);
+        }
+        let Ok(rows) = self
+            .nb
+            .select(
+                OVN_NB_DB,
+                "DHCP_Options",
+                vec![],
+                Some(vec!["_uuid", "cidr", "external_ids"]),
+            )
+            .await
+        else {
+            return (None, None);
+        };
+        Self::match_dhcp_options_uuids(&rows, subnet_ids)
+    }
 }
 
 #[async_trait]
@@ -318,14 +400,16 @@ impl OvnBackend for LiveOvnClient {
         row.insert("addresses".into(), ovsdb_set(vec![json!(addr_entry)]));
         row.insert("port_security".into(), port_sec);
         row.insert("options".into(), ovsdb_map(&options));
-        row.insert(
-            "external_ids".into(),
-            ovsdb_map(&[
-                ("neutron:network_name", &ls_name),
-                ("neutron:device_id", &spec.device_id),
-                ("neutron:device_owner", &spec.device_owner),
-            ]),
-        );
+        row.insert("external_ids".into(), Self::build_port_external_ids(spec));
+        if !spec.device_owner.starts_with("network:") {
+            let (dhcpv4_uuid, dhcpv6_uuid) = self.find_dhcp_options_uuids(&spec.subnet_ids).await;
+            if let Some(dhcp_uuid) = dhcpv4_uuid {
+                row.insert("dhcpv4_options".into(), dhcp_uuid);
+            }
+            if let Some(dhcp_uuid) = dhcpv6_uuid {
+                row.insert("dhcpv6_options".into(), dhcp_uuid);
+            }
+        }
         if let Some(parent) = &spec.parent_port_id {
             row.insert("parent_name".into(), json!(parent));
         }
@@ -370,21 +454,95 @@ impl OvnBackend for LiveOvnClient {
         } else {
             format!("{} {}", spec.mac_address, spec.ip_addresses.join(" "))
         };
+        let port_sec = if spec.port_security_enabled {
+            ovsdb_set(vec![json!(addr_entry)])
+        } else {
+            ovsdb_set(vec![])
+        };
         let mut options = Vec::new();
         if let Some(h) = spec.host_id.as_deref().filter(|s| !s.is_empty()) {
             options.push(("requested-chassis", h));
         }
-        let op = json!({
+        let mut row = serde_json::Map::new();
+        row.insert("enabled".into(), json!(spec.admin_state_up));
+        row.insert("addresses".into(), ovsdb_set(vec![json!(addr_entry)]));
+        row.insert("port_security".into(), port_sec);
+        row.insert("options".into(), ovsdb_map(&options));
+        row.insert("external_ids".into(), Self::build_port_external_ids(spec));
+        if !spec.device_owner.starts_with("network:") {
+            let (dhcpv4_uuid, dhcpv6_uuid) = self.find_dhcp_options_uuids(&spec.subnet_ids).await;
+            if let Some(dhcp_uuid) = dhcpv4_uuid {
+                row.insert("dhcpv4_options".into(), dhcp_uuid);
+            }
+            if let Some(dhcp_uuid) = dhcpv6_uuid {
+                row.insert("dhcpv6_options".into(), dhcp_uuid);
+            }
+        }
+
+        let mut ops = vec![json!({
             "op": "update",
             "table": "Logical_Switch_Port",
             "where": [["name", "==", spec.port_id]],
-            "row": {
-                "enabled": spec.admin_state_up,
-                "addresses": ovsdb_set(vec![json!(addr_entry)]),
-                "options": ovsdb_map(&options)
+            "row": Value::Object(row)
+        })];
+
+        // Sync Port_Group memberships for security groups
+        let lsp_rows = self
+            .nb
+            .select(
+                OVN_NB_DB,
+                "Logical_Switch_Port",
+                vec![json!(["name", "==", spec.port_id])],
+                Some(vec!["_uuid"]),
+            )
+            .await
+            .unwrap_or_default();
+        if let Some(lsp_uuid) = lsp_rows.first().and_then(|r| r.get("_uuid")).cloned() {
+            let desired_pgs: std::collections::HashSet<String> = spec
+                .security_group_ids
+                .iter()
+                .map(|sg_id| Self::ovn_pg_name(sg_id))
+                .collect();
+            let pg_rows = self
+                .nb
+                .select(OVN_NB_DB, "Port_Group", vec![], Some(vec!["name", "ports"]))
+                .await
+                .unwrap_or_default();
+            for pg in &pg_rows {
+                let Some(pg_name) = pg.get("name").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if !pg_name.starts_with("pg_") {
+                    continue;
+                }
+                let contains_port = match pg.get("ports") {
+                    Some(v) if v == &lsp_uuid => true,
+                    Some(Value::Array(arr)) if arr.len() == 2 && arr[0] == "set" => arr[1]
+                        .as_array()
+                        .map(|items| items.iter().any(|item| item == &lsp_uuid))
+                        .unwrap_or(false),
+                    _ => false,
+                };
+                if contains_port && !desired_pgs.contains(pg_name) {
+                    ops.push(json!({
+                        "op": "mutate",
+                        "table": "Port_Group",
+                        "where": [["name", "==", pg_name]],
+                        "mutations": [["ports", "delete", lsp_uuid.clone()]]
+                    }));
+                }
             }
-        });
-        if let Err(e) = self.nb.transact(OVN_NB_DB, vec![op]).await {
+            for pg_name in &desired_pgs {
+                ops.push(json!({
+                    "op": "mutate",
+                    "table": "Port_Group",
+                    "where": [["name", "==", pg_name]],
+                    "mutations": [["ports", "insert", lsp_uuid.clone()]]
+                }));
+            }
+        }
+
+        if let Err(e) = self.nb.transact(OVN_NB_DB, ops).await {
             warn!("OVN NB sync_port_update({}) non-fatal: {e}", spec.port_id);
         }
         Ok(())

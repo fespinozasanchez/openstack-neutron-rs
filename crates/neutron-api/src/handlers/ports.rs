@@ -10,10 +10,67 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
 };
-use neutron_db::AllowedAddressPair;
+use neutron_db::{AllowedAddressPair, PortRecord, SubnetRecord};
 use neutron_ovn::OvnPortSpec;
 use neutron_policy::PolicyTarget;
 use serde_json::{Value, json};
+use std::collections::HashMap;
+
+async fn build_ovn_port_spec(st: &SharedState, p: &PortRecord) -> OvnPortSpec {
+    let mut subnets_cache: HashMap<String, Option<SubnetRecord>> = HashMap::new();
+    let mut cidrs = Vec::with_capacity(p.fixed_ips.len());
+    let mut dhcp_subnet_ids = Vec::with_capacity(p.fixed_ips.len());
+
+    if let Ok(db) = st.db() {
+        for f in &p.fixed_ips {
+            let subnet = if let Some(cached) = subnets_cache.get(&f.subnet_id) {
+                cached.as_ref()
+            } else {
+                let fetched = db.get_subnet(&f.subnet_id).await.ok();
+                subnets_cache.insert(f.subnet_id.clone(), fetched);
+                subnets_cache.get(&f.subnet_id).and_then(|v| v.as_ref())
+            };
+
+            if let Some(sub) = subnet {
+                if let Some((_, prefix)) = sub.cidr.split_once('/') {
+                    cidrs.push(format!("{}/{}", f.ip_address, prefix));
+                }
+                if sub.enable_dhcp && !dhcp_subnet_ids.contains(&f.subnet_id) {
+                    dhcp_subnet_ids.push(f.subnet_id.clone());
+                }
+            } else {
+                let default_prefix = if f.ip_address.contains(':') { "128" } else { "32" };
+                cidrs.push(format!("{}/{}", f.ip_address, default_prefix));
+                if !dhcp_subnet_ids.contains(&f.subnet_id) {
+                    dhcp_subnet_ids.push(f.subnet_id.clone());
+                }
+            }
+        }
+    }
+
+    OvnPortSpec {
+        port_id: p.id.clone(),
+        network_id: p.network_id.clone(),
+        mac_address: p.mac_address.clone(),
+        ip_addresses: p.fixed_ips.iter().map(|f| f.ip_address.clone()).collect(),
+        subnet_ids: dhcp_subnet_ids,
+        cidrs,
+        project_id: p.project_id.clone(),
+        revision_number: p.revision_number,
+        port_security_enabled: p.port_security_enabled,
+        host_id: if p.binding_host_id.is_empty() {
+            None
+        } else {
+            Some(p.binding_host_id.clone())
+        },
+        device_owner: p.device_owner.clone(),
+        device_id: p.device_id.clone(),
+        security_group_ids: p.security_groups.clone(),
+        parent_port_id: None,
+        vlan_tag: None,
+        admin_state_up: p.admin_state_up,
+    }
+}
 
 pub async fn list_ports(
     State(st): State<SharedState>,
@@ -117,23 +174,8 @@ pub async fn create_port(
         )
         .await?;
 
-    let _ = st
-        .ovn
-        .sync_port_create(&OvnPortSpec {
-            port_id: p.id.clone(),
-            network_id: p.network_id.clone(),
-            mac_address: p.mac_address.clone(),
-            ip_addresses: p.fixed_ips.iter().map(|f| f.ip_address.clone()).collect(),
-            port_security_enabled: p.port_security_enabled,
-            host_id: if p.binding_host_id.is_empty() { None } else { Some(p.binding_host_id.clone()) },
-            device_owner: p.device_owner.clone(),
-            device_id: p.device_id.clone(),
-            security_group_ids: p.security_groups.clone(),
-            parent_port_id: None,
-            vlan_tag: None,
-            admin_state_up: p.admin_state_up,
-        })
-        .await;
+    let spec = build_ovn_port_spec(&st, &p).await;
+    let _ = st.ovn.sync_port_create(&spec).await;
     st.metrics.inc_ovn();
 
     if !p.binding_host_id.is_empty()
@@ -202,23 +244,8 @@ pub async fn update_port(
         )
         .await?;
 
-    let _ = st
-        .ovn
-        .sync_port_update(&OvnPortSpec {
-            port_id: p.id.clone(),
-            network_id: p.network_id.clone(),
-            mac_address: p.mac_address.clone(),
-            ip_addresses: p.fixed_ips.iter().map(|f| f.ip_address.clone()).collect(),
-            port_security_enabled: p.port_security_enabled,
-            host_id: if p.binding_host_id.is_empty() { None } else { Some(p.binding_host_id.clone()) },
-            device_owner: p.device_owner.clone(),
-            device_id: p.device_id.clone(),
-            security_group_ids: p.security_groups.clone(),
-            parent_port_id: None,
-            vlan_tag: None,
-            admin_state_up: p.admin_state_up,
-        })
-        .await;
+    let spec = build_ovn_port_spec(&st, &p).await;
+    let _ = st.ovn.sync_port_update(&spec).await;
     st.metrics.inc_ovn();
 
     if !p.binding_host_id.is_empty()
@@ -336,27 +363,8 @@ pub async fn activate_port_binding(
     let _ = authenticate_and_enforce(&st, &headers, "activate_port_binding", &PolicyTarget::default()).await?;
     let binding = st.db()?.activate_port_binding(&port_id, &host).await?;
     if let Ok(p) = st.db()?.get_port(&port_id).await {
-        let _ = st
-            .ovn
-            .sync_port_update(&OvnPortSpec {
-                port_id: p.id.clone(),
-                network_id: p.network_id.clone(),
-                mac_address: p.mac_address.clone(),
-                ip_addresses: p.fixed_ips.iter().map(|f| f.ip_address.clone()).collect(),
-                port_security_enabled: p.port_security_enabled,
-                host_id: if p.binding_host_id.is_empty() {
-                    None
-                } else {
-                    Some(p.binding_host_id.clone())
-                },
-                device_owner: p.device_owner.clone(),
-                device_id: p.device_id.clone(),
-                security_group_ids: p.security_groups.clone(),
-                parent_port_id: None,
-                vlan_tag: None,
-                admin_state_up: p.admin_state_up,
-            })
-            .await;
+        let spec = build_ovn_port_spec(&st, &p).await;
+        let _ = st.ovn.sync_port_update(&spec).await;
         st.metrics.inc_ovn();
     }
     Ok((
