@@ -366,6 +366,13 @@ pub async fn activate_port_binding(
         let spec = build_ovn_port_spec(&st, &p).await;
         let _ = st.ovn.sync_port_update(&spec).await;
         st.metrics.inc_ovn();
+        if !p.device_id.is_empty() && p.device_owner.starts_with("compute:") {
+            crate::nova_notifier::spawn_vif_plugged_notifier(
+                st.clone(),
+                p.id.clone(),
+                p.device_id.clone(),
+            );
+        }
     }
     Ok((
         StatusCode::OK,
