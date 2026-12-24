@@ -254,6 +254,7 @@ impl NeutronStore {
         self.get_network(&id).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn update_network(
         &self,
         id: &str,
@@ -264,6 +265,8 @@ impl NeutronStore {
         external: Option<bool>,
         mtu: Option<i32>,
         port_security_enabled: Option<bool>,
+        dns_domain: Option<Option<&str>>,
+        qos_policy_id: Option<Option<&str>>,
     ) -> Result<NetworkRecord, DbError> {
         let cur = self.get_network(id).await?;
         sqlx::query::<MySql>(
@@ -319,6 +322,42 @@ impl NeutronStore {
                     .bind(id)
                     .execute(&self.pool)
                     .await;
+            }
+        }
+        if let Some(dns_opt) = dns_domain {
+            match dns_opt.filter(|s| !s.is_empty()) {
+                Some(dns) => {
+                    sqlx::query::<MySql>(
+                        "INSERT INTO networkdnsdomains (network_id, dns_domain)
+                         VALUES (?, ?) ON DUPLICATE KEY UPDATE dns_domain = VALUES(dns_domain)",
+                    )
+                    .bind(id)
+                    .bind(dns)
+                    .execute(&self.pool)
+                    .await?;
+                }
+                None => {
+                    sqlx::query::<MySql>("DELETE FROM networkdnsdomains WHERE network_id = ?")
+                        .bind(id)
+                        .execute(&self.pool)
+                        .await?;
+                }
+            }
+        }
+        if let Some(qos_opt) = qos_policy_id {
+            sqlx::query::<MySql>("DELETE FROM qos_network_policy_bindings WHERE network_id = ?")
+                .bind(id)
+                .execute(&self.pool)
+                .await?;
+            if let Some(q) = qos_opt.filter(|s| !s.is_empty()) {
+                sqlx::query::<MySql>(
+                    "INSERT INTO qos_network_policy_bindings (policy_id, network_id) VALUES (?, ?)",
+                )
+                .bind(q)
+                .bind(id)
+                .execute(&self.pool)
+                .await
+                .map_err(map_conflict)?;
             }
         }
         self.bump_standard_attr(cur.standard_attr_id, description).await?;

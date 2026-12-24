@@ -1,5 +1,8 @@
 use neutron_ovn::ovsdb::{ovsdb_map, ovsdb_map_get, ovsdb_set};
-use neutron_ovn::{LiveOvnClient, NoopOvnBackend, OvnBackend, OvnPortSpec};
+use neutron_ovn::{
+    LiveOvnClient, NoopOvnBackend, OvnBackend, OvnPortSpec, OvnRouterGatewaySpec,
+    OvnRouterInterfaceSpec, OvnStaticRouteSpec,
+};
 use serde_json::json;
 
 #[test]
@@ -142,6 +145,171 @@ async fn noop_backend_accepts_subnet_dhcp_and_fip_specs() {
             external_mac: Some("fa:16:3e:aa:bb:cc".to_string()),
             revision_number: 1,
         })
+        .await
+        .unwrap();
+}
+
+#[test]
+fn build_network_update_ops_sets_external_ids() {
+    let ops = LiveOvnClient::build_network_update_ops("net-1", "renamed-net", 4);
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0]["op"], "update");
+    assert_eq!(ops[0]["table"], "Logical_Switch");
+    assert_eq!(ops[0]["where"], json!([["name", "==", "neutron-net-1"]]));
+    let ext = &ops[0]["row"]["external_ids"];
+    assert_eq!(ovsdb_map_get(ext, "neutron:network_name"), Some("renamed-net"));
+    assert_eq!(ovsdb_map_get(ext, "neutron:revision_number"), Some("4"));
+}
+
+#[test]
+fn build_router_interface_add_ops_creates_lrp_and_peer_lsp() {
+    assert_eq!(LiveOvnClient::ovn_lrp_name("port-9"), "lrp-port-9");
+    let spec = OvnRouterInterfaceSpec {
+        router_id: "rtr-1".into(),
+        port_id: "port-9".into(),
+        network_id: "net-1".into(),
+        mac_address: "fa:16:3e:11:22:33".into(),
+        networks: vec!["192.168.10.1/24".into()],
+        revision_number: 3,
+    };
+    let ops = LiveOvnClient::build_router_interface_add_ops(&spec);
+    assert_eq!(ops.len(), 4);
+    assert_eq!(ops[0]["table"], "Logical_Router_Port");
+    assert_eq!(ops[0]["row"]["name"], "lrp-port-9");
+    assert_eq!(ops[0]["row"]["mac"], "fa:16:3e:11:22:33");
+    assert_eq!(ops[0]["row"]["networks"], ovsdb_set(vec![json!("192.168.10.1/24")]));
+    assert_eq!(ops[1]["table"], "Logical_Router");
+    assert_eq!(ops[1]["where"], json!([["name", "==", "neutron-rtr-1"]]));
+    assert_eq!(ops[2]["table"], "Logical_Switch_Port");
+    assert_eq!(ops[2]["row"]["name"], "port-9");
+    assert_eq!(ops[2]["row"]["type"], "router");
+    assert_eq!(
+        ovsdb_map_get(&ops[2]["row"]["options"], "router-port"),
+        Some("lrp-port-9")
+    );
+    assert_eq!(ops[3]["table"], "Logical_Switch");
+    assert_eq!(ops[3]["where"], json!([["name", "==", "neutron-net-1"]]));
+}
+
+#[test]
+fn build_router_gateway_set_ops_respects_enable_snat() {
+    let mut spec = OvnRouterGatewaySpec {
+        router_id: "rtr-1".into(),
+        port_id: "gw-1".into(),
+        network_id: "ext-1".into(),
+        mac_address: "fa:16:3e:aa:bb:cc".into(),
+        networks: vec!["203.0.113.5/24".into()],
+        external_ip: Some("203.0.113.5".into()),
+        snat_cidrs: vec!["192.168.10.0/24".into()],
+        enable_snat: true,
+        revision_number: 5,
+    };
+    let ops_snat = LiveOvnClient::build_router_gateway_set_ops(&spec);
+    assert_eq!(ops_snat.len(), 6);
+    assert_eq!(ops_snat[4]["table"], "NAT");
+    assert_eq!(ops_snat[4]["row"]["type"], "snat");
+    assert_eq!(ops_snat[4]["row"]["external_ip"], "203.0.113.5");
+    assert_eq!(ops_snat[4]["row"]["logical_ip"], "192.168.10.0/24");
+
+    spec.enable_snat = false;
+    let ops_no_snat = LiveOvnClient::build_router_gateway_set_ops(&spec);
+    assert_eq!(ops_no_snat.len(), 4);
+}
+
+#[test]
+fn build_static_route_ops_reconciles_add_keep_and_delete() {
+    let existing = vec![
+        json!({
+            "_uuid": ["uuid", "aaaa-1111"],
+            "ip_prefix": "10.1.0.0/16",
+            "nexthop": "192.168.10.254",
+            "external_ids": ovsdb_map(&[("neutron:router_name", "neutron-rtr-1")])
+        }),
+        json!({
+            "_uuid": ["uuid", "bbbb-2222"],
+            "ip_prefix": "10.2.0.0/16",
+            "nexthop": "192.168.10.253",
+            "external_ids": ovsdb_map(&[("neutron:router_name", "neutron-rtr-1")])
+        }),
+        json!({
+            "_uuid": ["uuid", "cccc-3333"],
+            "ip_prefix": "10.9.0.0/16",
+            "nexthop": "192.168.99.1",
+            "external_ids": ovsdb_map(&[("neutron:router_name", "neutron-other")])
+        }),
+    ];
+    let desired = vec![
+        OvnStaticRouteSpec {
+            destination: "10.1.0.0/16".into(),
+            nexthop: "192.168.10.254".into(),
+        },
+        OvnStaticRouteSpec {
+            destination: "10.3.0.0/16".into(),
+            nexthop: "192.168.10.252".into(),
+        },
+    ];
+    let ops = LiveOvnClient::build_static_route_ops("rtr-1", &existing, &desired);
+    // 2 ops to delete bbbb-2222 + 2 ops to insert 10.3.0.0/16; aaaa-1111 kept, cccc-3333 ignored
+    assert_eq!(ops.len(), 4);
+    assert_eq!(ops[0]["op"], "mutate");
+    assert_eq!(ops[1]["op"], "delete");
+    assert_eq!(ops[1]["table"], "Logical_Router_Static_Route");
+    assert_eq!(ops[1]["where"], json!([["_uuid", "==", ["uuid", "bbbb-2222"]]]));
+    assert_eq!(ops[2]["op"], "insert");
+    assert_eq!(ops[2]["table"], "Logical_Router_Static_Route");
+    assert_eq!(ops[2]["row"]["ip_prefix"], "10.3.0.0/16");
+    assert_eq!(ops[2]["row"]["nexthop"], "192.168.10.252");
+    assert_eq!(ops[3]["op"], "mutate");
+}
+
+#[tokio::test]
+async fn noop_backend_accepts_router_and_network_sync_methods() {
+    let backend = NoopOvnBackend;
+    backend
+        .sync_network_update("net-1", "updated", 2)
+        .await
+        .unwrap();
+    backend
+        .sync_router_interface_add(&OvnRouterInterfaceSpec {
+            router_id: "rtr-1".into(),
+            port_id: "port-1".into(),
+            network_id: "net-1".into(),
+            mac_address: "fa:16:3e:00:00:01".into(),
+            networks: vec!["10.0.0.1/24".into()],
+            revision_number: 1,
+        })
+        .await
+        .unwrap();
+    backend
+        .sync_router_interface_remove("rtr-1", "port-1", "net-1")
+        .await
+        .unwrap();
+    backend
+        .sync_router_gateway_set(&OvnRouterGatewaySpec {
+            router_id: "rtr-1".into(),
+            port_id: "gw-1".into(),
+            network_id: "ext-1".into(),
+            mac_address: "fa:16:3e:00:00:02".into(),
+            networks: vec!["203.0.113.10/24".into()],
+            external_ip: Some("203.0.113.10".into()),
+            snat_cidrs: vec!["10.0.0.0/24".into()],
+            enable_snat: true,
+            revision_number: 2,
+        })
+        .await
+        .unwrap();
+    backend
+        .sync_router_gateway_clear("rtr-1", Some("gw-1"), Some("ext-1"))
+        .await
+        .unwrap();
+    backend
+        .sync_router_static_routes(
+            "rtr-1",
+            &[OvnStaticRouteSpec {
+                destination: "10.20.0.0/16".into(),
+                nexthop: "10.0.0.254".into(),
+            }],
+        )
         .await
         .unwrap();
 }

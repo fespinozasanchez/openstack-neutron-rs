@@ -10,8 +10,10 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
 };
-use neutron_db::HostRoute;
-use neutron_ovn::OvnFloatingIpSpec;
+use neutron_db::{HostRoute, RouterRecord};
+use neutron_ovn::{
+    OvnFloatingIpSpec, OvnRouterGatewaySpec, OvnRouterInterfaceSpec, OvnStaticRouteSpec,
+};
 use neutron_policy::PolicyTarget;
 use serde_json::{Value, json};
 
@@ -23,6 +25,119 @@ async fn lookup_fip_external_mac(st: &SharedState, fip_id: &str) -> Option<Strin
         .find(|p| p.device_id == fip_id && p.device_owner == "network:floatingip")
         .map(|p| p.mac_address)
         .filter(|m| !m.is_empty())
+}
+
+fn routes_to_ovn_specs(routes: &[HostRoute]) -> Vec<OvnStaticRouteSpec> {
+    routes
+        .iter()
+        .map(|r| OvnStaticRouteSpec {
+            destination: r.destination.clone(),
+            nexthop: r.nexthop.clone(),
+        })
+        .collect()
+}
+
+async fn build_port_networks(st: &SharedState, fixed_ips: &[neutron_db::FixedIp]) -> Vec<String> {
+    let Ok(db) = st.db() else {
+        return Vec::new();
+    };
+    let Ok(subnets) = db.list_subnets().await else {
+        return Vec::new();
+    };
+    let mut nets = Vec::with_capacity(fixed_ips.len());
+    for fip in fixed_ips {
+        if let Some(sub) = subnets.iter().find(|s| s.id == fip.subnet_id) {
+            if let Some(prefix) = sub.cidr.split('/').nth(1) {
+                nets.push(format!("{}/{}", fip.ip_address, prefix));
+                continue;
+            }
+        }
+        nets.push(fip.ip_address.clone());
+    }
+    nets
+}
+
+async fn build_router_interface_spec(
+    st: &SharedState,
+    router_id: &str,
+    port_id: &str,
+) -> Option<OvnRouterInterfaceSpec> {
+    let db = st.db().ok()?;
+    let port = db.get_port(port_id).await.ok()?;
+    let networks = build_port_networks(st, &port.fixed_ips).await;
+    Some(OvnRouterInterfaceSpec {
+        router_id: router_id.to_string(),
+        port_id: port.id,
+        network_id: port.network_id,
+        mac_address: port.mac_address,
+        networks,
+        revision_number: port.revision_number,
+    })
+}
+
+async fn build_router_gateway_spec(
+    st: &SharedState,
+    router: &RouterRecord,
+) -> Option<OvnRouterGatewaySpec> {
+    let gw_port_id = router.gw_port_id.as_deref()?;
+    let db = st.db().ok()?;
+    let gw_port = db.get_port(gw_port_id).await.ok()?;
+    let subnets = db.list_subnets().await.unwrap_or_default();
+    let ports = db.list_ports().await.unwrap_or_default();
+    let networks = build_port_networks(st, &gw_port.fixed_ips).await;
+    let external_ip = gw_port.fixed_ips.first().map(|f| f.ip_address.clone());
+    let enable_snat = router
+        .external_gateway_info
+        .as_ref()
+        .and_then(|g| g["enable_snat"].as_bool())
+        .unwrap_or(true);
+    let mut snat_cidrs = Vec::new();
+    for p in ports
+        .iter()
+        .filter(|p| p.device_id == router.id && p.device_owner == "network:router_interface")
+    {
+        for fip in &p.fixed_ips {
+            if let Some(sub) = subnets.iter().find(|s| s.id == fip.subnet_id) {
+                if !snat_cidrs.contains(&sub.cidr) {
+                    snat_cidrs.push(sub.cidr.clone());
+                }
+            }
+        }
+    }
+    Some(OvnRouterGatewaySpec {
+        router_id: router.id.clone(),
+        port_id: gw_port.id,
+        network_id: gw_port.network_id,
+        mac_address: gw_port.mac_address,
+        networks,
+        external_ip,
+        snat_cidrs,
+        enable_snat,
+        revision_number: router.revision_number,
+    })
+}
+
+async fn sync_router_gw_change(
+    st: &SharedState,
+    old_router: &RouterRecord,
+    new_router: &RouterRecord,
+) {
+    let old_gw_net = old_router
+        .external_gateway_info
+        .as_ref()
+        .and_then(|g| g["network_id"].as_str());
+    let _ = st
+        .ovn
+        .sync_router_gateway_clear(
+            &old_router.id,
+            old_router.gw_port_id.as_deref(),
+            old_gw_net,
+        )
+        .await;
+    if let Some(spec) = build_router_gateway_spec(st, new_router).await {
+        let _ = st.ovn.sync_router_gateway_set(&spec).await;
+    }
+    st.metrics.inc_ovn();
 }
 
 pub async fn list_routers(
@@ -136,6 +251,14 @@ pub async fn update_router(
             ext_gw,
         )
         .await?;
+    if ext_gw.is_some() {
+        sync_router_gw_change(&st, &existing, &r).await;
+    }
+    if routes.is_some() {
+        let specs = routes_to_ovn_specs(&r.routes);
+        let _ = st.ovn.sync_router_static_routes(&id, &specs).await;
+        st.metrics.inc_ovn();
+    }
     Ok((
         StatusCode::OK,
         standard_headers(),
@@ -174,6 +297,12 @@ pub async fn add_router_interface(
         .db()?
         .add_router_interface(&id, body["subnet_id"].as_str(), body["port_id"].as_str())
         .await?;
+    if let Some(pid) = res["port_id"].as_str() {
+        if let Some(spec) = build_router_interface_spec(&st, &id, pid).await {
+            let _ = st.ovn.sync_router_interface_add(&spec).await;
+            st.metrics.inc_ovn();
+        }
+    }
     Ok((StatusCode::OK, standard_headers(), Json(res)))
 }
 
@@ -192,6 +321,10 @@ pub async fn remove_router_interface(
         .db()?
         .remove_router_interface(&id, body["subnet_id"].as_str(), body["port_id"].as_str())
         .await?;
+    if let (Some(pid), Some(nid)) = (res["port_id"].as_str(), res["network_id"].as_str()) {
+        let _ = st.ovn.sync_router_interface_remove(&id, pid, nid).await;
+        st.metrics.inc_ovn();
+    }
     Ok((StatusCode::OK, standard_headers(), Json(res)))
 }
 
@@ -223,6 +356,9 @@ pub async fn add_extraroutes(
         .db()?
         .update_router(&id, None, None, None, Some(&routes), None)
         .await?;
+    let specs = routes_to_ovn_specs(&r.routes);
+    let _ = st.ovn.sync_router_static_routes(&id, &specs).await;
+    st.metrics.inc_ovn();
     Ok((
         StatusCode::OK,
         standard_headers(),
@@ -253,6 +389,9 @@ pub async fn remove_extraroutes(
         .db()?
         .update_router(&id, None, None, None, Some(&routes), None)
         .await?;
+    let specs = routes_to_ovn_specs(&r.routes);
+    let _ = st.ovn.sync_router_static_routes(&id, &specs).await;
+    st.metrics.inc_ovn();
     Ok((
         StatusCode::OK,
         standard_headers(),
@@ -275,9 +414,12 @@ pub async fn add_external_gateways(
         .as_array()
         .and_then(|a| a.first());
     let r = if let Some(g) = gw {
-        st.db()?
+        let updated = st
+            .db()?
             .update_router(&id, None, None, None, None, Some(Some(g)))
-            .await?
+            .await?;
+        sync_router_gw_change(&st, &cur, &updated).await;
+        updated
     } else {
         cur
     };
@@ -303,9 +445,12 @@ pub async fn update_external_gateways(
         .as_array()
         .and_then(|a| a.first());
     let r = if let Some(g) = gw {
-        st.db()?
+        let updated = st
+            .db()?
             .update_router(&id, None, None, None, None, Some(Some(g)))
-            .await?
+            .await?;
+        sync_router_gw_change(&st, &cur, &updated).await;
+        updated
     } else {
         cur
     };
@@ -331,6 +476,7 @@ pub async fn remove_external_gateways(
         .db()?
         .update_router(&id, None, None, None, None, Some(None))
         .await?;
+    sync_router_gw_change(&st, &cur, &r).await;
     Ok((
         StatusCode::OK,
         standard_headers(),

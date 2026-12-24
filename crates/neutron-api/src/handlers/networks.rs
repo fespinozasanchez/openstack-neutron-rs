@@ -142,6 +142,12 @@ pub async fn update_network(
     let req = body
         .get("network")
         .ok_or_else(|| ApiError::bad_request("Missing 'network' body"))?;
+    let dns_domain = req
+        .get("dns_domain")
+        .map(|v| if v.is_null() { None } else { v.as_str() });
+    let qos_policy_id = req
+        .get("qos_policy_id")
+        .map(|v| if v.is_null() { None } else { v.as_str() });
     let n = st
         .db()?
         .update_network(
@@ -153,8 +159,15 @@ pub async fn update_network(
             req["router:external"].as_bool(),
             req["mtu"].as_i64().map(|v| v as i32),
             req["port_security_enabled"].as_bool(),
+            dns_domain,
+            qos_policy_id,
         )
         .await?;
+    let _ = st
+        .ovn
+        .sync_network_update(&n.id, &n.name, n.revision_number)
+        .await;
+    st.metrics.inc_ovn();
     Ok((
         StatusCode::OK,
         standard_headers(),
