@@ -351,14 +351,28 @@ impl NeutronStore {
                 }
             }
         }
-        let _ = sqlx::query::<MySql>("DELETE FROM ports WHERE network_id = ?")
-            .bind(id)
-            .execute(&self.pool)
-            .await;
-        let _ = sqlx::query::<MySql>("DELETE FROM subnets WHERE network_id = ?")
-            .bind(id)
-            .execute(&self.pool)
-            .await;
+        // Properly cascade-delete remaining DHCP/distributed ports and subnets
+        // using their own repository methods so child FK rows and standard_attrs
+        // are cleaned up 1:1 with Python Neutron.
+        let orphan_port_ids: Vec<String> =
+            sqlx::query_scalar("SELECT id FROM ports WHERE network_id = ?")
+                .bind(id)
+                .fetch_all(&self.pool)
+                .await
+                .unwrap_or_default();
+        for pid in orphan_port_ids {
+            let _ = self.disassociate_floatingips_by_port(&pid).await;
+            let _ = self.delete_port(&pid).await;
+        }
+        let subnet_ids: Vec<String> =
+            sqlx::query_scalar("SELECT id FROM subnets WHERE network_id = ?")
+                .bind(id)
+                .fetch_all(&self.pool)
+                .await
+                .unwrap_or_default();
+        for sid in subnet_ids {
+            let _ = self.delete_subnet(&sid).await;
+        }
         let _ = sqlx::query::<MySql>("DELETE FROM networksegments WHERE network_id = ?")
             .bind(id)
             .execute(&self.pool)

@@ -156,7 +156,8 @@ impl NeutronStore {
         if in_use > 0 {
             return Err(DbError::Conflict(format!("Security group {id} in use")));
         }
-        let _ = sqlx::query::<MySql>("DELETE FROM securitygrouprules WHERE security_group_id = ?")
+        let _ = sqlx::query::<MySql>("DELETE FROM securitygrouprules WHERE security_group_id = ? OR remote_group_id = ?")
+            .bind(id)
             .bind(id)
             .execute(&self.pool)
             .await;

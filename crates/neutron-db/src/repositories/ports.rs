@@ -505,6 +505,18 @@ impl NeutronStore {
 
     pub async fn delete_port(&self, id: &str) -> Result<PortRecord, DbError> {
         let cur = self.get_port(id).await?;
+        let _ = sqlx::query::<MySql>("DELETE FROM portforwardings WHERE internal_neutron_port_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await;
+        let _ = sqlx::query::<MySql>("DELETE FROM local_ip_associations WHERE fixed_port_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await;
+        let _ = sqlx::query::<MySql>("DELETE FROM ndp_proxies WHERE port_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await;
         let _ = sqlx::query::<MySql>("DELETE FROM ipallocations WHERE port_id = ?")
             .bind(id)
             .execute(&self.pool)
