@@ -276,6 +276,12 @@ pub async fn delete_port(
     if !auth.is_admin && Some(existing.project_id.as_str()) != auth.identity.project_id.as_deref() {
         return Err(ApiError::forbidden("Not allowed to delete port"));
     }
+    // Match Python Neutron L3 plugin: disassociate any floating IPs referencing this port
+    // (DB + OVN NAT rule) before deleting the port row.
+    let disassociated_fips = st.db()?.disassociate_floatingips_by_port(&id).await?;
+    for (router_id, fip_addr) in disassociated_fips {
+        let _ = st.ovn.sync_floatingip_disassociate(&router_id, &fip_addr).await;
+    }
     let deleted = st.db()?.delete_port(&id).await?;
     let _ = st.ovn.sync_port_delete(&deleted.id, &deleted.network_id).await;
     st.metrics.inc_ovn();

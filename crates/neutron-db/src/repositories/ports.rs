@@ -471,6 +471,38 @@ impl NeutronStore {
         self.get_port(id).await
     }
 
+    /// Disassociate any floating IPs referencing `fixed_port_id` (matching Python
+    /// Neutron L3 plugin `disassociate_floatingips` called during `delete_port`).
+    /// Returns `(router_id, floating_ip_address)` pairs for OVN NAT cleanup.
+    pub async fn disassociate_floatingips_by_port(
+        &self,
+        port_id: &str,
+    ) -> Result<Vec<(String, String)>, DbError> {
+        let rows = sqlx::query(
+            "SELECT id, router_id, floating_ip_address FROM floatingips WHERE fixed_port_id = ?",
+        )
+        .bind(port_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let fip_id: String = r.try_get("id")?;
+            let router_id: Option<String> = r.try_get("router_id")?;
+            let fip_addr: String = r.try_get("floating_ip_address")?;
+            sqlx::query::<MySql>(
+                "UPDATE floatingips SET fixed_port_id = NULL, fixed_ip_address = NULL, \
+                 router_id = NULL, status = 'DOWN' WHERE id = ?",
+            )
+            .bind(&fip_id)
+            .execute(&self.pool)
+            .await?;
+            if let Some(rid) = router_id {
+                out.push((rid, fip_addr));
+            }
+        }
+        Ok(out)
+    }
+
     pub async fn delete_port(&self, id: &str) -> Result<PortRecord, DbError> {
         let cur = self.get_port(id).await?;
         let _ = sqlx::query::<MySql>("DELETE FROM ipallocations WHERE port_id = ?")
