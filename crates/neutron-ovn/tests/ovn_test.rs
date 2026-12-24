@@ -110,3 +110,38 @@ fn match_dhcp_options_uuids_separates_v4_and_v6() {
         Some(json!(["uuid", "11111111-1111-1111-1111-111111111111"]))
     );
 }
+
+#[tokio::test]
+async fn noop_backend_accepts_subnet_dhcp_and_fip_specs() {
+    let backend = NoopOvnBackend;
+    backend
+        .sync_subnet_dhcp(&neutron_ovn::OvnSubnetDhcpSpec {
+            subnet_id: "sub-1".to_string(),
+            network_id: "net-1".to_string(),
+            cidr: "198.51.100.0/24".to_string(),
+            ip_version: 4,
+            gateway_ip: Some("198.51.100.1".to_string()),
+            enable_dhcp: true,
+            dns_nameservers: vec!["198.51.100.2".to_string()],
+            host_routes: vec![],
+            mtu: Some(1500),
+            revision_number: 1,
+            port_ids: vec!["port-1".to_string()],
+        })
+        .await
+        .unwrap();
+    backend.sync_subnet_dhcp_delete("sub-1").await.unwrap();
+    backend
+        .sync_floatingip_associate(&neutron_ovn::OvnFloatingIpSpec {
+            fip_id: "fip-1".to_string(),
+            router_id: "rtr-1".to_string(),
+            network_id: "ext-1".to_string(),
+            floating_ip: "203.0.113.10".to_string(),
+            fixed_ip: "198.51.100.10".to_string(),
+            port_id: "port-1".to_string(),
+            external_mac: Some("fa:16:3e:aa:bb:cc".to_string()),
+            revision_number: 1,
+        })
+        .await
+        .unwrap();
+}
