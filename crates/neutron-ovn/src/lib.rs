@@ -59,6 +59,21 @@ pub struct OvnSgRuleSpec {
     pub remote_ip_prefix: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct OvnSubnetDhcpSpec {
+    pub subnet_id: String,
+    pub network_id: String,
+    pub cidr: String,
+    pub ip_version: i32,
+    pub gateway_ip: Option<String>,
+    pub enable_dhcp: bool,
+    pub dns_nameservers: Vec<String>,
+    pub host_routes: Vec<(String, String)>,
+    pub mtu: Option<i32>,
+    pub revision_number: i64,
+    pub port_ids: Vec<String>,
+}
+
 /// Strategy trait for OVN NB/SB synchronization so unit tests can use `NoopOvnBackend`.
 #[async_trait]
 pub trait OvnBackend: Send + Sync {
@@ -99,6 +114,8 @@ pub trait OvnBackend: Send + Sync {
         addresses: &[String],
     ) -> Result<(), OvnError>;
     async fn sync_address_group_delete(&self, group_id: &str) -> Result<(), OvnError>;
+    async fn sync_subnet_dhcp(&self, spec: &OvnSubnetDhcpSpec) -> Result<(), OvnError>;
+    async fn sync_subnet_dhcp_delete(&self, subnet_id: &str) -> Result<(), OvnError>;
     async fn list_sb_agents(&self) -> Result<Vec<OvnAgentInfo>, OvnError>;
     async fn list_sb_port_up_map(&self) -> Result<HashMap<String, bool>, OvnError>;
 }
@@ -174,6 +191,12 @@ impl OvnBackend for NoopOvnBackend {
         Ok(())
     }
     async fn sync_address_group_delete(&self, _group_id: &str) -> Result<(), OvnError> {
+        Ok(())
+    }
+    async fn sync_subnet_dhcp(&self, _spec: &OvnSubnetDhcpSpec) -> Result<(), OvnError> {
+        Ok(())
+    }
+    async fn sync_subnet_dhcp_delete(&self, _subnet_id: &str) -> Result<(), OvnError> {
         Ok(())
     }
     async fn list_sb_agents(&self) -> Result<Vec<OvnAgentInfo>, OvnError> {
@@ -914,6 +937,207 @@ impl OvnBackend for LiveOvnClient {
                 })],
             )
             .await;
+        Ok(())
+    }
+
+    async fn sync_subnet_dhcp(&self, spec: &OvnSubnetDhcpSpec) -> Result<(), OvnError> {
+        if !self.nb.is_configured() {
+            return Ok(());
+        }
+        let dhcp_col = if spec.ip_version == 6 {
+            "dhcpv6_options"
+        } else {
+            "dhcpv4_options"
+        };
+
+        let existing_rows = self
+            .nb
+            .select(
+                OVN_NB_DB,
+                "DHCP_Options",
+                vec![],
+                Some(vec!["_uuid", "cidr", "options", "external_ids"]),
+            )
+            .await
+            .unwrap_or_default();
+
+        let existing = existing_rows.iter().find(|r| {
+            r.get("external_ids")
+                .and_then(|m| ovsdb_map_get(m, "subnet_id"))
+                == Some(spec.subnet_id.as_str())
+        });
+
+        if !spec.enable_dhcp {
+            let mut ops = Vec::new();
+            for pid in &spec.port_ids {
+                ops.push(json!({
+                    "op": "update",
+                    "table": "Logical_Switch_Port",
+                    "where": [["name", "==", pid]],
+                    "row": { dhcp_col: ovsdb_set(vec![]) }
+                }));
+            }
+            if let Some(row) = existing
+                && let Some(uuid_val) = row.get("_uuid")
+            {
+                ops.push(json!({
+                    "op": "delete",
+                    "table": "DHCP_Options",
+                    "where": [["_uuid", "==", uuid_val.clone()]]
+                }));
+            }
+            if !ops.is_empty() {
+                let _ = self.nb.transact(OVN_NB_DB, ops).await;
+            }
+            return Ok(());
+        }
+
+        // Preserve existing server_mac if updating; otherwise derive deterministic fa:16:3e:XX:XX:XX
+        let existing_mac = existing
+            .and_then(|r| r.get("options"))
+            .and_then(|m| ovsdb_map_get(m, "server_mac"))
+            .map(String::from);
+        let server_mac = existing_mac.unwrap_or_else(|| {
+            let bytes = spec.subnet_id.as_bytes();
+            let b0 = bytes.first().copied().unwrap_or(0x01);
+            let b1 = bytes.get(1).copied().unwrap_or(0x02);
+            let b2 = bytes.get(2).copied().unwrap_or(0x03);
+            format!("fa:16:3e:{b0:02x}:{b1:02x}:{b2:02x}")
+        });
+
+        let mut opts: Vec<(String, String)> = vec![("server_mac".to_string(), server_mac)];
+        if spec.ip_version != 6 {
+            opts.push(("lease_time".to_string(), "43200".to_string()));
+            if let Some(mtu) = spec.mtu {
+                opts.push(("mtu".to_string(), mtu.to_string()));
+            }
+            let gw = spec
+                .gateway_ip
+                .as_deref()
+                .filter(|g| !g.trim().is_empty());
+            if let Some(gw_ip) = gw {
+                opts.push(("router".to_string(), gw_ip.to_string()));
+                opts.push(("server_id".to_string(), gw_ip.to_string()));
+            } else if let Some(base) = spec.cidr.split('/').next() {
+                let mut parts: Vec<&str> = base.split('.').collect();
+                if parts.len() == 4 {
+                    parts[3] = "1";
+                    opts.push(("server_id".to_string(), parts.join(".")));
+                }
+            }
+            if !spec.dns_nameservers.is_empty() {
+                opts.push((
+                    "dns_server".to_string(),
+                    format!("{{{}}}", spec.dns_nameservers.join(",")),
+                ));
+            }
+            let mut routes: Vec<String> = spec
+                .host_routes
+                .iter()
+                .map(|(dst, nh)| format!("{dst},{nh}"))
+                .collect();
+            if let Some(gw_ip) = gw
+                && !spec.host_routes.iter().any(|(d, _)| d == "0.0.0.0/0")
+            {
+                routes.push(format!("0.0.0.0/0,{gw_ip}"));
+            }
+            if !routes.is_empty() {
+                opts.push((
+                    "classless_static_route".to_string(),
+                    format!("{{{}}}", routes.join(", ")),
+                ));
+            }
+        }
+
+        let ext_ids: Vec<(String, String)> = vec![
+            ("subnet_id".to_string(), spec.subnet_id.clone()),
+            ("neutron:network_id".to_string(), spec.network_id.clone()),
+            (
+                "neutron:revision_number".to_string(),
+                spec.revision_number.to_string(),
+            ),
+        ];
+
+        let opts_ref: Vec<(&str, &str)> = opts.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let ext_ids_ref: Vec<(&str, &str)> = ext_ids.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+
+        let mut ops = Vec::new();
+        let dhcp_ref = if let Some(row) = existing
+            && let Some(uuid_val) = row.get("_uuid")
+        {
+            ops.push(json!({
+                "op": "update",
+                "table": "DHCP_Options",
+                "where": [["_uuid", "==", uuid_val.clone()]],
+                "row": {
+                    "cidr": spec.cidr,
+                    "options": ovsdb_map(&opts_ref),
+                    "external_ids": ovsdb_map(&ext_ids_ref)
+                }
+            }));
+            uuid_val.clone()
+        } else {
+            ops.push(json!({
+                "op": "insert",
+                "table": "DHCP_Options",
+                "uuid-name": "dhcp_new",
+                "row": {
+                    "cidr": spec.cidr,
+                    "options": ovsdb_map(&opts_ref),
+                    "external_ids": ovsdb_map(&ext_ids_ref)
+                }
+            }));
+            json!(["named-uuid", "dhcp_new"])
+        };
+
+        for pid in &spec.port_ids {
+            ops.push(json!({
+                "op": "update",
+                "table": "Logical_Switch_Port",
+                "where": [["name", "==", pid]],
+                "row": { dhcp_col: ovsdb_set(vec![dhcp_ref.clone()]) }
+            }));
+        }
+
+        if let Err(e) = self.nb.transact(OVN_NB_DB, ops).await {
+            warn!("OVN sync_subnet_dhcp failed for {}: {e}", spec.subnet_id);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    async fn sync_subnet_dhcp_delete(&self, subnet_id: &str) -> Result<(), OvnError> {
+        if !self.nb.is_configured() {
+            return Ok(());
+        }
+        let existing_rows = self
+            .nb
+            .select(
+                OVN_NB_DB,
+                "DHCP_Options",
+                vec![],
+                Some(vec!["_uuid", "external_ids"]),
+            )
+            .await
+            .unwrap_or_default();
+        if let Some(row) = existing_rows.iter().find(|r| {
+            r.get("external_ids")
+                .and_then(|m| ovsdb_map_get(m, "subnet_id"))
+                == Some(subnet_id)
+        }) && let Some(uuid_val) = row.get("_uuid")
+        {
+            let _ = self
+                .nb
+                .transact(
+                    OVN_NB_DB,
+                    vec![json!({
+                        "op": "delete",
+                        "table": "DHCP_Options",
+                        "where": [["_uuid", "==", uuid_val.clone()]]
+                    })],
+                )
+                .await;
+        }
         Ok(())
     }
 

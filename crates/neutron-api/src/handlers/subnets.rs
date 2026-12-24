@@ -10,9 +10,57 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
 };
-use neutron_db::{AllocationPool, HostRoute};
+use neutron_db::{AllocationPool, HostRoute, SubnetRecord};
+use neutron_ovn::OvnSubnetDhcpSpec;
 use neutron_policy::PolicyTarget;
 use serde_json::{Value, json};
+
+async fn sync_subnet_dhcp_to_ovn(st: &SharedState, s: &SubnetRecord) {
+    let Ok(db) = st.db() else { return };
+    let mtu = match db.get_network(&s.network_id).await {
+        Ok(net) => {
+            if net.mtu > 0 {
+                Some(net.mtu)
+            } else {
+                match net.segments.first().map(|seg| seg.network_type.as_str()) {
+                    Some("vlan") | Some("flat") => Some(1500),
+                    _ => Some(1442),
+                }
+            }
+        }
+        Err(_) => Some(1442),
+    };
+    let port_ids: Vec<String> = db
+        .list_ports()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| {
+            p.network_id == s.network_id
+                && p.fixed_ips.iter().any(|ip| ip.subnet_id == s.id)
+                && !p.device_owner.starts_with("network:")
+        })
+        .map(|p| p.id)
+        .collect();
+    let spec = OvnSubnetDhcpSpec {
+        subnet_id: s.id.clone(),
+        network_id: s.network_id.clone(),
+        cidr: s.cidr.clone(),
+        ip_version: s.ip_version,
+        gateway_ip: s.gateway_ip.clone(),
+        enable_dhcp: s.enable_dhcp,
+        dns_nameservers: s.dns_nameservers.clone(),
+        host_routes: s
+            .host_routes
+            .iter()
+            .map(|r| (r.destination.clone(), r.nexthop.clone()))
+            .collect(),
+        mtu,
+        revision_number: s.revision_number,
+        port_ids,
+    };
+    let _ = st.ovn.sync_subnet_dhcp(&spec).await;
+}
 
 pub async fn list_subnets(
     State(st): State<SharedState>,
@@ -137,6 +185,9 @@ pub async fn create_subnet(
             req["subnetpool_id"].as_str(),
         )
         .await?;
+    if s.enable_dhcp {
+        sync_subnet_dhcp_to_ovn(&st, &s).await;
+    }
     Ok((
         StatusCode::CREATED,
         standard_headers(),
@@ -184,6 +235,7 @@ pub async fn update_subnet(
             routes.as_deref(),
         )
         .await?;
+    sync_subnet_dhcp_to_ovn(&st, &s).await;
     Ok((
         StatusCode::OK,
         standard_headers(),
@@ -202,6 +254,7 @@ pub async fn delete_subnet(
         return Err(ApiError::forbidden("Not allowed to delete subnet"));
     }
     st.db()?.delete_subnet(&id).await?;
+    let _ = st.ovn.sync_subnet_dhcp_delete(&id).await;
     Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
 
