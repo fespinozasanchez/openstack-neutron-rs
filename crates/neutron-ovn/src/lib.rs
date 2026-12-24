@@ -60,6 +60,18 @@ pub struct OvnSgRuleSpec {
 }
 
 #[derive(Debug, Clone)]
+pub struct OvnFloatingIpSpec {
+    pub fip_id: String,
+    pub router_id: String,
+    pub network_id: String,
+    pub floating_ip: String,
+    pub fixed_ip: String,
+    pub port_id: String,
+    pub external_mac: Option<String>,
+    pub revision_number: i64,
+}
+
+#[derive(Debug, Clone)]
 pub struct OvnSubnetDhcpSpec {
     pub subnet_id: String,
     pub network_id: String,
@@ -96,13 +108,7 @@ pub trait OvnBackend: Send + Sync {
     async fn sync_sg_rule_delete(&self, rule_id: &str, sg_id: &str) -> Result<(), OvnError>;
     async fn sync_router_create(&self, router_id: &str, name: &str) -> Result<(), OvnError>;
     async fn sync_router_delete(&self, router_id: &str) -> Result<(), OvnError>;
-    async fn sync_floatingip_associate(
-        &self,
-        router_id: &str,
-        floating_ip: &str,
-        fixed_ip: &str,
-        port_id: &str,
-    ) -> Result<(), OvnError>;
+    async fn sync_floatingip_associate(&self, spec: &OvnFloatingIpSpec) -> Result<(), OvnError>;
     async fn sync_floatingip_disassociate(
         &self,
         router_id: &str,
@@ -167,13 +173,7 @@ impl OvnBackend for NoopOvnBackend {
     async fn sync_router_delete(&self, _router_id: &str) -> Result<(), OvnError> {
         Ok(())
     }
-    async fn sync_floatingip_associate(
-        &self,
-        _router_id: &str,
-        _floating_ip: &str,
-        _fixed_ip: &str,
-        _port_id: &str,
-    ) -> Result<(), OvnError> {
+    async fn sync_floatingip_associate(&self, _spec: &OvnFloatingIpSpec) -> Result<(), OvnError> {
         Ok(())
     }
     async fn sync_floatingip_disassociate(
@@ -790,15 +790,34 @@ impl OvnBackend for LiveOvnClient {
         Ok(())
     }
 
-    async fn sync_floatingip_associate(
-        &self,
-        router_id: &str,
-        floating_ip: &str,
-        fixed_ip: &str,
-        port_id: &str,
-    ) -> Result<(), OvnError> {
+    async fn sync_floatingip_associate(&self, spec: &OvnFloatingIpSpec) -> Result<(), OvnError> {
         if !self.nb.is_configured() {
             return Ok(());
+        }
+        let lr_name = Self::ovn_lr_name(&spec.router_id);
+        let rev = spec.revision_number.to_string();
+        let mut ext_ids: Vec<(&str, &str)> = vec![
+            ("neutron:fip_id", &spec.fip_id),
+            ("neutron:fip_network_id", &spec.network_id),
+            ("neutron:fip_port_id", &spec.port_id),
+            ("neutron:revision_number", &rev),
+            ("neutron:router_name", &lr_name),
+        ];
+        if let Some(mac) = spec.external_mac.as_deref() {
+            ext_ids.push(("neutron:fip_external_mac", mac));
+        }
+        let mut row = json!({
+            "type": "dnat_and_snat",
+            "external_ip": spec.floating_ip,
+            "logical_ip": spec.fixed_ip,
+            "logical_port": spec.port_id,
+            "options": ovsdb_map(&[("stateless", "false")]),
+            "external_ids": ovsdb_map(&ext_ids)
+        });
+        if let Some(mac) = spec.external_mac.as_deref()
+            && let Some(obj) = row.as_object_mut()
+        {
+            obj.insert("external_mac".to_string(), json!(mac));
         }
         let _ = self
             .nb
@@ -809,17 +828,12 @@ impl OvnBackend for LiveOvnClient {
                         "op": "insert",
                         "table": "NAT",
                         "uuid-name": "nat_fip",
-                        "row": {
-                            "type": "dnat_and_snat",
-                            "external_ip": floating_ip,
-                            "logical_ip": fixed_ip,
-                            "logical_port": port_id
-                        }
+                        "row": row
                     }),
                     json!({
                         "op": "mutate",
                         "table": "Logical_Router",
-                        "where": [["name", "==", Self::ovn_lr_name(router_id)]],
+                        "where": [["name", "==", lr_name]],
                         "mutations": [["nat", "insert", ["named-uuid", "nat_fip"]]]
                     }),
                 ],

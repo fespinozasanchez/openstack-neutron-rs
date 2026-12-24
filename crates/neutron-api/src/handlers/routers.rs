@@ -11,8 +11,19 @@ use axum::{
     response::IntoResponse,
 };
 use neutron_db::HostRoute;
+use neutron_ovn::OvnFloatingIpSpec;
 use neutron_policy::PolicyTarget;
 use serde_json::{Value, json};
+
+async fn lookup_fip_external_mac(st: &SharedState, fip_id: &str) -> Option<String> {
+    let db = st.db().ok()?;
+    let ports = db.list_ports().await.ok()?;
+    ports
+        .into_iter()
+        .find(|p| p.device_id == fip_id && p.device_owner == "network:floatingip")
+        .map(|p| p.mac_address)
+        .filter(|m| !m.is_empty())
+}
 
 pub async fn list_routers(
     State(st): State<SharedState>,
@@ -398,9 +409,19 @@ pub async fn create_floatingip(
         )
         .await?;
     if let (Some(rid), Some(fip_target), Some(port_id)) = (&f.router_id, &f.fixed_ip_address, &f.fixed_port_id) {
+        let external_mac = lookup_fip_external_mac(&st, &f.id).await;
         let _ = st
             .ovn
-            .sync_floatingip_associate(rid, &f.floating_ip_address, fip_target, port_id)
+            .sync_floatingip_associate(&OvnFloatingIpSpec {
+                fip_id: f.id.clone(),
+                router_id: rid.clone(),
+                network_id: f.floating_network_id.clone(),
+                floating_ip: f.floating_ip_address.clone(),
+                fixed_ip: fip_target.clone(),
+                port_id: port_id.clone(),
+                external_mac,
+                revision_number: f.revision_number,
+            })
             .await;
         st.metrics.inc_ovn();
     }
@@ -441,9 +462,19 @@ pub async fn update_floatingip(
         let _ = st.ovn.sync_floatingip_disassociate(old_rid, &prev.floating_ip_address).await;
     }
     if let (Some(rid), Some(fip_target), Some(port_id)) = (&f.router_id, &f.fixed_ip_address, &f.fixed_port_id) {
+        let external_mac = lookup_fip_external_mac(&st, &f.id).await;
         let _ = st
             .ovn
-            .sync_floatingip_associate(rid, &f.floating_ip_address, fip_target, port_id)
+            .sync_floatingip_associate(&OvnFloatingIpSpec {
+                fip_id: f.id.clone(),
+                router_id: rid.clone(),
+                network_id: f.floating_network_id.clone(),
+                floating_ip: f.floating_ip_address.clone(),
+                fixed_ip: fip_target.clone(),
+                port_id: port_id.clone(),
+                external_mac,
+                revision_number: f.revision_number,
+            })
             .await;
     }
     st.metrics.inc_ovn();
