@@ -342,12 +342,12 @@ impl NeutronStore {
         for seg in &cur.segments {
             if seg.network_type == "geneve" {
                 if let Some(vni) = seg.segmentation_id {
-                    let _ = sqlx::query::<MySql>(
+                    sqlx::query::<MySql>(
                         "UPDATE ml2_geneve_allocations SET allocated = 0 WHERE geneve_vni = ?",
                     )
                     .bind(vni)
                     .execute(&self.pool)
-                    .await;
+                    .await?;
                 }
             }
         }
@@ -358,41 +358,56 @@ impl NeutronStore {
             sqlx::query_scalar("SELECT id FROM ports WHERE network_id = ?")
                 .bind(id)
                 .fetch_all(&self.pool)
-                .await
-                .unwrap_or_default();
+                .await?;
         for pid in orphan_port_ids {
-            let _ = self.disassociate_floatingips_by_port(&pid).await;
-            let _ = self.delete_port(&pid).await;
+            self.disassociate_floatingips_by_port(&pid).await?;
+            self.delete_port(&pid).await?;
         }
         let subnet_ids: Vec<String> =
             sqlx::query_scalar("SELECT id FROM subnets WHERE network_id = ?")
                 .bind(id)
                 .fetch_all(&self.pool)
-                .await
-                .unwrap_or_default();
+                .await?;
         for sid in subnet_ids {
-            let _ = self.delete_subnet(&sid).await;
+            self.delete_subnet(&sid).await?;
         }
-        let _ = sqlx::query::<MySql>("DELETE FROM networksegments WHERE network_id = ?")
-            .bind(id)
-            .execute(&self.pool)
-            .await;
-        let _ = sqlx::query::<MySql>("DELETE FROM externalnetworks WHERE network_id = ?")
-            .bind(id)
-            .execute(&self.pool)
-            .await;
-        let _ = sqlx::query::<MySql>("DELETE FROM networksecuritybindings WHERE network_id = ?")
-            .bind(id)
-            .execute(&self.pool)
-            .await;
-        let _ = sqlx::query::<MySql>("DELETE FROM networkrbacs WHERE object_id = ?")
-            .bind(id)
-            .execute(&self.pool)
-            .await;
-        sqlx::query::<MySql>("DELETE FROM networks WHERE id = ?")
+        sqlx::query::<MySql>("DELETE FROM networkdnsdomains WHERE network_id = ?")
             .bind(id)
             .execute(&self.pool)
             .await?;
+        sqlx::query::<MySql>("DELETE FROM qos_network_policy_bindings WHERE network_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query::<MySql>("DELETE FROM networkdhcpagentbindings WHERE network_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query::<MySql>("DELETE FROM bgp_speaker_network_bindings WHERE network_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query::<MySql>("DELETE FROM networksegments WHERE network_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query::<MySql>("DELETE FROM externalnetworks WHERE network_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query::<MySql>("DELETE FROM networksecuritybindings WHERE network_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query::<MySql>("DELETE FROM networkrbacs WHERE object_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query::<MySql>("DELETE FROM networks WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_conflict)?;
         self.delete_standard_attr(cur.standard_attr_id).await?;
         Ok(())
     }

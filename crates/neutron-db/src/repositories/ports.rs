@@ -504,43 +504,95 @@ impl NeutronStore {
     }
 
     pub async fn delete_port(&self, id: &str) -> Result<PortRecord, DbError> {
+        self.delete_port_internal(id, false).await
+    }
+
+    pub(crate) async fn delete_port_internal(
+        &self,
+        id: &str,
+        allow_routerport: bool,
+    ) -> Result<PortRecord, DbError> {
         let cur = self.get_port(id).await?;
-        let _ = sqlx::query::<MySql>("DELETE FROM portforwardings WHERE internal_neutron_port_id = ?")
+        let trunk_cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM trunks WHERE port_id = ?")
             .bind(id)
-            .execute(&self.pool)
-            .await;
-        let _ = sqlx::query::<MySql>("DELETE FROM local_ip_associations WHERE fixed_port_id = ?")
+            .fetch_one(&self.pool)
+            .await?;
+        if trunk_cnt > 0 {
+            return Err(DbError::Conflict(format!(
+                "Port {id} is currently a parent port for a trunk"
+            )));
+        }
+        let subport_cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM subports WHERE port_id = ?")
             .bind(id)
-            .execute(&self.pool)
-            .await;
-        let _ = sqlx::query::<MySql>("DELETE FROM ndp_proxies WHERE port_id = ?")
-            .bind(id)
-            .execute(&self.pool)
-            .await;
-        let _ = sqlx::query::<MySql>("DELETE FROM ipallocations WHERE port_id = ?")
-            .bind(id)
-            .execute(&self.pool)
-            .await;
-        let _ = sqlx::query::<MySql>("DELETE FROM ml2_port_bindings WHERE port_id = ?")
-            .bind(id)
-            .execute(&self.pool)
-            .await;
-        let _ = sqlx::query::<MySql>("DELETE FROM securitygroupportbindings WHERE port_id = ?")
-            .bind(id)
-            .execute(&self.pool)
-            .await;
-        let _ = sqlx::query::<MySql>("DELETE FROM allowedaddresspairs WHERE port_id = ?")
-            .bind(id)
-            .execute(&self.pool)
-            .await;
-        let _ = sqlx::query::<MySql>("DELETE FROM portsecuritybindings WHERE port_id = ?")
-            .bind(id)
-            .execute(&self.pool)
-            .await;
-        sqlx::query::<MySql>("DELETE FROM ports WHERE id = ?")
+            .fetch_one(&self.pool)
+            .await?;
+        if subport_cnt > 0 {
+            return Err(DbError::Conflict(format!(
+                "Port {id} is currently a subport for a trunk"
+            )));
+        }
+        if !allow_routerport {
+            let rp_cnt: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM routerports WHERE port_id = ?")
+                    .bind(id)
+                    .fetch_one(&self.pool)
+                    .await?;
+            if rp_cnt > 0 {
+                return Err(DbError::Conflict(format!(
+                    "Port {id} has device owner {owner} and is attached to a router",
+                    owner = cur.device_owner
+                )));
+            }
+        }
+        sqlx::query::<MySql>("DELETE FROM portforwardings WHERE internal_neutron_port_id = ?")
             .bind(id)
             .execute(&self.pool)
             .await?;
+        sqlx::query::<MySql>("DELETE FROM local_ip_associations WHERE fixed_port_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query::<MySql>("DELETE FROM ndp_proxies WHERE port_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query::<MySql>("DELETE FROM extradhcpopts WHERE port_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query::<MySql>("DELETE FROM portdnses WHERE port_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query::<MySql>("DELETE FROM qos_port_policy_bindings WHERE port_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query::<MySql>("DELETE FROM ipallocations WHERE port_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query::<MySql>("DELETE FROM ml2_port_bindings WHERE port_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query::<MySql>("DELETE FROM securitygroupportbindings WHERE port_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query::<MySql>("DELETE FROM allowedaddresspairs WHERE port_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query::<MySql>("DELETE FROM portsecuritybindings WHERE port_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query::<MySql>("DELETE FROM ports WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_conflict)?;
         self.delete_standard_attr(cur.standard_attr_id).await?;
         Ok(cur)
     }

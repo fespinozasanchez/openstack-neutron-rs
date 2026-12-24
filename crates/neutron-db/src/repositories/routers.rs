@@ -199,20 +199,25 @@ impl NeutronStore {
     ) -> Result<RouterRecord, DbError> {
         let cur = self.get_router(id).await?;
         let mut new_gw_port_id = cur.gw_port_id.clone();
-        let mut enable_snat = true;
+        let cur_enable_snat: Option<i8> =
+            sqlx::query_scalar("SELECT enable_snat FROM routers WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?;
+        let mut enable_snat = cur_enable_snat.unwrap_or(1) != 0;
 
         if let Some(gw_opt) = external_gateway_info {
             if let Some(old_gpid) = cur.gw_port_id.as_deref() {
-                let _ = sqlx::query::<MySql>("DELETE FROM routerports WHERE router_id = ? AND port_id = ?")
+                sqlx::query::<MySql>("DELETE FROM routerports WHERE router_id = ? AND port_id = ?")
                     .bind(id)
                     .bind(old_gpid)
                     .execute(&self.pool)
-                    .await;
-                let _ = sqlx::query::<MySql>("UPDATE routers SET gw_port_id = NULL WHERE id = ?")
+                    .await?;
+                sqlx::query::<MySql>("UPDATE routers SET gw_port_id = NULL WHERE id = ?")
                     .bind(id)
                     .execute(&self.pool)
-                    .await;
-                let _ = self.delete_port(old_gpid).await;
+                    .await?;
+                self.delete_port_internal(old_gpid, true).await?;
                 new_gw_port_id = None;
             }
             if let Some(gw) = gw_opt {
@@ -399,29 +404,62 @@ impl NeutronStore {
         if if_cnt > 0 {
             return Err(DbError::Conflict(format!("Router {id} still has interfaces")));
         }
-        if let Some(gpid) = &cur.gw_port_id {
-            let _ = sqlx::query::<MySql>("DELETE FROM routerports WHERE router_id = ?")
+        let fip_cnt: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM floatingips WHERE router_id = ?")
                 .bind(id)
-                .execute(&self.pool)
-                .await;
-            let _ = sqlx::query::<MySql>("UPDATE routers SET gw_port_id = NULL WHERE id = ?")
-                .bind(id)
-                .execute(&self.pool)
-                .await;
-            let _ = self.delete_port(gpid).await;
+                .fetch_one(&self.pool)
+                .await?;
+        if fip_cnt > 0 {
+            return Err(DbError::Conflict(format!(
+                "Router {id} still has floating IPs associated"
+            )));
         }
-        let _ = sqlx::query::<MySql>("DELETE FROM routerroutes WHERE router_id = ?")
-            .bind(id)
-            .execute(&self.pool)
-            .await;
-        let _ = sqlx::query::<MySql>("DELETE FROM router_extra_attributes WHERE router_id = ?")
-            .bind(id)
-            .execute(&self.pool)
-            .await;
-        sqlx::query::<MySql>("DELETE FROM routers WHERE id = ?")
+        let vpn_cnt: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM vpnservices WHERE router_id = ?")
+                .bind(id)
+                .fetch_one(&self.pool)
+                .await?;
+        if vpn_cnt > 0 {
+            return Err(DbError::Conflict(format!(
+                "Router {id} still has VPN services associated"
+            )));
+        }
+        if let Some(gpid) = &cur.gw_port_id {
+            sqlx::query::<MySql>("DELETE FROM routerports WHERE router_id = ?")
+                .bind(id)
+                .execute(&self.pool)
+                .await?;
+            sqlx::query::<MySql>("UPDATE routers SET gw_port_id = NULL WHERE id = ?")
+                .bind(id)
+                .execute(&self.pool)
+                .await?;
+            self.delete_port_internal(gpid, true).await?;
+        }
+        sqlx::query::<MySql>("DELETE FROM routerl3agentbindings WHERE router_id = ?")
             .bind(id)
             .execute(&self.pool)
             .await?;
+        sqlx::query::<MySql>("DELETE FROM conntrack_helpers WHERE router_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query::<MySql>("DELETE FROM ndp_proxies WHERE router_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query::<MySql>("DELETE FROM routerroutes WHERE router_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query::<MySql>("DELETE FROM router_extra_attributes WHERE router_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query::<MySql>("DELETE FROM routers WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_conflict)?;
         self.delete_standard_attr(cur.standard_attr_id).await?;
         Ok(())
     }

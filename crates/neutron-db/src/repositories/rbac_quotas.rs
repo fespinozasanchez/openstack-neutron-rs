@@ -514,14 +514,24 @@ impl NeutronStore {
     }
 
     pub async fn delete_flavor(&self, id: &str) -> Result<(), DbError> {
-        let _ = sqlx::query::<MySql>("DELETE FROM flavorserviceprofilebindings WHERE flavor_id = ?")
+        let in_use: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM routers WHERE flavor_id = ?")
             .bind(id)
-            .execute(&self.pool)
-            .await;
-        let res = sqlx::query::<MySql>("DELETE FROM flavors WHERE id = ?")
+            .fetch_one(&self.pool)
+            .await?;
+        if in_use > 0 {
+            return Err(DbError::Conflict(format!(
+                "Flavor {id} is currently in use by one or more routers"
+            )));
+        }
+        sqlx::query::<MySql>("DELETE FROM flavorserviceprofilebindings WHERE flavor_id = ?")
             .bind(id)
             .execute(&self.pool)
             .await?;
+        let res = sqlx::query::<MySql>("DELETE FROM flavors WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_conflict)?;
         if res.rows_affected() == 0 {
             return Err(DbError::NotFound(format!("Flavor {id}")));
         }

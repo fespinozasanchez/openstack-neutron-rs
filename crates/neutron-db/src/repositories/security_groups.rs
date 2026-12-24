@@ -145,8 +145,19 @@ impl NeutronStore {
         self.get_security_group(id).await
     }
 
-    pub async fn delete_security_group(&self, id: &str) -> Result<(), DbError> {
+    pub async fn delete_security_group(&self, id: &str) -> Result<Vec<(String, String)>, DbError> {
         let cur = self.get_security_group(id).await?;
+        let is_default: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM default_security_group WHERE security_group_id = ?",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await?;
+        if is_default > 0 {
+            return Err(DbError::Conflict(format!(
+                "Security group {id} is the default security group and cannot be deleted"
+            )));
+        }
         let in_use: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM securitygroupportbindings WHERE security_group_id = ?",
         )
@@ -156,21 +167,39 @@ impl NeutronStore {
         if in_use > 0 {
             return Err(DbError::Conflict(format!("Security group {id} in use")));
         }
-        let _ = sqlx::query::<MySql>("DELETE FROM securitygrouprules WHERE security_group_id = ? OR remote_group_id = ?")
-            .bind(id)
-            .bind(id)
-            .execute(&self.pool)
-            .await;
-        let _ = sqlx::query::<MySql>("DELETE FROM securitygrouprbacs WHERE object_id = ?")
-            .bind(id)
-            .execute(&self.pool)
-            .await;
-        sqlx::query::<MySql>("DELETE FROM securitygroups WHERE id = ?")
+        let remote_rows = sqlx::query(
+            "SELECT id, security_group_id FROM securitygrouprules
+             WHERE remote_group_id = ? AND security_group_id != ?",
+        )
+        .bind(id)
+        .bind(id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut deleted_remote_rules = Vec::with_capacity(remote_rows.len());
+        for r in remote_rows {
+            deleted_remote_rules.push((
+                r.try_get::<String, _>("id")?,
+                r.try_get::<String, _>("security_group_id")?,
+            ));
+        }
+        sqlx::query::<MySql>(
+            "DELETE FROM securitygrouprules WHERE security_group_id = ? OR remote_group_id = ?",
+        )
+        .bind(id)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        sqlx::query::<MySql>("DELETE FROM securitygrouprbacs WHERE object_id = ?")
             .bind(id)
             .execute(&self.pool)
             .await?;
+        sqlx::query::<MySql>("DELETE FROM securitygroups WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_conflict)?;
         self.delete_standard_attr(cur.standard_attr_id).await?;
-        Ok(())
+        Ok(deleted_remote_rules)
     }
 
     pub async fn list_security_group_rules(&self) -> Result<Vec<SecurityGroupRuleRecord>, DbError> {

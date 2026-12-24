@@ -236,6 +236,26 @@ impl NeutronStore {
             .into_iter()
             .find(|p| p.id == id)
             .ok_or_else(|| DbError::NotFound(format!("QosPolicy {id}")))?;
+        for (tbl, resource) in [
+            ("qos_network_policy_bindings", "network"),
+            ("qos_port_policy_bindings", "port"),
+            ("qos_fip_policy_bindings", "floatingip"),
+        ] {
+            let cnt: i64 =
+                sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {tbl} WHERE policy_id = ?"))
+                    .bind(id)
+                    .fetch_one(&self.pool)
+                    .await?;
+            if cnt > 0 {
+                return Err(DbError::Conflict(format!(
+                    "QoS policy {id} is used by one or more {resource}s"
+                )));
+            }
+        }
+        sqlx::query::<MySql>("DELETE FROM qos_policies_default WHERE qos_policy_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
         for tbl in [
             "qos_bandwidth_limit_rules",
             "qos_dscp_marking_rules",
@@ -243,19 +263,20 @@ impl NeutronStore {
             "qos_minimum_packet_rate_rules",
             "qos_packet_rate_limit_rules",
         ] {
-            let _ = sqlx::query::<MySql>(&format!("DELETE FROM {tbl} WHERE qos_policy_id = ?"))
+            sqlx::query::<MySql>(&format!("DELETE FROM {tbl} WHERE qos_policy_id = ?"))
                 .bind(id)
                 .execute(&self.pool)
-                .await;
+                .await?;
         }
-        let _ = sqlx::query::<MySql>("DELETE FROM qospolicyrbacs WHERE object_id = ?")
-            .bind(id)
-            .execute(&self.pool)
-            .await;
-        sqlx::query::<MySql>("DELETE FROM qos_policies WHERE id = ?")
+        sqlx::query::<MySql>("DELETE FROM qospolicyrbacs WHERE object_id = ?")
             .bind(id)
             .execute(&self.pool)
             .await?;
+        sqlx::query::<MySql>("DELETE FROM qos_policies WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_conflict)?;
         self.delete_standard_attr(cur.standard_attr_id).await?;
         Ok(())
     }

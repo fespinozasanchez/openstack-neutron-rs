@@ -102,10 +102,22 @@ impl NeutronStore {
     }
 
     pub async fn delete_vpnservice(&self, id: &str) -> Result<(), DbError> {
+        let in_use: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM ipsec_site_connections WHERE vpnservice_id = ?",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await?;
+        if in_use > 0 {
+            return Err(DbError::Conflict(format!(
+                "VPNService {id} is still in use by one or more IPSec site connections"
+            )));
+        }
         let res = sqlx::query::<MySql>("DELETE FROM vpnservices WHERE id = ?")
             .bind(id)
             .execute(&self.pool)
-            .await?;
+            .await
+            .map_err(map_conflict)?;
         if res.rows_affected() == 0 {
             return Err(DbError::NotFound(format!("VPNService {id}")));
         }
@@ -215,10 +227,22 @@ impl NeutronStore {
     }
 
     pub async fn delete_ikepolicy(&self, id: &str) -> Result<(), DbError> {
+        let in_use: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM ipsec_site_connections WHERE ikepolicy_id = ?",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await?;
+        if in_use > 0 {
+            return Err(DbError::Conflict(format!(
+                "IKEPolicy {id} is still in use by one or more IPSec site connections"
+            )));
+        }
         let res = sqlx::query::<MySql>("DELETE FROM ikepolicies WHERE id = ?")
             .bind(id)
             .execute(&self.pool)
-            .await?;
+            .await
+            .map_err(map_conflict)?;
         if res.rows_affected() == 0 {
             return Err(DbError::NotFound(format!("IKEPolicy {id}")));
         }
@@ -328,10 +352,22 @@ impl NeutronStore {
     }
 
     pub async fn delete_ipsecpolicy(&self, id: &str) -> Result<(), DbError> {
+        let in_use: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM ipsec_site_connections WHERE ipsecpolicy_id = ?",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await?;
+        if in_use > 0 {
+            return Err(DbError::Conflict(format!(
+                "IPSecPolicy {id} is still in use by one or more IPSec site connections"
+            )));
+        }
         let res = sqlx::query::<MySql>("DELETE FROM ipsecpolicies WHERE id = ?")
             .bind(id)
             .execute(&self.pool)
-            .await?;
+            .await
+            .map_err(map_conflict)?;
         if res.rows_affected() == 0 {
             return Err(DbError::NotFound(format!("IPSecPolicy {id}")));
         }
@@ -562,14 +598,28 @@ impl NeutronStore {
     }
 
     pub async fn delete_vpn_endpoint_group(&self, id: &str) -> Result<(), DbError> {
-        let _ = sqlx::query::<MySql>("DELETE FROM vpn_endpoints WHERE endpoint_group_id = ?")
-            .bind(id)
-            .execute(&self.pool)
-            .await;
-        let res = sqlx::query::<MySql>("DELETE FROM vpn_endpoint_groups WHERE id = ?")
+        let in_use: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM ipsec_site_connections
+             WHERE local_ep_group_id = ? OR peer_ep_group_id = ?",
+        )
+        .bind(id)
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await?;
+        if in_use > 0 {
+            return Err(DbError::Conflict(format!(
+                "EndpointGroup {id} is still in use by one or more IPSec site connections"
+            )));
+        }
+        sqlx::query::<MySql>("DELETE FROM vpn_endpoints WHERE endpoint_group_id = ?")
             .bind(id)
             .execute(&self.pool)
             .await?;
+        let res = sqlx::query::<MySql>("DELETE FROM vpn_endpoint_groups WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_conflict)?;
         if res.rows_affected() == 0 {
             return Err(DbError::NotFound(format!("EndpointGroup {id}")));
         }
@@ -1573,10 +1623,22 @@ impl NeutronStore {
     }
 
     pub async fn delete_bgp_peer(&self, id: &str) -> Result<(), DbError> {
+        let in_use: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM bgp_speaker_peer_bindings WHERE bgp_peer_id = ?",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await?;
+        if in_use > 0 {
+            return Err(DbError::Conflict(format!(
+                "BgpPeer {id} is still associated with one or more BGP speakers"
+            )));
+        }
         let res = sqlx::query::<MySql>("DELETE FROM bgp_peers WHERE id = ?")
             .bind(id)
             .execute(&self.pool)
-            .await?;
+            .await
+            .map_err(map_conflict)?;
         if res.rows_affected() == 0 {
             return Err(DbError::NotFound(format!("BgpPeer {id}")));
         }
@@ -1781,10 +1843,30 @@ impl NeutronStore {
     }
 
     pub async fn delete_firewall_policy(&self, id: &str) -> Result<(), DbError> {
+        let in_use: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM firewall_groups_v2
+             WHERE ingress_firewall_policy_id = ? OR egress_firewall_policy_id = ?",
+        )
+        .bind(id)
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await?;
+        if in_use > 0 {
+            return Err(DbError::Conflict(format!(
+                "FirewallPolicy {id} is still in use by one or more firewall groups"
+            )));
+        }
+        sqlx::query::<MySql>(
+            "DELETE FROM firewall_policy_rule_associations_v2 WHERE firewall_policy_id = ?",
+        )
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
         let res = sqlx::query::<MySql>("DELETE FROM firewall_policies_v2 WHERE id = ?")
             .bind(id)
             .execute(&self.pool)
-            .await?;
+            .await
+            .map_err(map_conflict)?;
         if res.rows_affected() == 0 {
             return Err(DbError::NotFound(format!("FirewallPolicy {id}")));
         }
@@ -1896,10 +1978,22 @@ impl NeutronStore {
     }
 
     pub async fn delete_firewall_rule(&self, id: &str) -> Result<(), DbError> {
+        let in_use: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM firewall_policy_rule_associations_v2 WHERE firewall_rule_id = ?",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await?;
+        if in_use > 0 {
+            return Err(DbError::Conflict(format!(
+                "FirewallRule {id} is still in use by one or more firewall policies"
+            )));
+        }
         let res = sqlx::query::<MySql>("DELETE FROM firewall_rules_v2 WHERE id = ?")
             .bind(id)
             .execute(&self.pool)
-            .await?;
+            .await
+            .map_err(map_conflict)?;
         if res.rows_affected() == 0 {
             return Err(DbError::NotFound(format!("FirewallRule {id}")));
         }

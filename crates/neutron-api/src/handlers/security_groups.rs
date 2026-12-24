@@ -125,7 +125,10 @@ pub async fn delete_security_group(
     if !auth.is_owner(&existing.project_id) {
         return Err(ApiError::forbidden("Not allowed to delete security group"));
     }
-    st.db()?.delete_security_group(&id).await?;
+    let deleted_remote_rules = st.db()?.delete_security_group(&id).await?;
+    for (rule_id, rule_sg_id) in deleted_remote_rules {
+        let _ = st.ovn.sync_sg_rule_delete(&rule_id, &rule_sg_id).await;
+    }
     let _ = st.ovn.sync_sg_delete(&id).await;
     st.metrics.inc_ovn();
     Ok((StatusCode::NO_CONTENT, standard_headers()))

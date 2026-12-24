@@ -268,26 +268,35 @@ impl NeutronStore {
                 "Unable to complete operation on subnet {id}: One or more ports have an IP allocation from this subnet."
             )));
         }
-        let _ = sqlx::query::<MySql>("DELETE FROM ipallocations WHERE subnet_id = ?")
-            .bind(id)
-            .execute(&self.pool)
-            .await;
-        let _ = sqlx::query::<MySql>("DELETE FROM ipallocationpools WHERE subnet_id = ?")
-            .bind(id)
-            .execute(&self.pool)
-            .await;
-        let _ = sqlx::query::<MySql>("DELETE FROM dnsnameservers WHERE subnet_id = ?")
-            .bind(id)
-            .execute(&self.pool)
-            .await;
-        let _ = sqlx::query::<MySql>("DELETE FROM subnetroutes WHERE subnet_id = ?")
-            .bind(id)
-            .execute(&self.pool)
-            .await;
-        sqlx::query::<MySql>("DELETE FROM subnets WHERE id = ?")
+        sqlx::query::<MySql>("DELETE FROM subnet_service_types WHERE subnet_id = ?")
             .bind(id)
             .execute(&self.pool)
             .await?;
+        sqlx::query::<MySql>("DELETE FROM subnet_dns_publish_fixed_ips WHERE subnet_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query::<MySql>("DELETE FROM ipallocations WHERE subnet_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query::<MySql>("DELETE FROM ipallocationpools WHERE subnet_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query::<MySql>("DELETE FROM dnsnameservers WHERE subnet_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query::<MySql>("DELETE FROM subnetroutes WHERE subnet_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query::<MySql>("DELETE FROM subnets WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_conflict)?;
         self.delete_standard_attr(cur.standard_attr_id).await?;
         Ok(())
     }
@@ -454,14 +463,29 @@ impl NeutronStore {
             .into_iter()
             .find(|x| x.id == id)
             .ok_or_else(|| DbError::NotFound(format!("SubnetPool {id}")))?;
-        let _ = sqlx::query::<MySql>("DELETE FROM subnetpoolprefixes WHERE subnetpool_id = ?")
-            .bind(id)
-            .execute(&self.pool)
-            .await;
-        sqlx::query::<MySql>("DELETE FROM subnetpools WHERE id = ?")
+        let in_use: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM subnets WHERE subnetpool_id = ?")
+                .bind(id)
+                .fetch_one(&self.pool)
+                .await?;
+        if in_use > 0 {
+            return Err(DbError::Conflict(format!(
+                "Subnet pool {id} cannot be deleted because one or more subnets are still allocated from it"
+            )));
+        }
+        sqlx::query::<MySql>("DELETE FROM subnetpoolrbacs WHERE object_id = ?")
             .bind(id)
             .execute(&self.pool)
             .await?;
+        sqlx::query::<MySql>("DELETE FROM subnetpoolprefixes WHERE subnetpool_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query::<MySql>("DELETE FROM subnetpools WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_conflict)?;
         self.delete_standard_attr(sp.standard_attr_id).await?;
         Ok(())
     }
@@ -611,10 +635,26 @@ impl NeutronStore {
     }
 
     pub async fn delete_address_scope(&self, id: &str) -> Result<(), DbError> {
-        let res = sqlx::query::<MySql>("DELETE FROM address_scopes WHERE id = ?")
+        let _ = self.get_address_scope(id).await?;
+        let in_use: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM subnetpools WHERE address_scope_id = ?")
+                .bind(id)
+                .fetch_one(&self.pool)
+                .await?;
+        if in_use > 0 {
+            return Err(DbError::Conflict(format!(
+                "Address scope {id} cannot be deleted because one or more subnet pools are using it"
+            )));
+        }
+        sqlx::query::<MySql>("DELETE FROM addressscoperbacs WHERE object_id = ?")
             .bind(id)
             .execute(&self.pool)
             .await?;
+        let res = sqlx::query::<MySql>("DELETE FROM address_scopes WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_conflict)?;
         if res.rows_affected() == 0 {
             return Err(DbError::NotFound(format!("AddressScope {id}")));
         }
