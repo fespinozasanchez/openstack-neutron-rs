@@ -2,11 +2,11 @@ pub mod ovsdb;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use ovsdb::{OvnError, OvsdbClient, ovsdb_map, ovsdb_map_get, ovsdb_set};
+use ovsdb::{OvnError, OvsdbClient, OvsdbTlsConfig, ovsdb_map, ovsdb_map_get, ovsdb_set};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use tracing::warn;
+use tracing::error;
 
 pub const OVN_NB_DB: &str = "OVN_Northbound";
 pub const OVN_SB_DB: &str = "OVN_Southbound";
@@ -58,6 +58,8 @@ pub struct OvnSgRuleSpec {
     pub port_range_min: Option<i32>,
     pub port_range_max: Option<i32>,
     pub remote_ip_prefix: Option<String>,
+    pub remote_group_id: Option<String>,
+    pub remote_address_group_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -361,14 +363,30 @@ impl OvnBackend for NoopOvnBackend {
 pub struct LiveOvnClient {
     nb: OvsdbClient,
     sb: OvsdbClient,
+    agent_down_time_secs: i64,
 }
 
 impl LiveOvnClient {
     pub fn new(nb_connections: Vec<String>, sb_connections: Vec<String>) -> Self {
+        Self::with_tls(nb_connections, sb_connections, None, None)
+    }
+
+    pub fn with_tls(
+        nb_connections: Vec<String>,
+        sb_connections: Vec<String>,
+        nb_tls: Option<OvsdbTlsConfig>,
+        sb_tls: Option<OvsdbTlsConfig>,
+    ) -> Self {
         Self {
-            nb: OvsdbClient::new(nb_connections),
-            sb: OvsdbClient::new(sb_connections),
+            nb: OvsdbClient::with_tls(nb_connections, nb_tls),
+            sb: OvsdbClient::with_tls(sb_connections, sb_tls),
+            agent_down_time_secs: 75,
         }
+    }
+
+    pub fn with_agent_down_time(mut self, secs: i64) -> Self {
+        self.agent_down_time_secs = secs.max(1);
+        self
     }
 
     pub fn ovn_ls_name(network_id: &str) -> String {
@@ -821,8 +839,94 @@ impl LiveOvnClient {
         format!("pg_{}", sg_id.replace('-', "_"))
     }
 
+    /// Upstream `utils.ovn_pg_addrset_name(sg_id, ip_version)`:
+    /// `pg_<sg_uuid_with_underscores>_<ip4|ip6>`.
+    pub fn ovn_pg_addrset_name(sg_id: &str, ip_version: &str) -> String {
+        format!("pg_{}_{}", sg_id.replace('-', "_"), ip_version)
+    }
+
+    /// Upstream `utils.ovn_ag_addrset_name(ag_id, ip_version)`:
+    /// `ag_<ag_uuid_with_underscores>_<ip4|ip6>`.
+    pub fn ovn_ag_addrset_name(ag_id: &str, ip_version: &str) -> String {
+        format!("ag_{}_{}", ag_id.replace('-', "_"), ip_version)
+    }
+
     pub fn ovn_as_name(group_id: &str) -> String {
-        format!("as_v4_{}", group_id.replace('-', "_"))
+        Self::ovn_ag_addrset_name(group_id, "ip4")
+    }
+
+    /// Builds an OVN NB ACL `match` expression matching upstream `neutron/common/ovn/acl.py`.
+    pub fn build_sg_rule_acl_match(spec: &OvnSgRuleSpec) -> String {
+        let pg = Self::ovn_pg_name(&spec.sg_id);
+        let port_dir = if spec.direction == "ingress" {
+            "outport"
+        } else {
+            "inport"
+        };
+        let ip_ver = if spec.ethertype.eq_ignore_ascii_case("IPv6") {
+            "ip6"
+        } else {
+            "ip4"
+        };
+        let field = if spec.direction == "ingress" {
+            "src"
+        } else {
+            "dst"
+        };
+        let mut match_parts = vec![format!("{port_dir} == @{pg}"), ip_ver.to_string()];
+        if let Some(cidr) = spec.remote_ip_prefix.as_deref().filter(|s| !s.is_empty()) {
+            match_parts.push(format!("{ip_ver}.{field} == {cidr}"));
+        }
+        if let Some(rg_id) = spec.remote_group_id.as_deref().filter(|s| !s.is_empty()) {
+            let addrset = Self::ovn_pg_addrset_name(rg_id, ip_ver);
+            match_parts.push(format!("{ip_ver}.{field} == ${addrset}"));
+        }
+        if let Some(ag_id) = spec
+            .remote_address_group_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            let addrset = Self::ovn_ag_addrset_name(ag_id, ip_ver);
+            match_parts.push(format!("{ip_ver}.{field} == ${addrset}"));
+        }
+        if let Some(proto) = spec.protocol.as_deref().filter(|s| !s.is_empty()) {
+            let p = proto.to_lowercase();
+            match_parts.push(p.clone());
+            if let (Some(min), Some(max)) = (spec.port_range_min, spec.port_range_max) {
+                if matches!(p.as_str(), "tcp" | "udp" | "sctp") {
+                    if min == max {
+                        match_parts.push(format!("{p}.dst == {min}"));
+                    } else {
+                        match_parts.push(format!("{min} <= {p}.dst <= {max}"));
+                    }
+                }
+            }
+        }
+        match_parts.join(" && ")
+    }
+
+    /// Computes OVN agent liveness matching upstream `neutron_agent.py`:
+    /// - Missing `Chassis_Private` row -> `false`
+    /// - If `NB_Global.nb_cfg` and `Chassis_Private.nb_cfg` are both present and
+    ///   `nb_global_cfg - chassis_nb_cfg <= 1` -> `true`
+    /// - Otherwise alive iff `now_ms - nb_cfg_timestamp_ms < agent_down_time_secs * 1000`.
+    pub fn is_chassis_alive(
+        nb_global_cfg: Option<i64>,
+        chassis_nb_cfg: Option<i64>,
+        nb_cfg_timestamp_ms: Option<i64>,
+        now_ms: i64,
+        agent_down_time_secs: i64,
+    ) -> bool {
+        let Some(ts_ms) = nb_cfg_timestamp_ms else {
+            return false;
+        };
+        if let (Some(global), Some(local)) = (nb_global_cfg, chassis_nb_cfg) {
+            if global - local <= 1 {
+                return true;
+            }
+        }
+        let age_ms = now_ms.saturating_sub(ts_ms);
+        age_ms < agent_down_time_secs.saturating_mul(1000)
     }
 
     /// Builds the OVN `port_security` set 1:1 with Python Neutron OVN driver:
@@ -997,7 +1101,8 @@ impl OvnBackend for LiveOvnClient {
             }
         }
         if let Err(e) = self.nb.transact(OVN_NB_DB, ops).await {
-            warn!("OVN NB sync_network_create({network_id}) non-fatal: {e}");
+            error!("OVN NB sync_network_create({network_id}) failed: {e}");
+            return Err(e);
         }
         Ok(())
     }
@@ -1013,7 +1118,8 @@ impl OvnBackend for LiveOvnClient {
         }
         let ops = Self::build_network_update_ops(network_id, name, revision_number);
         if let Err(e) = self.nb.transact(OVN_NB_DB, ops).await {
-            warn!("OVN NB sync_network_update({network_id}) non-fatal: {e}");
+            error!("OVN NB sync_network_update({network_id}) failed: {e}");
+            return Err(e);
         }
         Ok(())
     }
@@ -1023,7 +1129,7 @@ impl OvnBackend for LiveOvnClient {
             return Ok(());
         }
         let ls_name = Self::ovn_ls_name(network_id);
-        let _ = self
+        if let Err(e) = self
             .nb
             .transact(
                 OVN_NB_DB,
@@ -1033,7 +1139,11 @@ impl OvnBackend for LiveOvnClient {
                     "where": [["name", "==", ls_name]]
                 })],
             )
-            .await;
+            .await
+        {
+            error!("OVN NB sync_network_delete({network_id}) failed: {e}");
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -1101,7 +1211,8 @@ impl OvnBackend for LiveOvnClient {
             }));
         }
         if let Err(e) = self.nb.transact(OVN_NB_DB, ops).await {
-            warn!("OVN NB sync_port_create({}) non-fatal: {e}", spec.port_id);
+            error!("OVN NB sync_port_create({}) failed: {e}", spec.port_id);
+            return Err(e);
         }
         Ok(())
     }
@@ -1273,7 +1384,8 @@ impl OvnBackend for LiveOvnClient {
         }
 
         if let Err(e) = self.nb.transact(OVN_NB_DB, ops).await {
-            warn!("OVN NB sync_port_update({}) non-fatal: {e}", spec.port_id);
+            error!("OVN NB sync_port_update({}) failed: {e}", spec.port_id);
+            return Err(e);
         }
         Ok(())
     }
@@ -1290,13 +1402,12 @@ impl OvnBackend for LiveOvnClient {
                 vec![json!(["name", "==", port_id])],
                 Some(vec!["_uuid"]),
             )
-            .await
-            .unwrap_or_default();
+            .await?;
         let Some(uuid_val) = rows.first().and_then(|r| r.get("_uuid")).cloned() else {
             return Ok(());
         };
         let ls_name = Self::ovn_ls_name(network_id);
-        let _ = self
+        if let Err(e) = self
             .nb
             .transact(
                 OVN_NB_DB,
@@ -1314,7 +1425,11 @@ impl OvnBackend for LiveOvnClient {
                     }),
                 ],
             )
-            .await;
+            .await
+        {
+            error!("OVN NB sync_port_delete({port_id}) failed: {e}");
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -1322,7 +1437,7 @@ impl OvnBackend for LiveOvnClient {
         if !self.nb.is_configured() {
             return Ok(());
         }
-        let _ = self
+        if let Err(e) = self
             .nb
             .transact(
                 OVN_NB_DB,
@@ -1335,7 +1450,11 @@ impl OvnBackend for LiveOvnClient {
                     }
                 })],
             )
-            .await;
+            .await
+        {
+            error!("OVN NB sync_sg_create({sg_id}) failed: {e}");
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -1343,7 +1462,7 @@ impl OvnBackend for LiveOvnClient {
         if !self.nb.is_configured() {
             return Ok(());
         }
-        let _ = self
+        if let Err(e) = self
             .nb
             .transact(
                 OVN_NB_DB,
@@ -1353,7 +1472,11 @@ impl OvnBackend for LiveOvnClient {
                     "where": [["name", "==", Self::ovn_pg_name(sg_id)]]
                 })],
             )
-            .await;
+            .await
+        {
+            error!("OVN NB sync_sg_delete({sg_id}) failed: {e}");
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -1362,36 +1485,13 @@ impl OvnBackend for LiveOvnClient {
             return Ok(());
         }
         let pg = Self::ovn_pg_name(&spec.sg_id);
-        let (direction, port_dir) = if spec.direction == "ingress" {
-            ("to-lport", "outport")
+        let direction = if spec.direction == "ingress" {
+            "to-lport"
         } else {
-            ("from-lport", "inport")
+            "from-lport"
         };
-        let ip_ver = if spec.ethertype.eq_ignore_ascii_case("IPv6") {
-            "ip6"
-        } else {
-            "ip4"
-        };
-        let mut match_parts = vec![format!("{port_dir} == @{pg}"), ip_ver.to_string()];
-        if let Some(cidr) = &spec.remote_ip_prefix {
-            let field = if spec.direction == "ingress" { "src" } else { "dst" };
-            match_parts.push(format!("{ip_ver}.{field} == {cidr}"));
-        }
-        if let Some(proto) = &spec.protocol {
-            match_parts.push(proto.to_lowercase());
-            if let (Some(min), Some(max)) = (spec.port_range_min, spec.port_range_max) {
-                let p = proto.to_lowercase();
-                if matches!(p.as_str(), "tcp" | "udp" | "sctp") {
-                    if min == max {
-                        match_parts.push(format!("{p}.dst == {min}"));
-                    } else {
-                        match_parts.push(format!("{min} <= {p}.dst <= {max}"));
-                    }
-                }
-            }
-        }
-        let match_expr = match_parts.join(" && ");
-        let _ = self
+        let match_expr = Self::build_sg_rule_acl_match(spec);
+        if let Err(e) = self
             .nb
             .transact(
                 OVN_NB_DB,
@@ -1416,7 +1516,11 @@ impl OvnBackend for LiveOvnClient {
                     }),
                 ],
             )
-            .await;
+            .await
+        {
+            error!("OVN NB sync_sg_rule_create({}) failed: {e}", spec.rule_id);
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -1427,15 +1531,14 @@ impl OvnBackend for LiveOvnClient {
         let acls = self
             .nb
             .select(OVN_NB_DB, "ACL", vec![], Some(vec!["_uuid", "external_ids"]))
-            .await
-            .unwrap_or_default();
+            .await?;
         let found = acls.into_iter().find(|r| {
             r.get("external_ids")
                 .and_then(|m| ovsdb_map_get(m, "neutron:security_group_rule_id"))
                 == Some(rule_id)
         });
         if let Some(uuid_val) = found.and_then(|r| r.get("_uuid").cloned()) {
-            let _ = self
+            if let Err(e) = self
                 .nb
                 .transact(
                     OVN_NB_DB,
@@ -1453,7 +1556,11 @@ impl OvnBackend for LiveOvnClient {
                         }),
                     ],
                 )
-                .await;
+                .await
+            {
+                error!("OVN NB sync_sg_rule_delete({rule_id}) failed: {e}");
+                return Err(e);
+            }
         }
         Ok(())
     }
@@ -1462,7 +1569,7 @@ impl OvnBackend for LiveOvnClient {
         if !self.nb.is_configured() {
             return Ok(());
         }
-        let _ = self
+        if let Err(e) = self
             .nb
             .transact(
                 OVN_NB_DB,
@@ -1475,7 +1582,11 @@ impl OvnBackend for LiveOvnClient {
                     }
                 })],
             )
-            .await;
+            .await
+        {
+            error!("OVN NB sync_router_create({router_id}) failed: {e}");
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -1483,7 +1594,7 @@ impl OvnBackend for LiveOvnClient {
         if !self.nb.is_configured() {
             return Ok(());
         }
-        let _ = self
+        if let Err(e) = self
             .nb
             .transact(
                 OVN_NB_DB,
@@ -1493,7 +1604,11 @@ impl OvnBackend for LiveOvnClient {
                     "where": [["name", "==", Self::ovn_lr_name(router_id)]]
                 })],
             )
-            .await;
+            .await
+        {
+            error!("OVN NB sync_router_delete({router_id}) failed: {e}");
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -1506,10 +1621,11 @@ impl OvnBackend for LiveOvnClient {
         }
         let ops = Self::build_router_interface_add_ops(spec);
         if let Err(e) = self.nb.transact(OVN_NB_DB, ops).await {
-            warn!(
-                "OVN NB sync_router_interface_add({}, {}) non-fatal: {e}",
+            error!(
+                "OVN NB sync_router_interface_add({}, {}) failed: {e}",
                 spec.router_id, spec.port_id
             );
+            return Err(e);
         }
         Ok(())
     }
@@ -1578,7 +1694,8 @@ impl OvnBackend for LiveOvnClient {
 
         if !ops.is_empty() {
             if let Err(e) = self.nb.transact(OVN_NB_DB, ops).await {
-                warn!("OVN NB sync_router_interface_remove({router_id}, {port_id}) non-fatal: {e}");
+                error!("OVN NB sync_router_interface_remove({router_id}, {port_id}) failed: {e}");
+                return Err(e);
             }
         }
         Ok(())
@@ -1604,10 +1721,11 @@ impl OvnBackend for LiveOvnClient {
         }
         let ops = Self::build_router_gateway_set_ops(&resolved);
         if let Err(e) = self.nb.transact(OVN_NB_DB, ops).await {
-            warn!(
-                "OVN NB sync_router_gateway_set({}, {}) non-fatal: {e}",
+            error!(
+                "OVN NB sync_router_gateway_set({}, {}) failed: {e}",
                 resolved.router_id, resolved.port_id
             );
+            return Err(e);
         }
         Ok(())
     }
@@ -1772,7 +1890,8 @@ impl OvnBackend for LiveOvnClient {
 
         if !ops.is_empty() {
             if let Err(e) = self.nb.transact(OVN_NB_DB, ops).await {
-                warn!("OVN NB sync_router_gateway_clear({router_id}) non-fatal: {e}");
+                error!("OVN NB sync_router_gateway_clear({router_id}) failed: {e}");
+                return Err(e);
             }
         }
         Ok(())
@@ -1794,12 +1913,12 @@ impl OvnBackend for LiveOvnClient {
                 vec![],
                 Some(vec!["_uuid", "ip_prefix", "nexthop", "external_ids"]),
             )
-            .await
-            .unwrap_or_default();
+            .await?;
         let ops = Self::build_static_route_ops(router_id, &existing_rows, routes);
         if !ops.is_empty() {
             if let Err(e) = self.nb.transact(OVN_NB_DB, ops).await {
-                warn!("OVN NB sync_router_static_routes({router_id}) non-fatal: {e}");
+                error!("OVN NB sync_router_static_routes({router_id}) failed: {e}");
+                return Err(e);
             }
         }
         Ok(())
@@ -1823,8 +1942,7 @@ impl OvnBackend for LiveOvnClient {
                 vec![json!(["type", "==", "snat"])],
                 Some(vec!["_uuid", "external_ip", "logical_ip", "external_ids"]),
             )
-            .await
-            .unwrap_or_default();
+            .await?;
         let already_exists = existing.iter().any(|row| {
             let owned = row
                 .get("external_ids")
@@ -1839,7 +1957,8 @@ impl OvnBackend for LiveOvnClient {
         }
         let ops = Self::build_snat_add_ops(router_id, external_ip, logical_ip);
         if let Err(e) = self.nb.transact(OVN_NB_DB, ops).await {
-            warn!("OVN NB sync_router_snat_add({router_id}, {logical_ip}) non-fatal: {e}");
+            error!("OVN NB sync_router_snat_add({router_id}, {logical_ip}) failed: {e}");
+            return Err(e);
         }
         Ok(())
     }
@@ -1860,12 +1979,12 @@ impl OvnBackend for LiveOvnClient {
                 vec![json!(["type", "==", "snat"])],
                 Some(vec!["_uuid", "logical_ip", "external_ids"]),
             )
-            .await
-            .unwrap_or_default();
+            .await?;
         let ops = Self::build_snat_remove_ops(router_id, &existing, logical_ip);
         if !ops.is_empty() {
             if let Err(e) = self.nb.transact(OVN_NB_DB, ops).await {
-                warn!("OVN NB sync_router_snat_remove({router_id}, {logical_ip}) non-fatal: {e}");
+                error!("OVN NB sync_router_snat_remove({router_id}, {logical_ip}) failed: {e}");
+                return Err(e);
             }
         }
         Ok(())
@@ -1886,7 +2005,8 @@ impl OvnBackend for LiveOvnClient {
             reside_on_redirect_chassis,
         );
         if let Err(e) = self.nb.transact(OVN_NB_DB, ops).await {
-            warn!("OVN NB sync_router_gateway_options({gw_port_id}) non-fatal: {e}");
+            error!("OVN NB sync_router_gateway_options({gw_port_id}) failed: {e}");
+            return Err(e);
         }
         Ok(())
     }
@@ -1920,7 +2040,7 @@ impl OvnBackend for LiveOvnClient {
         {
             obj.insert("external_mac".to_string(), json!(mac));
         }
-        let _ = self
+        if let Err(e) = self
             .nb
             .transact(
                 OVN_NB_DB,
@@ -1939,7 +2059,11 @@ impl OvnBackend for LiveOvnClient {
                     }),
                 ],
             )
-            .await;
+            .await
+        {
+            error!("OVN NB sync_floatingip_associate({}) failed: {e}", spec.fip_id);
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -1962,10 +2086,9 @@ impl OvnBackend for LiveOvnClient {
                 ],
                 Some(vec!["_uuid"]),
             )
-            .await
-            .unwrap_or_default();
+            .await?;
         if let Some(uuid_val) = rows.first().and_then(|r| r.get("_uuid")).cloned() {
-            let _ = self
+            if let Err(e) = self
                 .nb
                 .transact(
                     OVN_NB_DB,
@@ -1983,7 +2106,11 @@ impl OvnBackend for LiveOvnClient {
                         }),
                     ],
                 )
-                .await;
+                .await
+            {
+                error!("OVN NB sync_floatingip_disassociate({floating_ip}) failed: {e}");
+                return Err(e);
+            }
         }
         Ok(())
     }
@@ -1996,43 +2123,37 @@ impl OvnBackend for LiveOvnClient {
         if !self.nb.is_configured() {
             return Ok(());
         }
-        let name = Self::ovn_as_name(group_id);
-        let addrs: Vec<Value> = addresses.iter().map(|a| json!(a)).collect();
-        let existing = self
-            .nb
-            .select(
-                OVN_NB_DB,
-                "Address_Set",
-                vec![json!(["name", "==", name])],
-                Some(vec!["_uuid"]),
-            )
-            .await
-            .unwrap_or_default();
-        if existing.is_empty() {
-            let _ = self
+        let (v6, v4): (Vec<&String>, Vec<&String>) = addresses.iter().partition(|a| a.contains(':'));
+        for (ip_ver, subset) in [("ip4", v4), ("ip6", v6)] {
+            let name = Self::ovn_ag_addrset_name(group_id, ip_ver);
+            let addrs: Vec<Value> = subset.into_iter().map(|a| json!(a)).collect();
+            let existing = self
                 .nb
-                .transact(
+                .select(
                     OVN_NB_DB,
-                    vec![json!({
-                        "op": "insert",
-                        "table": "Address_Set",
-                        "row": { "name": name, "addresses": ovsdb_set(addrs) }
-                    })],
+                    "Address_Set",
+                    vec![json!(["name", "==", name])],
+                    Some(vec!["_uuid"]),
                 )
-                .await;
-        } else {
-            let _ = self
-                .nb
-                .transact(
-                    OVN_NB_DB,
-                    vec![json!({
-                        "op": "update",
-                        "table": "Address_Set",
-                        "where": [["name", "==", name]],
-                        "row": { "addresses": ovsdb_set(addrs) }
-                    })],
-                )
-                .await;
+                .await?;
+            let op = if existing.is_empty() {
+                json!({
+                    "op": "insert",
+                    "table": "Address_Set",
+                    "row": { "name": name, "addresses": ovsdb_set(addrs) }
+                })
+            } else {
+                json!({
+                    "op": "update",
+                    "table": "Address_Set",
+                    "where": [["name", "==", name]],
+                    "row": { "addresses": ovsdb_set(addrs) }
+                })
+            };
+            if let Err(e) = self.nb.transact(OVN_NB_DB, vec![op]).await {
+                error!("OVN NB sync_address_group_upsert({group_id}, {ip_ver}) failed: {e}");
+                return Err(e);
+            }
         }
         Ok(())
     }
@@ -2041,17 +2162,22 @@ impl OvnBackend for LiveOvnClient {
         if !self.nb.is_configured() {
             return Ok(());
         }
-        let _ = self
-            .nb
-            .transact(
-                OVN_NB_DB,
-                vec![json!({
-                    "op": "delete",
-                    "table": "Address_Set",
-                    "where": [["name", "==", Self::ovn_as_name(group_id)]]
-                })],
-            )
-            .await;
+        let ops = vec![
+            json!({
+                "op": "delete",
+                "table": "Address_Set",
+                "where": [["name", "==", Self::ovn_ag_addrset_name(group_id, "ip4")]]
+            }),
+            json!({
+                "op": "delete",
+                "table": "Address_Set",
+                "where": [["name", "==", Self::ovn_ag_addrset_name(group_id, "ip6")]]
+            }),
+        ];
+        if let Err(e) = self.nb.transact(OVN_NB_DB, ops).await {
+            error!("OVN NB sync_address_group_delete({group_id}) failed: {e}");
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -2206,7 +2332,7 @@ impl OvnBackend for LiveOvnClient {
         }
 
         if let Err(e) = self.nb.transact(OVN_NB_DB, ops).await {
-            warn!("OVN sync_subnet_dhcp failed for {}: {e}", spec.subnet_id);
+            error!("OVN sync_subnet_dhcp failed for {}: {e}", spec.subnet_id);
             return Err(e);
         }
         Ok(())
@@ -2224,15 +2350,14 @@ impl OvnBackend for LiveOvnClient {
                 vec![],
                 Some(vec!["_uuid", "external_ids"]),
             )
-            .await
-            .unwrap_or_default();
+            .await?;
         if let Some(row) = existing_rows.iter().find(|r| {
             r.get("external_ids")
                 .and_then(|m| ovsdb_map_get(m, "subnet_id"))
                 == Some(subnet_id)
         }) && let Some(uuid_val) = row.get("_uuid")
         {
-            let _ = self
+            if let Err(e) = self
                 .nb
                 .transact(
                     OVN_NB_DB,
@@ -2242,7 +2367,11 @@ impl OvnBackend for LiveOvnClient {
                         "where": [["_uuid", "==", uuid_val.clone()]]
                     })],
                 )
-                .await;
+                .await
+            {
+                error!("OVN NB sync_subnet_dhcp_delete({subnet_id}) failed: {e}");
+                return Err(e);
+            }
         }
         Ok(())
     }
@@ -2251,6 +2380,15 @@ impl OvnBackend for LiveOvnClient {
         if !self.sb.is_configured() {
             return Ok(Vec::new());
         }
+        let nb_global_cfg = if self.nb.is_configured() {
+            self.nb
+                .select(OVN_NB_DB, "NB_Global", vec![], Some(vec!["nb_cfg"]))
+                .await
+                .ok()
+                .and_then(|rows| rows.first().and_then(|r| r["nb_cfg"].as_i64()))
+        } else {
+            None
+        };
         let chassis_rows = self
             .sb
             .select(
@@ -2267,7 +2405,7 @@ impl OvnBackend for LiveOvnClient {
                 OVN_SB_DB,
                 "Chassis_Private",
                 vec![],
-                Some(vec!["name", "nb_cfg_timestamp", "external_ids"]),
+                Some(vec!["name", "nb_cfg", "nb_cfg_timestamp", "external_ids"]),
             )
             .await
             .unwrap_or_default();
@@ -2280,6 +2418,7 @@ impl OvnBackend for LiveOvnClient {
         }
 
         let now = Utc::now();
+        let now_ms = now.timestamp_millis();
         let mut agents = Vec::new();
         for ch in chassis_rows {
             let cname = ch["name"].as_str().unwrap_or_default().to_string();
@@ -2292,6 +2431,10 @@ impl OvnBackend for LiveOvnClient {
             let bridge_maps = ch
                 .get("other_config")
                 .and_then(|m| ovsdb_map_get(m, "ovn-bridge-mappings"))
+                .or_else(|| {
+                    ch.get("external_ids")
+                        .and_then(|m| ovsdb_map_get(m, "ovn-bridge-mappings"))
+                })
                 .unwrap_or("");
             let agent_type = if is_gw {
                 "OVN Controller Gateway agent"
@@ -2299,9 +2442,17 @@ impl OvnBackend for LiveOvnClient {
                 "OVN Controller agent"
             };
 
-            let hb = priv_by_name
-                .get(&cname)
-                .and_then(|p| p["nb_cfg_timestamp"].as_i64())
+            let priv_row = priv_by_name.get(&cname);
+            let chassis_nb_cfg = priv_row.and_then(|p| p["nb_cfg"].as_i64());
+            let nb_cfg_ts_ms = priv_row.and_then(|p| p["nb_cfg_timestamp"].as_i64());
+            let chassis_alive = Self::is_chassis_alive(
+                nb_global_cfg,
+                chassis_nb_cfg,
+                nb_cfg_ts_ms,
+                now_ms,
+                self.agent_down_time_secs,
+            );
+            let hb = nb_cfg_ts_ms
                 .and_then(DateTime::<Utc>::from_timestamp_millis)
                 .unwrap_or(now);
 
@@ -2312,7 +2463,7 @@ impl OvnBackend for LiveOvnClient {
                 topic: "n/a".to_string(),
                 host: host.clone(),
                 admin_state_up: true,
-                alive: true,
+                alive: chassis_alive,
                 availability_zone: "nova".to_string(),
                 description: String::new(),
                 created_at: hb,
@@ -2324,11 +2475,25 @@ impl OvnBackend for LiveOvnClient {
                 }),
             });
 
-            if let Some(priv_row) = priv_by_name.get(&cname) {
+            if let Some(priv_row) = priv_row {
                 if let Some(meta_id) = priv_row
                     .get("external_ids")
                     .and_then(|m| ovsdb_map_get(m, "neutron:ovn-metadata-id"))
+                    .filter(|s| !s.is_empty())
                 {
+                    let meta_nb_cfg = priv_row
+                        .get("external_ids")
+                        .and_then(|m| ovsdb_map_get(m, "neutron:ovn-metadata-sb-cfg"))
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .or(chassis_nb_cfg);
+                    let meta_alive = chassis_alive
+                        && Self::is_chassis_alive(
+                            nb_global_cfg,
+                            meta_nb_cfg,
+                            nb_cfg_ts_ms,
+                            now_ms,
+                            self.agent_down_time_secs,
+                        );
                     agents.push(OvnAgentInfo {
                         id: meta_id.to_string(),
                         agent_type: "OVN Metadata agent".to_string(),
@@ -2336,7 +2501,7 @@ impl OvnBackend for LiveOvnClient {
                         topic: "n/a".to_string(),
                         host,
                         admin_state_up: true,
-                        alive: true,
+                        alive: meta_alive,
                         availability_zone: "nova".to_string(),
                         description: String::new(),
                         created_at: hb,

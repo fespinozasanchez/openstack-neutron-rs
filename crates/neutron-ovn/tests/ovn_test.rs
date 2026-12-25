@@ -18,7 +18,7 @@ fn ovsdb_map_and_naming_helpers_match_neutron_ovn_conventions() {
     assert_eq!(LiveOvnClient::ovn_ls_name("abc"), "neutron-abc");
     assert_eq!(LiveOvnClient::ovn_lr_name("r1"), "neutron-r1");
     assert_eq!(LiveOvnClient::ovn_pg_name("a-b-c"), "pg_a_b_c");
-    assert_eq!(LiveOvnClient::ovn_as_name("g-1"), "as_v4_g_1");
+    assert_eq!(LiveOvnClient::ovn_as_name("g-1"), "ag_g_1_ip4");
 }
 
 #[tokio::test]
