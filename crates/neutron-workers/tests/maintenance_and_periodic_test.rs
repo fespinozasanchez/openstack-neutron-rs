@@ -76,6 +76,7 @@ fn sample_snapshot() -> MaintenanceSnapshot {
             ("p-active-should-be-down".into(), "net-ok".into(), "ACTIVE".into()),
             ("p-down-ok".into(), "net-ok".into(), "DOWN".into()),
             ("p-error-ignored".into(), "net-ok".into(), "ERROR".into()),
+            ("p-localport-ignored".into(), "net-ok".into(), "ACTIVE".into()),
             ("p-missing".into(), "net-ok".into(), "ACTIVE".into()),
         ],
         db_routers: vec![
@@ -94,6 +95,7 @@ fn sample_snapshot() -> MaintenanceSnapshot {
             json!({ "name": "p-active-should-be-down", "up": false }),
             json!({ "name": "p-down-ok", "up": false }),
             json!({ "name": "p-error-ignored", "up": true }),
+            json!({ "name": "p-localport-ignored", "type": "localport", "up": false }),
         ],
         ovn_nb_routers: vec![json!({ "name": "neutron-r-ok" })],
         ovn_sb_chassis: vec![

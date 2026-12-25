@@ -56,21 +56,25 @@ pub fn compute_maintenance_diff(snap: &MaintenanceSnapshot) -> MaintenanceReport
         }
     }
 
-    let mut nb_port_up: HashMap<String, bool> = HashMap::new();
+    let mut nb_port_up: HashMap<String, (bool, String)> = HashMap::new();
     for p in &snap.ovn_nb_ports {
         if let Some(name) = p.get("name").and_then(|v| v.as_str()) {
             let up = p.get("up").and_then(|v| v.as_bool()).unwrap_or(false);
-            nb_port_up.insert(name.to_string(), up);
+            let ptype = p.get("type").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            nb_port_up.insert(name.to_string(), (up, ptype));
         }
     }
     for (port_id, _net_id, db_status) in &snap.db_ports {
         match nb_port_up.get(port_id) {
             None => report.missing_ports.push(port_id.clone()),
-            Some(&is_up) => {
-                // Only reconcile standard VM/compute ports already in ACTIVE/DOWN/BUILD.
+            Some((is_up, ptype)) => {
+                // Only reconcile standard VM/virtual ports; skip router/localport/localnet.
+                if !matches!(ptype.as_str(), "" | "virtual") {
+                    continue;
+                }
                 if matches!(db_status.as_str(), "ACTIVE" | "DOWN" | "BUILD") {
-                    let target = if is_up { "ACTIVE" } else { "DOWN" };
-                    if db_status != target && !(db_status == "DOWN" && !is_up) {
+                    let target = if *is_up { "ACTIVE" } else { "DOWN" };
+                    if db_status != target && !(db_status == "DOWN" && !*is_up) {
                         report
                             .status_mismatches
                             .push((port_id.clone(), db_status.clone(), target.to_string()));
