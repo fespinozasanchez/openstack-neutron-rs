@@ -555,6 +555,40 @@ impl LiveOvnClient {
         format!("as_v4_{}", group_id.replace('-', "_"))
     }
 
+    /// Builds the OVN `port_security` set 1:1 with Python Neutron OVN driver:
+    /// includes the port's primary MAC+fixed IPs plus any `allowed_address_pairs`
+    /// (reusing the port MAC when a pair omits `mac_address`).
+    pub fn build_port_security(spec: &OvnPortSpec) -> Value {
+        if !spec.port_security_enabled {
+            return ovsdb_set(vec![]);
+        }
+        let addr_entry = if spec.ip_addresses.is_empty() {
+            spec.mac_address.clone()
+        } else {
+            format!("{} {}", spec.mac_address, spec.ip_addresses.join(" "))
+        };
+        let mut entries: Vec<Value> = vec![json!(addr_entry)];
+        let mut by_mac: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for (ip, mac_opt) in &spec.allowed_address_pairs {
+            let ip_trimmed = ip.trim();
+            if ip_trimmed.is_empty() {
+                continue;
+            }
+            let mac = mac_opt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&spec.mac_address)
+                .to_string();
+            by_mac.entry(mac).or_default().push(ip_trimmed.to_string());
+        }
+        for (mac, ips) in by_mac {
+            entries.push(json!(format!("{mac} {}", ips.join(" "))));
+        }
+        ovsdb_set(entries)
+    }
+
     pub fn build_port_external_ids(spec: &OvnPortSpec) -> Value {
         let ls_name = Self::ovn_ls_name(&spec.network_id);
         let cidrs_joined = spec.cidrs.join(" ");
@@ -731,40 +765,6 @@ impl OvnBackend for LiveOvnClient {
             )
             .await;
         Ok(())
-    }
-
-    /// Builds the OVN `port_security` set 1:1 with Python Neutron OVN driver:
-    /// includes the port's primary MAC+fixed IPs plus any `allowed_address_pairs`
-    /// (reusing the port MAC when a pair omits `mac_address`).
-    pub fn build_port_security(spec: &OvnPortSpec) -> Value {
-        if !spec.port_security_enabled {
-            return ovsdb_set(vec![]);
-        }
-        let addr_entry = if spec.ip_addresses.is_empty() {
-            spec.mac_address.clone()
-        } else {
-            format!("{} {}", spec.mac_address, spec.ip_addresses.join(" "))
-        };
-        let mut entries: Vec<Value> = vec![json!(addr_entry)];
-        let mut by_mac: std::collections::BTreeMap<String, Vec<String>> =
-            std::collections::BTreeMap::new();
-        for (ip, mac_opt) in &spec.allowed_address_pairs {
-            let ip_trimmed = ip.trim();
-            if ip_trimmed.is_empty() {
-                continue;
-            }
-            let mac = mac_opt
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&spec.mac_address)
-                .to_string();
-            by_mac.entry(mac).or_default().push(ip_trimmed.to_string());
-        }
-        for (mac, ips) in by_mac {
-            entries.push(json!(format!("{mac} {}", ips.join(" "))));
-        }
-        ovsdb_set(entries)
     }
 
     async fn sync_port_create(&self, spec: &OvnPortSpec) -> Result<(), OvnError> {
