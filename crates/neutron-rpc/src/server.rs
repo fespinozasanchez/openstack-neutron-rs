@@ -140,7 +140,8 @@ impl NeutronRpcServer {
                     &binding.exchange,
                     ex_kind,
                     ExchangeDeclareOptions {
-                        durable: false,
+                        durable: true,
+                        auto_delete: binding.is_fanout,
                         ..Default::default()
                     },
                     FieldTable::default(),
