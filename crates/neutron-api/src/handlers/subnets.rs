@@ -15,6 +15,89 @@ use neutron_ovn::OvnSubnetDhcpSpec;
 use neutron_policy::PolicyTarget;
 use serde_json::{Value, json};
 
+async fn ensure_metadata_port_for_subnet(st: &SharedState, s: &SubnetRecord) {
+    if !st.cfg.ovn_metadata_enabled || s.ip_version != 4 || !s.enable_dhcp {
+        return;
+    }
+    let Ok(db) = st.db() else { return };
+    let Ok(net) = db.get_network(&s.network_id).await else {
+        return;
+    };
+    let existing = db
+        .list_ports()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .find(|p| p.network_id == s.network_id && p.device_owner == "network:distributed");
+    if let Some(meta_port) = existing {
+        if meta_port.fixed_ips.iter().any(|f| f.subnet_id == s.id) {
+            return;
+        }
+        if let Ok(updated) = db
+            .add_port_fixed_ip(&meta_port.id, &s.id, &s.network_id)
+            .await
+        {
+            let spec = crate::handlers::ports::build_ovn_port_spec(st, &updated).await;
+            let _ = st.ovn.sync_port_update(&spec).await;
+            st.metrics.inc_ovn();
+        }
+        return;
+    }
+    let device_id = format!("ovnmeta-{}", s.network_id);
+    let fixed_ips = [json!({ "subnet_id": s.id })];
+    if let Ok(meta_port) = db
+        .create_port(
+            &net.project_id,
+            &s.network_id,
+            "",
+            "",
+            None,
+            true,
+            &device_id,
+            "network:distributed",
+            Some(&fixed_ips),
+            Some(&[]),
+            Some(false),
+            None,
+            None,
+            None,
+            &[],
+        )
+        .await
+    {
+        let spec = crate::handlers::ports::build_ovn_port_spec(st, &meta_port).await;
+        let _ = st.ovn.sync_port_create(&spec).await;
+        st.metrics.inc_ovn();
+    }
+}
+
+async fn cleanup_metadata_port_for_subnet(st: &SharedState, network_id: &str, subnet_id: &str) {
+    let Ok(db) = st.db() else { return };
+    let meta_ports: Vec<_> = db
+        .list_ports()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| {
+            p.network_id == network_id
+                && p.device_owner == "network:distributed"
+                && p.fixed_ips.iter().any(|f| f.subnet_id == subnet_id)
+        })
+        .collect();
+    for mp in meta_ports {
+        if mp.fixed_ips.len() <= 1 {
+            if db.delete_port(&mp.id).await.is_ok() {
+                let _ = st.ovn.sync_port_delete(&mp.id, &mp.network_id).await;
+                st.metrics.inc_ovn();
+            }
+        } else if let Ok(updated) = db.remove_port_fixed_ip_for_subnet(&mp.id, subnet_id).await {
+            let spec = crate::handlers::ports::build_ovn_port_spec(st, &updated).await;
+            let _ = st.ovn.sync_port_update(&spec).await;
+            st.metrics.inc_ovn();
+        }
+    }
+}
+
 async fn sync_subnet_dhcp_to_ovn(st: &SharedState, s: &SubnetRecord) {
     let Ok(db) = st.db() else { return };
     let mtu = match db.get_network(&s.network_id).await {
@@ -187,6 +270,7 @@ pub async fn create_subnet(
         .await?;
     if s.enable_dhcp {
         sync_subnet_dhcp_to_ovn(&st, &s).await;
+        ensure_metadata_port_for_subnet(&st, &s).await;
     }
     Ok((
         StatusCode::CREATED,
@@ -236,6 +320,11 @@ pub async fn update_subnet(
         )
         .await?;
     sync_subnet_dhcp_to_ovn(&st, &s).await;
+    if s.enable_dhcp {
+        ensure_metadata_port_for_subnet(&st, &s).await;
+    } else if existing.enable_dhcp {
+        cleanup_metadata_port_for_subnet(&st, &s.network_id, &s.id).await;
+    }
     Ok((
         StatusCode::OK,
         standard_headers(),
@@ -253,6 +342,7 @@ pub async fn delete_subnet(
     if !auth.is_owner(&existing.project_id) {
         return Err(ApiError::forbidden("Not allowed to delete subnet"));
     }
+    cleanup_metadata_port_for_subnet(&st, &existing.network_id, &id).await;
     st.db()?.delete_subnet(&id).await?;
     let _ = st.ovn.sync_subnet_dhcp_delete(&id).await;
     Ok((StatusCode::NO_CONTENT, standard_headers()))

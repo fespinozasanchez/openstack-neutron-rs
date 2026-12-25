@@ -12,7 +12,8 @@ use axum::{
 };
 use neutron_db::{HostRoute, RouterRecord};
 use neutron_ovn::{
-    OvnFloatingIpSpec, OvnRouterGatewaySpec, OvnRouterInterfaceSpec, OvnStaticRouteSpec,
+    OvnDefaultRouteSpec, OvnFloatingIpSpec, OvnRouterGatewaySpec, OvnRouterInterfaceSpec,
+    OvnStaticRouteSpec,
 };
 use neutron_policy::PolicyTarget;
 use serde_json::{Value, json};
@@ -84,35 +85,97 @@ async fn build_router_gateway_spec(
     let gw_port = db.get_port(gw_port_id).await.ok()?;
     let subnets = db.list_subnets().await.unwrap_or_default();
     let ports = db.list_ports().await.unwrap_or_default();
+    let networks_list = db.list_networks().await.unwrap_or_default();
     let networks = build_port_networks(st, &gw_port.fixed_ips).await;
-    let external_ip = gw_port.fixed_ips.first().map(|f| f.ip_address.clone());
+    let subnet_ids: Vec<String> = gw_port.fixed_ips.iter().map(|f| f.subnet_id.clone()).collect();
+    let external_ip = gw_port
+        .fixed_ips
+        .iter()
+        .find(|f| !f.ip_address.contains(':'))
+        .or_else(|| gw_port.fixed_ips.first())
+        .map(|f| f.ip_address.clone());
     let enable_snat = router
         .external_gateway_info
         .as_ref()
         .and_then(|g| g["enable_snat"].as_bool())
         .unwrap_or(true);
     let mut snat_cidrs = Vec::new();
+    let mut connected_net_ids = vec![gw_port.network_id.clone()];
     for p in ports
         .iter()
         .filter(|p| p.device_id == router.id && p.device_owner == "network:router_interface")
     {
+        if !connected_net_ids.contains(&p.network_id) {
+            connected_net_ids.push(p.network_id.clone());
+        }
         for fip in &p.fixed_ips {
             if let Some(sub) = subnets.iter().find(|s| s.id == fip.subnet_id) {
-                if !snat_cidrs.contains(&sub.cidr) {
+                if sub.ip_version == 4 && !snat_cidrs.contains(&sub.cidr) {
                     snat_cidrs.push(sub.cidr.clone());
                 }
             }
         }
     }
+    let gateway_mtu = connected_net_ids
+        .iter()
+        .filter_map(|nid| networks_list.iter().find(|n| &n.id == nid))
+        .map(|n| {
+            if n.mtu > 0 {
+                n.mtu
+            } else {
+                match n.segments.first().map(|s| s.network_type.as_str()) {
+                    Some("vlan") | Some("flat") => 1500,
+                    _ => 1442,
+                }
+            }
+        })
+        .min();
+    let gw_net_is_provider = networks_list
+        .iter()
+        .find(|n| n.id == gw_port.network_id)
+        .and_then(|n| n.segments.first())
+        .map(|s| matches!(s.network_type.as_str(), "vlan" | "flat"))
+        .unwrap_or(false);
+    let has_overlay_tenant_net = connected_net_ids
+        .iter()
+        .filter(|nid| *nid != &gw_port.network_id)
+        .filter_map(|nid| networks_list.iter().find(|n| n.id == *nid))
+        .any(|n| {
+            n.segments
+                .first()
+                .map(|s| !matches!(s.network_type.as_str(), "vlan" | "flat"))
+                .unwrap_or(true)
+        });
+    let reside_on_redirect_chassis = gw_net_is_provider && has_overlay_tenant_net;
+
+    let mut default_routes = Vec::new();
+    for fip in &gw_port.fixed_ips {
+        if let Some(sub) = subnets.iter().find(|s| s.id == fip.subnet_id) {
+            if let Some(gw_ip) = sub.gateway_ip.as_deref().filter(|s| !s.trim().is_empty()) {
+                let ip_prefix = if sub.ip_version == 6 { "::/0" } else { "0.0.0.0/0" };
+                default_routes.push(OvnDefaultRouteSpec {
+                    ip_prefix: ip_prefix.to_string(),
+                    nexthop: gw_ip.to_string(),
+                    subnet_id: sub.id.clone(),
+                });
+            }
+        }
+    }
+
     Some(OvnRouterGatewaySpec {
         router_id: router.id.clone(),
         port_id: gw_port.id,
         network_id: gw_port.network_id,
         mac_address: gw_port.mac_address,
         networks,
+        subnet_ids,
         external_ip,
         snat_cidrs,
         enable_snat,
+        gateway_chassis_names: Vec::new(),
+        gateway_mtu,
+        reside_on_redirect_chassis,
+        default_routes,
         revision_number: router.revision_number,
     })
 }
@@ -205,6 +268,9 @@ pub async fn create_router(
         )
         .await?;
     let _ = st.ovn.sync_router_create(&r.id, &r.name).await;
+    if let Some(spec) = build_router_gateway_spec(&st, &r).await {
+        let _ = st.ovn.sync_router_gateway_set(&spec).await;
+    }
     st.metrics.inc_ovn();
     Ok((
         StatusCode::CREATED,
@@ -303,6 +369,29 @@ pub async fn add_router_interface(
             st.metrics.inc_ovn();
         }
     }
+    let enable_snat = existing
+        .external_gateway_info
+        .as_ref()
+        .and_then(|g| g["enable_snat"].as_bool())
+        .unwrap_or(true);
+    if enable_snat && let Some(ext_ip) = existing
+        .external_gateway_info
+        .as_ref()
+        .and_then(|g| g["external_fixed_ips"].as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .filter_map(|x| x["ip_address"].as_str())
+                .find(|ip| !ip.contains(':'))
+        })
+        && let Some(sub_ids) = res["subnet_ids"].as_array()
+        && let Ok(db) = st.db()
+    {
+        for sid in sub_ids.iter().filter_map(Value::as_str) {
+            if let Ok(sub) = db.get_subnet(sid).await && sub.ip_version == 4 {
+                let _ = st.ovn.sync_router_snat_add(&id, ext_ip, &sub.cidr).await;
+            }
+        }
+    }
     Ok((StatusCode::OK, standard_headers(), Json(res)))
 }
 
@@ -324,6 +413,15 @@ pub async fn remove_router_interface(
     if let (Some(pid), Some(nid)) = (res["port_id"].as_str(), res["network_id"].as_str()) {
         let _ = st.ovn.sync_router_interface_remove(&id, pid, nid).await;
         st.metrics.inc_ovn();
+    }
+    if let Some(sub_ids) = res["subnet_ids"].as_array()
+        && let Ok(db) = st.db()
+    {
+        for sid in sub_ids.iter().filter_map(Value::as_str) {
+            if let Ok(sub) = db.get_subnet(sid).await && sub.ip_version == 4 {
+                let _ = st.ovn.sync_router_snat_remove(&id, &sub.cidr).await;
+            }
+        }
     }
     Ok((StatusCode::OK, standard_headers(), Json(res)))
 }

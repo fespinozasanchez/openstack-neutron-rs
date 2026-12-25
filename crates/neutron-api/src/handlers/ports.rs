@@ -16,7 +16,7 @@ use neutron_policy::PolicyTarget;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
-async fn build_ovn_port_spec(st: &SharedState, p: &PortRecord) -> OvnPortSpec {
+pub(crate) async fn build_ovn_port_spec(st: &SharedState, p: &PortRecord) -> OvnPortSpec {
     let mut subnets_cache: HashMap<String, Option<SubnetRecord>> = HashMap::new();
     let mut cidrs = Vec::with_capacity(p.fixed_ips.len());
     let mut dhcp_subnet_ids = Vec::with_capacity(p.fixed_ips.len());
