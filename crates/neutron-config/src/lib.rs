@@ -146,6 +146,8 @@ pub struct MetadataAgentConfig {
     pub nova_metadata_insecure: bool,
     pub metadata_proxy_shared_secret: Option<String>,
     pub metadata_proxy_socket: String,
+    pub metadata_proxy_socket_mode: Option<u32>,
+    pub sync_interval_secs: u64,
     pub auth_ca_cert: Option<String>,
     pub ovsdb_connection: String,
     pub ovsdb_timeout: u64,
@@ -166,6 +168,8 @@ impl Default for MetadataAgentConfig {
             nova_metadata_insecure: false,
             metadata_proxy_shared_secret: None,
             metadata_proxy_socket: "/var/lib/neutron/metadata_proxy".to_string(),
+            metadata_proxy_socket_mode: None,
+            sync_interval_secs: 15,
             auth_ca_cert: None,
             ovsdb_connection: "tcp:127.0.0.1:6640".to_string(),
             ovsdb_timeout: 10,
@@ -206,6 +210,7 @@ pub struct NeutronConfig {
     pub keystone_auth_url: String,
     pub keystone_ssl_ca: Option<String>,
     pub token_cache_ttl_secs: u64,
+    pub policy_file: Option<String>,
     pub core_plugin: String,
     pub service_plugins: Vec<String>,
     pub type_drivers: Vec<String>,
@@ -215,6 +220,8 @@ pub struct NeutronConfig {
     pub network_vlan_ranges: Vec<String>,
     pub geneve_vni_ranges: Vec<String>,
     pub vxlan_vni_ranges: Vec<String>,
+    pub gre_tunnel_id_ranges: Vec<String>,
+    pub ml2_type_local_enabled: bool,
     pub global_physnet_mtu: i32,
     pub dns_domain: String,
     pub base_mac: String,
@@ -272,6 +279,7 @@ impl Default for NeutronConfig {
             keystone_auth_url: String::new(),
             keystone_ssl_ca: None,
             token_cache_ttl_secs: 60,
+            policy_file: None,
             core_plugin: "ml2".to_string(),
             service_plugins: vec![
                 "router".to_string(),
@@ -290,6 +298,8 @@ impl Default for NeutronConfig {
             network_vlan_ranges: Vec::new(),
             geneve_vni_ranges: vec!["1:65536".to_string()],
             vxlan_vni_ranges: vec!["1:65536".to_string()],
+            gre_tunnel_id_ranges: vec!["1:65536".to_string()],
+            ml2_type_local_enabled: false,
             global_physnet_mtu: 1500,
             dns_domain: "openstacklocal".to_string(),
             base_mac: "fa:16:3e:00:00:00".to_string(),
@@ -404,6 +414,12 @@ impl NeutronConfig {
         if let Some(ttl) = doc.get_u64("keystone_authtoken", "token_cache_time") {
             cfg.token_cache_ttl_secs = ttl;
         }
+        if let Some(pf) = doc.get("oslo_policy", "policy_file") {
+            let trimmed = pf.trim();
+            if !trimmed.is_empty() {
+                cfg.policy_file = Some(trimmed.to_string());
+            }
+        }
         if let Some(v) = doc.get("DEFAULT", "core_plugin") {
             cfg.core_plugin = v.to_string();
         }
@@ -439,6 +455,15 @@ impl NeutronConfig {
         if !vxl.is_empty() {
             cfg.vxlan_vni_ranges = vxl;
         }
+        let gre = doc.get_csv("ml2_type_gre", "tunnel_id_ranges");
+        if !gre.is_empty() {
+            cfg.gre_tunnel_id_ranges = gre;
+        }
+        cfg.ml2_type_local_enabled = doc.sections.contains_key("ml2_type_local")
+            || cfg
+                .type_drivers
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case("local"));
         if let Some(mtu) = doc.get_i32("DEFAULT", "global_physnet_mtu") {
             cfg.global_physnet_mtu = mtu;
         }
@@ -612,6 +637,17 @@ impl NeutronConfig {
                 cfg.metadata_agent.metadata_proxy_socket = v.to_string();
             }
         }
+        if let Some(v) = doc.get("DEFAULT", "metadata_proxy_socket_mode") {
+            if let Some(mode) = parse_socket_mode(v) {
+                cfg.metadata_agent.metadata_proxy_socket_mode = Some(mode);
+            }
+        }
+        if let Some(v) = doc
+            .get_u64("DEFAULT", "metadata_sync_interval")
+            .or_else(|| doc.get_u64("ovn", "ovn_metadata_sync_interval"))
+        {
+            cfg.metadata_agent.sync_interval_secs = v.max(1);
+        }
         if let Some(v) = doc.get("DEFAULT", "auth_ca_cert") {
             if !v.is_empty() {
                 cfg.metadata_agent.auth_ca_cert = Some(v.to_string());
@@ -755,6 +791,21 @@ impl NeutronConfig {
                 self.metadata_agent.metadata_proxy_socket = v.trim().to_string();
             }
         }
+        if let Ok(v) = std::env::var("NEUTRON_METADATA_PROXY_SOCKET_MODE") {
+            if let Some(mode) = parse_socket_mode(&v) {
+                self.metadata_agent.metadata_proxy_socket_mode = Some(mode);
+            }
+        }
+        if let Ok(v) = std::env::var("NEUTRON_METADATA_SYNC_INTERVAL") {
+            if let Ok(n) = v.trim().parse::<u64>() {
+                self.metadata_agent.sync_interval_secs = n.max(1);
+            }
+        }
+        if let Ok(v) = std::env::var("NEUTRON_POLICY_FILE") {
+            if !v.trim().is_empty() {
+                self.policy_file = Some(v.trim().to_string());
+            }
+        }
         if let Ok(v) = std::env::var("NEUTRON_METADATA_PROXY_SHARED_SECRET") {
             if !v.trim().is_empty() {
                 self.metadata_agent.metadata_proxy_shared_secret = Some(v.trim().to_string());
@@ -786,6 +837,19 @@ impl NeutronConfig {
             }
         }
     }
+}
+
+/// Parses a Unix permission mode string (e.g. `"0o660"`, `"0660"`, `"660"`) as octal.
+fn parse_socket_mode(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    let digits = trimmed
+        .strip_prefix("0o")
+        .or_else(|| trimmed.strip_prefix("0O"))
+        .unwrap_or(trimmed);
+    if digits.is_empty() {
+        return None;
+    }
+    u32::from_str_radix(digits, 8).ok().map(|m| m & 0o7777)
 }
 
 /// Converts OpenStack SQLAlchemy `mysql+pymysql://...?ssl_ca=/path` into sqlx `mysql://...`
