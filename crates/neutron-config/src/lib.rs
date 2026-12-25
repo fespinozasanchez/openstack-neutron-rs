@@ -223,6 +223,7 @@ pub struct NeutronConfig {
     pub service_providers: Vec<String>,
     pub ovn_nb_connections: Vec<String>,
     pub ovn_sb_connections: Vec<String>,
+    pub ovn_metadata_enabled: bool,
     pub ovn_nb_private_key: Option<String>,
     pub ovn_nb_certificate: Option<String>,
     pub ovn_nb_ca_cert: Option<String>,
@@ -297,6 +298,7 @@ impl Default for NeutronConfig {
             service_providers: Vec::new(),
             ovn_nb_connections: Vec::new(),
             ovn_sb_connections: Vec::new(),
+            ovn_metadata_enabled: false,
             ovn_nb_private_key: None,
             ovn_nb_certificate: None,
             ovn_nb_ca_cert: None,
@@ -464,6 +466,9 @@ impl NeutronConfig {
         }
         if let Some(t) = doc.get_u64("ovn", "ovsdb_connection_timeout") {
             cfg.ovsdb_connection_timeout = t;
+        }
+        if let Some(b) = doc.get_bool("ovn", "ovn_metadata_enabled") {
+            cfg.ovn_metadata_enabled = b;
         }
         cfg.ovn_nb_private_key = doc.get("ovn", "ovn_nb_private_key").map(String::from);
         cfg.ovn_nb_certificate = doc.get("ovn", "ovn_nb_certificate").map(String::from);
@@ -668,6 +673,10 @@ impl NeutronConfig {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
+        }
+        if let Ok(v) = std::env::var("NEUTRON_OVN_METADATA_ENABLED") {
+            self.ovn_metadata_enabled =
+                matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on");
         }
         if let Ok(v) = std::env::var("NEUTRON_TLS_CERT_FILE") {
             self.tls_cert_file = Some(v);

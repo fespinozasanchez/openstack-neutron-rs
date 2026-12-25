@@ -80,6 +80,7 @@ service_provider = L3_ROUTER_NAT:ovn:neutron.services.ovn_l3.plugin.OVNL3RouterP
 ovn_nb_connection = tcp:10.0.0.10:6641
 ovn_sb_connection = tcp:10.0.0.10:6642
 ovsdb_connection_timeout = 15
+ovn_metadata_enabled = true
 ovn_sb_private_key = /etc/ovn/sb.key
 ovn_sb_certificate = /etc/ovn/sb.crt
 ovn_sb_ca_cert = /etc/ovn/ca.crt
@@ -95,6 +96,7 @@ ovn_sb_ca_cert = /etc/ovn/ca.crt
     assert_eq!(cfg.default_availability_zones, vec!["az1", "az2"]);
     assert_eq!(cfg.token_cache_ttl_secs, 300);
     assert_eq!(cfg.ovsdb_connection_timeout, 15);
+    assert!(cfg.ovn_metadata_enabled);
     assert_eq!(cfg.service_providers.len(), 2);
     assert_eq!(cfg.ovn_sb_private_key.as_deref(), Some("/etc/ovn/sb.key"));
     assert_eq!(cfg.ovn_sb_certificate.as_deref(), Some("/etc/ovn/sb.crt"));
