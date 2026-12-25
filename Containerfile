@@ -15,7 +15,10 @@ COPY crates/neutron-policy/Cargo.toml crates/neutron-policy/Cargo.toml
 COPY crates/neutron-auth/Cargo.toml crates/neutron-auth/Cargo.toml
 COPY crates/neutron-ovn/Cargo.toml crates/neutron-ovn/Cargo.toml
 COPY crates/neutron-db/Cargo.toml crates/neutron-db/Cargo.toml
+COPY crates/neutron-rpc/Cargo.toml crates/neutron-rpc/Cargo.toml
 COPY crates/neutron-api/Cargo.toml crates/neutron-api/Cargo.toml
+COPY crates/neutron-workers/Cargo.toml crates/neutron-workers/Cargo.toml
+COPY crates/neutron-metadata-agent/Cargo.toml crates/neutron-metadata-agent/Cargo.toml
 COPY crates/neutron-cli/Cargo.toml crates/neutron-cli/Cargo.toml
 
 RUN mkdir -p \
@@ -24,14 +27,24 @@ RUN mkdir -p \
       crates/neutron-auth/src \
       crates/neutron-ovn/src \
       crates/neutron-db/src \
+      crates/neutron-rpc/src \
       crates/neutron-api/src \
+      crates/neutron-workers/src/bin \
+      crates/neutron-metadata-agent/src \
       crates/neutron-cli/src \
     && echo "pub fn _d(){}" > crates/neutron-config/src/lib.rs \
     && echo "pub fn _d(){}" > crates/neutron-policy/src/lib.rs \
     && echo "pub fn _d(){}" > crates/neutron-auth/src/lib.rs \
     && echo "pub fn _d(){}" > crates/neutron-ovn/src/lib.rs \
     && echo "pub fn _d(){}" > crates/neutron-db/src/lib.rs \
+    && echo "pub fn _d(){}" > crates/neutron-rpc/src/lib.rs \
     && echo "fn main(){}" > crates/neutron-api/src/main.rs \
+    && echo "pub fn _d(){}" > crates/neutron-workers/src/lib.rs \
+    && echo "fn main(){}" > crates/neutron-workers/src/bin/rpc_server.rs \
+    && echo "fn main(){}" > crates/neutron-workers/src/bin/ovn_maintenance.rs \
+    && echo "fn main(){}" > crates/neutron-workers/src/bin/periodic_worker.rs \
+    && echo "pub fn _d(){}" > crates/neutron-metadata-agent/src/lib.rs \
+    && echo "fn main(){}" > crates/neutron-metadata-agent/src/main.rs \
     && echo "fn main(){}" > crates/neutron-cli/src/main.rs \
     && CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release --workspace --target x86_64-unknown-linux-musl \
     && rm -rf crates/*/src
@@ -42,7 +55,14 @@ RUN touch crates/neutron-config/src/lib.rs \
           crates/neutron-auth/src/lib.rs \
           crates/neutron-ovn/src/lib.rs \
           crates/neutron-db/src/lib.rs \
+          crates/neutron-rpc/src/lib.rs \
           crates/neutron-api/src/main.rs \
+          crates/neutron-workers/src/lib.rs \
+          crates/neutron-workers/src/bin/rpc_server.rs \
+          crates/neutron-workers/src/bin/ovn_maintenance.rs \
+          crates/neutron-workers/src/bin/periodic_worker.rs \
+          crates/neutron-metadata-agent/src/lib.rs \
+          crates/neutron-metadata-agent/src/main.rs \
           crates/neutron-cli/src/main.rs \
     && CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release --workspace --target x86_64-unknown-linux-musl
 
