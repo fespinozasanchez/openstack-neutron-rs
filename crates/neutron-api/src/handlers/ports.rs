@@ -15,6 +15,7 @@ use neutron_ovn::OvnPortSpec;
 use neutron_policy::PolicyTarget;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use tracing::error;
 
 pub(crate) async fn build_ovn_port_spec(st: &SharedState, p: &PortRecord) -> OvnPortSpec {
     let mut subnets_cache: HashMap<String, Option<SubnetRecord>> = HashMap::new();
@@ -48,6 +49,19 @@ pub(crate) async fn build_ovn_port_spec(st: &SharedState, p: &PortRecord) -> Ovn
         }
     }
 
+    let (parent_port_id, vlan_tag) = if let Ok(db) = st.db() {
+        match db.get_subport_parent(&p.id).await {
+            Ok(Some((parent_id, tag))) => (Some(parent_id), Some(tag)),
+            Ok(None) => (None, None),
+            Err(e) => {
+                error!(port_id = %p.id, error = %e, "Failed querying trunk subport parent");
+                (None, None)
+            }
+        }
+    } else {
+        (None, None)
+    };
+
     OvnPortSpec {
         port_id: p.id.clone(),
         network_id: p.network_id.clone(),
@@ -78,8 +92,8 @@ pub(crate) async fn build_ovn_port_spec(st: &SharedState, p: &PortRecord) -> Ovn
         device_owner: p.device_owner.clone(),
         device_id: p.device_id.clone(),
         security_group_ids: p.security_groups.clone(),
-        parent_port_id: None,
-        vlan_tag: None,
+        parent_port_id,
+        vlan_tag,
         admin_state_up: p.admin_state_up,
     }
 }
@@ -139,6 +153,18 @@ pub async fn create_port(
     let req = body
         .get("port")
         .ok_or_else(|| ApiError::bad_request("Missing 'port' body"))?;
+    if req
+        .get("binding:host_id")
+        .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
+    {
+        authenticate_and_enforce(
+            &st,
+            &headers,
+            "create_port:binding:host_id",
+            &PolicyTarget::default(),
+        )
+        .await?;
+    }
     let pid = req["project_id"]
         .as_str()
         .or_else(|| req["tenant_id"].as_str())
@@ -186,9 +212,17 @@ pub async fn create_port(
         )
         .await?;
 
-    let spec = build_ovn_port_spec(&st, &p).await;
-    let _ = st.ovn.sync_port_create(&spec).await;
-    st.metrics.inc_ovn();
+    if st.ml2.is_ovn_enabled() {
+        let spec = build_ovn_port_spec(&st, &p).await;
+        if let Err(e) = st.ovn.sync_port_create(&spec).await {
+            error!(port_id = %p.id, error = %e, "OVN sync_port_create failed; rolling back DB record");
+            if let Err(rb_err) = st.db()?.delete_port(&p.id).await {
+                error!(port_id = %p.id, error = %rb_err, "Rollback delete_port failed");
+            }
+            return Err(ApiError::from(e));
+        }
+        st.metrics.inc_ovn();
+    }
 
     if !p.binding_host_id.is_empty()
         && !p.device_id.is_empty()
@@ -222,6 +256,15 @@ pub async fn update_port(
     let req = body
         .get("port")
         .ok_or_else(|| ApiError::bad_request("Missing 'port' body"))?;
+    if req.get("binding:host_id").is_some_and(|v| !v.is_null()) {
+        authenticate_and_enforce(
+            &st,
+            &headers,
+            "update_port:binding:host_id",
+            &PolicyTarget::default().with("project_id", existing.project_id.clone()),
+        )
+        .await?;
+    }
     let sgs: Option<Vec<String>> = req.get("security_groups").and_then(|v| v.as_array()).map(|a| {
         a.iter().filter_map(|x| x.as_str().map(String::from)).collect()
     });
@@ -256,9 +299,14 @@ pub async fn update_port(
         )
         .await?;
 
-    let spec = build_ovn_port_spec(&st, &p).await;
-    let _ = st.ovn.sync_port_update(&spec).await;
-    st.metrics.inc_ovn();
+    if st.ml2.is_ovn_enabled() {
+        let spec = build_ovn_port_spec(&st, &p).await;
+        if let Err(e) = st.ovn.sync_port_update(&spec).await {
+            error!(port_id = %p.id, error = %e, "OVN sync_port_update failed");
+            return Err(ApiError::from(e));
+        }
+        st.metrics.inc_ovn();
+    }
 
     if !p.binding_host_id.is_empty()
         && !p.device_id.is_empty()
@@ -291,12 +339,21 @@ pub async fn delete_port(
     // Match Python Neutron L3 plugin: disassociate any floating IPs referencing this port
     // (DB + OVN NAT rule) before deleting the port row.
     let disassociated_fips = st.db()?.disassociate_floatingips_by_port(&id).await?;
-    for (router_id, fip_addr) in disassociated_fips {
-        let _ = st.ovn.sync_floatingip_disassociate(&router_id, &fip_addr).await;
+    if st.ml2.is_ovn_enabled() {
+        for (router_id, fip_addr) in disassociated_fips {
+            if let Err(e) = st.ovn.sync_floatingip_disassociate(&router_id, &fip_addr).await {
+                error!(port_id = %id, router_id = %router_id, floating_ip = %fip_addr, error = %e, "OVN sync_floatingip_disassociate failed");
+            }
+        }
     }
     let deleted = st.db()?.delete_port(&id).await?;
-    let _ = st.ovn.sync_port_delete(&deleted.id, &deleted.network_id).await;
-    st.metrics.inc_ovn();
+    if st.ml2.is_ovn_enabled() {
+        if let Err(e) = st.ovn.sync_port_delete(&deleted.id, &deleted.network_id).await {
+            error!(port_id = %deleted.id, error = %e, "OVN sync_port_delete failed");
+            return Err(ApiError::from(e));
+        }
+        st.metrics.inc_ovn();
+    }
     Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
 
@@ -380,16 +437,21 @@ pub async fn activate_port_binding(
 ) -> Result<impl IntoResponse, ApiError> {
     let _ = authenticate_and_enforce(&st, &headers, "activate_port_binding", &PolicyTarget::default()).await?;
     let binding = st.db()?.activate_port_binding(&port_id, &host).await?;
-    if let Ok(p) = st.db()?.get_port(&port_id).await {
-        let spec = build_ovn_port_spec(&st, &p).await;
-        let _ = st.ovn.sync_port_update(&spec).await;
-        st.metrics.inc_ovn();
-        if !p.device_id.is_empty() && p.device_owner.starts_with("compute:") {
-            crate::nova_notifier::spawn_vif_plugged_notifier(
-                st.clone(),
-                p.id.clone(),
-                p.device_id.clone(),
-            );
+    if st.ml2.is_ovn_enabled() {
+        if let Ok(p) = st.db()?.get_port(&port_id).await {
+            let spec = build_ovn_port_spec(&st, &p).await;
+            if let Err(e) = st.ovn.sync_port_update(&spec).await {
+                error!(port_id = %p.id, error = %e, "OVN sync_port_update failed during binding activation");
+                return Err(ApiError::from(e));
+            }
+            st.metrics.inc_ovn();
+            if !p.device_id.is_empty() && p.device_owner.starts_with("compute:") {
+                crate::nova_notifier::spawn_vif_plugged_notifier(
+                    st.clone(),
+                    p.id.clone(),
+                    p.device_id.clone(),
+                );
+            }
         }
     }
     Ok((

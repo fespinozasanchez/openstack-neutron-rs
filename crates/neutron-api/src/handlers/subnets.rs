@@ -14,6 +14,7 @@ use neutron_db::{AllocationPool, HostRoute, SubnetRecord};
 use neutron_ovn::OvnSubnetDhcpSpec;
 use neutron_policy::PolicyTarget;
 use serde_json::{Value, json};
+use tracing::error;
 
 async fn ensure_metadata_port_for_subnet(st: &SharedState, s: &SubnetRecord) {
     if !st.cfg.ovn_metadata_enabled || s.ip_version != 4 || !s.enable_dhcp {
@@ -37,9 +38,13 @@ async fn ensure_metadata_port_for_subnet(st: &SharedState, s: &SubnetRecord) {
             .add_port_fixed_ip(&meta_port.id, &s.id, &s.network_id)
             .await
         {
-            let spec = crate::handlers::ports::build_ovn_port_spec(st, &updated).await;
-            let _ = st.ovn.sync_port_update(&spec).await;
-            st.metrics.inc_ovn();
+            if st.ml2.is_ovn_enabled() {
+                let spec = crate::handlers::ports::build_ovn_port_spec(st, &updated).await;
+                if let Err(e) = st.ovn.sync_port_update(&spec).await {
+                    error!(port_id = %updated.id, subnet_id = %s.id, error = %e, "OVN sync_port_update failed for metadata port");
+                }
+                st.metrics.inc_ovn();
+            }
         }
         return;
     }
@@ -65,9 +70,13 @@ async fn ensure_metadata_port_for_subnet(st: &SharedState, s: &SubnetRecord) {
         )
         .await
     {
-        let spec = crate::handlers::ports::build_ovn_port_spec(st, &meta_port).await;
-        let _ = st.ovn.sync_port_create(&spec).await;
-        st.metrics.inc_ovn();
+        if st.ml2.is_ovn_enabled() {
+            let spec = crate::handlers::ports::build_ovn_port_spec(st, &meta_port).await;
+            if let Err(e) = st.ovn.sync_port_create(&spec).await {
+                error!(port_id = %meta_port.id, subnet_id = %s.id, error = %e, "OVN sync_port_create failed for metadata port");
+            }
+            st.metrics.inc_ovn();
+        }
     }
 }
 
@@ -86,20 +95,29 @@ async fn cleanup_metadata_port_for_subnet(st: &SharedState, network_id: &str, su
         .collect();
     for mp in meta_ports {
         if mp.fixed_ips.len() <= 1 {
-            if db.delete_port(&mp.id).await.is_ok() {
-                let _ = st.ovn.sync_port_delete(&mp.id, &mp.network_id).await;
+            if db.delete_port(&mp.id).await.is_ok() && st.ml2.is_ovn_enabled() {
+                if let Err(e) = st.ovn.sync_port_delete(&mp.id, &mp.network_id).await {
+                    error!(port_id = %mp.id, subnet_id = %subnet_id, error = %e, "OVN sync_port_delete failed for metadata port");
+                }
                 st.metrics.inc_ovn();
             }
-        } else if let Ok(updated) = db.remove_port_fixed_ip_for_subnet(&mp.id, subnet_id).await {
+        } else if let Ok(updated) = db.remove_port_fixed_ip_for_subnet(&mp.id, subnet_id).await
+            && st.ml2.is_ovn_enabled()
+        {
             let spec = crate::handlers::ports::build_ovn_port_spec(st, &updated).await;
-            let _ = st.ovn.sync_port_update(&spec).await;
+            if let Err(e) = st.ovn.sync_port_update(&spec).await {
+                error!(port_id = %updated.id, subnet_id = %subnet_id, error = %e, "OVN sync_port_update failed during metadata port cleanup");
+            }
             st.metrics.inc_ovn();
         }
     }
 }
 
-async fn sync_subnet_dhcp_to_ovn(st: &SharedState, s: &SubnetRecord) {
-    let Ok(db) = st.db() else { return };
+async fn sync_subnet_dhcp_to_ovn(st: &SharedState, s: &SubnetRecord) -> Result<(), ApiError> {
+    if !st.ml2.is_ovn_enabled() {
+        return Ok(());
+    }
+    let db = st.db()?;
     let mtu = match db.get_network(&s.network_id).await {
         Ok(net) => {
             if net.mtu > 0 {
@@ -146,7 +164,11 @@ async fn sync_subnet_dhcp_to_ovn(st: &SharedState, s: &SubnetRecord) {
         revision_number: s.revision_number,
         port_ids,
     };
-    let _ = st.ovn.sync_subnet_dhcp(&spec).await;
+    if let Err(e) = st.ovn.sync_subnet_dhcp(&spec).await {
+        error!(subnet_id = %s.id, error = %e, "OVN sync_subnet_dhcp failed");
+        return Err(ApiError::from(e));
+    }
+    Ok(())
 }
 
 pub async fn list_subnets(
@@ -274,7 +296,14 @@ pub async fn create_subnet(
         .await?;
     if s.enable_dhcp {
         ensure_metadata_port_for_subnet(&st, &s).await;
-        sync_subnet_dhcp_to_ovn(&st, &s).await;
+        if let Err(e) = sync_subnet_dhcp_to_ovn(&st, &s).await {
+            error!(subnet_id = %s.id, "Rolling back subnet after OVN DHCP sync failure");
+            cleanup_metadata_port_for_subnet(&st, &s.network_id, &s.id).await;
+            if let Err(rb_err) = st.db()?.delete_subnet(&s.id).await {
+                error!(subnet_id = %s.id, error = %rb_err, "Rollback delete_subnet failed");
+            }
+            return Err(e);
+        }
     }
     Ok((
         StatusCode::CREATED,
@@ -328,7 +357,7 @@ pub async fn update_subnet(
     } else if existing.enable_dhcp {
         cleanup_metadata_port_for_subnet(&st, &s.network_id, &s.id).await;
     }
-    sync_subnet_dhcp_to_ovn(&st, &s).await;
+    sync_subnet_dhcp_to_ovn(&st, &s).await?;
     Ok((
         StatusCode::OK,
         standard_headers(),
@@ -348,7 +377,12 @@ pub async fn delete_subnet(
     }
     cleanup_metadata_port_for_subnet(&st, &existing.network_id, &id).await;
     st.db()?.delete_subnet(&id).await?;
-    let _ = st.ovn.sync_subnet_dhcp_delete(&id).await;
+    if st.ml2.is_ovn_enabled() {
+        if let Err(e) = st.ovn.sync_subnet_dhcp_delete(&id).await {
+            error!(subnet_id = %id, error = %e, "OVN sync_subnet_dhcp_delete failed");
+            return Err(ApiError::from(e));
+        }
+    }
     Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
 

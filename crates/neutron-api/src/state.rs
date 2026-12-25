@@ -1,4 +1,5 @@
 use crate::error::ApiError;
+use crate::ml2::MechanismDriverRegistry;
 use neutron_auth::TokenValidator;
 use neutron_config::NeutronConfig;
 use neutron_db::NeutronStore;
@@ -34,6 +35,7 @@ pub struct AppState {
     pub validator: Arc<dyn TokenValidator>,
     pub policy: PolicyEnforcer,
     pub ovn: Arc<dyn OvnBackend>,
+    pub ml2: MechanismDriverRegistry,
     pub metrics: Metrics,
 }
 
@@ -47,12 +49,14 @@ impl AppState {
         policy: PolicyEnforcer,
         ovn: Arc<dyn OvnBackend>,
     ) -> SharedState {
+        let ml2 = MechanismDriverRegistry::from_names(&cfg.mechanism_drivers);
         Arc::new(Self {
             cfg,
             db,
             validator,
             policy,
             ovn,
+            ml2,
             metrics: Metrics::default(),
         })
     }

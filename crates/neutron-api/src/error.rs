@@ -5,6 +5,7 @@ use axum::{
 };
 use neutron_auth::AuthError;
 use neutron_db::DbError;
+use neutron_ovn::ovsdb::OvnError;
 use neutron_policy::PolicyError;
 use serde_json::json;
 
@@ -58,6 +59,20 @@ impl ApiError {
             message: msg.into(),
         }
     }
+    pub fn no_network_available(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            err_type: "NoNetworkAvailable",
+            message: msg.into(),
+        }
+    }
+    pub fn mechanism_driver_error(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            err_type: "MechanismDriverError",
+            message: msg.into(),
+        }
+    }
 }
 
 impl From<AuthError> for ApiError {
@@ -81,8 +96,15 @@ impl From<DbError> for ApiError {
             DbError::NotFound(m) => Self::not_found(m),
             DbError::Conflict(m) => Self::conflict(m),
             DbError::BadRequest(m) => Self::bad_request(m),
+            DbError::NoNetworkAvailable(m) => Self::no_network_available(m),
             DbError::Sqlx(err) => Self::internal(format!("Database error: {err}")),
         }
+    }
+}
+
+impl From<OvnError> for ApiError {
+    fn from(e: OvnError) -> Self {
+        Self::mechanism_driver_error(e.to_string())
     }
 }
 

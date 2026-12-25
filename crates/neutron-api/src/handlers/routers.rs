@@ -17,6 +17,7 @@ use neutron_ovn::{
 };
 use neutron_policy::PolicyTarget;
 use serde_json::{Value, json};
+use tracing::error;
 
 async fn lookup_fip_external_mac(st: &SharedState, fip_id: &str) -> Option<String> {
     let db = st.db().ok()?;
@@ -184,23 +185,34 @@ async fn sync_router_gw_change(
     st: &SharedState,
     old_router: &RouterRecord,
     new_router: &RouterRecord,
-) {
+) -> Result<(), ApiError> {
+    if !st.ml2.is_ovn_enabled() {
+        return Ok(());
+    }
     let old_gw_net = old_router
         .external_gateway_info
         .as_ref()
         .and_then(|g| g["network_id"].as_str());
-    let _ = st
+    if let Err(e) = st
         .ovn
         .sync_router_gateway_clear(
             &old_router.id,
             old_router.gw_port_id.as_deref(),
             old_gw_net,
         )
-        .await;
+        .await
+    {
+        error!(router_id = %old_router.id, error = %e, "OVN sync_router_gateway_clear failed");
+        return Err(ApiError::from(e));
+    }
     if let Some(spec) = build_router_gateway_spec(st, new_router).await {
-        let _ = st.ovn.sync_router_gateway_set(&spec).await;
+        if let Err(e) = st.ovn.sync_router_gateway_set(&spec).await {
+            error!(router_id = %new_router.id, error = %e, "OVN sync_router_gateway_set failed");
+            return Err(ApiError::from(e));
+        }
     }
     st.metrics.inc_ovn();
+    Ok(())
 }
 
 pub async fn list_routers(
@@ -267,11 +279,24 @@ pub async fn create_router(
             req["flavor_id"].as_str(),
         )
         .await?;
-    let _ = st.ovn.sync_router_create(&r.id, &r.name).await;
-    if let Some(spec) = build_router_gateway_spec(&st, &r).await {
-        let _ = st.ovn.sync_router_gateway_set(&spec).await;
+    if st.ml2.is_ovn_enabled() {
+        if let Err(e) = st.ovn.sync_router_create(&r.id, &r.name).await {
+            error!(router_id = %r.id, error = %e, "OVN sync_router_create failed; rolling back DB record");
+            if let Err(rb_err) = st.db()?.delete_router(&r.id).await {
+                error!(router_id = %r.id, error = %rb_err, "Rollback delete_router failed");
+            }
+            return Err(ApiError::from(e));
+        }
+        if let Some(spec) = build_router_gateway_spec(&st, &r).await {
+            if let Err(e) = st.ovn.sync_router_gateway_set(&spec).await {
+                error!(router_id = %r.id, error = %e, "OVN sync_router_gateway_set failed; rolling back router");
+                let _ = st.ovn.sync_router_delete(&r.id).await;
+                let _ = st.db()?.delete_router(&r.id).await;
+                return Err(ApiError::from(e));
+            }
+        }
+        st.metrics.inc_ovn();
     }
-    st.metrics.inc_ovn();
     Ok((
         StatusCode::CREATED,
         standard_headers(),
@@ -318,11 +343,14 @@ pub async fn update_router(
         )
         .await?;
     if ext_gw.is_some() {
-        sync_router_gw_change(&st, &existing, &r).await;
+        sync_router_gw_change(&st, &existing, &r).await?;
     }
-    if routes.is_some() {
+    if routes.is_some() && st.ml2.is_ovn_enabled() {
         let specs = routes_to_ovn_specs(&r.routes);
-        let _ = st.ovn.sync_router_static_routes(&id, &specs).await;
+        if let Err(e) = st.ovn.sync_router_static_routes(&id, &specs).await {
+            error!(router_id = %id, error = %e, "OVN sync_router_static_routes failed");
+            return Err(ApiError::from(e));
+        }
         st.metrics.inc_ovn();
     }
     Ok((
@@ -343,8 +371,13 @@ pub async fn delete_router(
         return Err(ApiError::forbidden("Not allowed to delete router"));
     }
     st.db()?.delete_router(&id).await?;
-    let _ = st.ovn.sync_router_delete(&id).await;
-    st.metrics.inc_ovn();
+    if st.ml2.is_ovn_enabled() {
+        if let Err(e) = st.ovn.sync_router_delete(&id).await {
+            error!(router_id = %id, error = %e, "OVN sync_router_delete failed");
+            return Err(ApiError::from(e));
+        }
+        st.metrics.inc_ovn();
+    }
     Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
 
@@ -363,44 +396,54 @@ pub async fn add_router_interface(
         .db()?
         .add_router_interface(&id, body["subnet_id"].as_str(), body["port_id"].as_str())
         .await?;
-    if let Some(pid) = res["port_id"].as_str() {
-        if let Some(spec) = build_router_interface_spec(&st, &id, pid).await {
-            let _ = st.ovn.sync_router_interface_add(&spec).await;
-            st.metrics.inc_ovn();
-        }
-    }
-    let enable_snat = existing
-        .external_gateway_info
-        .as_ref()
-        .and_then(|g| g["enable_snat"].as_bool())
-        .unwrap_or(true);
-    if enable_snat && let Some(ext_ip) = existing
-        .external_gateway_info
-        .as_ref()
-        .and_then(|g| g["external_fixed_ips"].as_array())
-        .and_then(|arr| {
-            arr.iter()
-                .filter_map(|x| x["ip_address"].as_str())
-                .find(|ip| !ip.contains(':'))
-        })
-        && let Some(sub_ids) = res["subnet_ids"].as_array()
-        && let Ok(db) = st.db()
-    {
-        for sid in sub_ids.iter().filter_map(Value::as_str) {
-            if let Ok(sub) = db.get_subnet(sid).await && sub.ip_version == 4 {
-                let _ = st.ovn.sync_router_snat_add(&id, ext_ip, &sub.cidr).await;
+    if st.ml2.is_ovn_enabled() {
+        if let Some(pid) = res["port_id"].as_str() {
+            if let Some(spec) = build_router_interface_spec(&st, &id, pid).await {
+                if let Err(e) = st.ovn.sync_router_interface_add(&spec).await {
+                    error!(router_id = %id, port_id = %pid, error = %e, "OVN sync_router_interface_add failed");
+                    return Err(ApiError::from(e));
+                }
+                st.metrics.inc_ovn();
             }
         }
-    }
-    if let Some(spec) = build_router_gateway_spec(&st, &existing).await {
-        let _ = st
-            .ovn
-            .sync_router_gateway_options(
-                &spec.port_id,
-                spec.gateway_mtu,
-                spec.reside_on_redirect_chassis,
-            )
-            .await;
+        let enable_snat = existing
+            .external_gateway_info
+            .as_ref()
+            .and_then(|g| g["enable_snat"].as_bool())
+            .unwrap_or(true);
+        if enable_snat && let Some(ext_ip) = existing
+            .external_gateway_info
+            .as_ref()
+            .and_then(|g| g["external_fixed_ips"].as_array())
+            .and_then(|arr| {
+                arr.iter()
+                    .filter_map(|x| x["ip_address"].as_str())
+                    .find(|ip| !ip.contains(':'))
+            })
+            && let Some(sub_ids) = res["subnet_ids"].as_array()
+            && let Ok(db) = st.db()
+        {
+            for sid in sub_ids.iter().filter_map(Value::as_str) {
+                if let Ok(sub) = db.get_subnet(sid).await && sub.ip_version == 4 {
+                    if let Err(e) = st.ovn.sync_router_snat_add(&id, ext_ip, &sub.cidr).await {
+                        error!(router_id = %id, cidr = %sub.cidr, error = %e, "OVN sync_router_snat_add failed");
+                    }
+                }
+            }
+        }
+        if let Some(spec) = build_router_gateway_spec(&st, &existing).await {
+            if let Err(e) = st
+                .ovn
+                .sync_router_gateway_options(
+                    &spec.port_id,
+                    spec.gateway_mtu,
+                    spec.reside_on_redirect_chassis,
+                )
+                .await
+            {
+                error!(router_id = %id, gw_port_id = %spec.port_id, error = %e, "OVN sync_router_gateway_options failed");
+            }
+        }
     }
     Ok((StatusCode::OK, standard_headers(), Json(res)))
 }
@@ -420,28 +463,38 @@ pub async fn remove_router_interface(
         .db()?
         .remove_router_interface(&id, body["subnet_id"].as_str(), body["port_id"].as_str())
         .await?;
-    if let (Some(pid), Some(nid)) = (res["port_id"].as_str(), res["network_id"].as_str()) {
-        let _ = st.ovn.sync_router_interface_remove(&id, pid, nid).await;
-        st.metrics.inc_ovn();
-    }
-    if let Some(sub_ids) = res["subnet_ids"].as_array()
-        && let Ok(db) = st.db()
-    {
-        for sid in sub_ids.iter().filter_map(Value::as_str) {
-            if let Ok(sub) = db.get_subnet(sid).await && sub.ip_version == 4 {
-                let _ = st.ovn.sync_router_snat_remove(&id, &sub.cidr).await;
+    if st.ml2.is_ovn_enabled() {
+        if let (Some(pid), Some(nid)) = (res["port_id"].as_str(), res["network_id"].as_str()) {
+            if let Err(e) = st.ovn.sync_router_interface_remove(&id, pid, nid).await {
+                error!(router_id = %id, port_id = %pid, error = %e, "OVN sync_router_interface_remove failed");
+                return Err(ApiError::from(e));
+            }
+            st.metrics.inc_ovn();
+        }
+        if let Some(sub_ids) = res["subnet_ids"].as_array()
+            && let Ok(db) = st.db()
+        {
+            for sid in sub_ids.iter().filter_map(Value::as_str) {
+                if let Ok(sub) = db.get_subnet(sid).await && sub.ip_version == 4 {
+                    if let Err(e) = st.ovn.sync_router_snat_remove(&id, &sub.cidr).await {
+                        error!(router_id = %id, cidr = %sub.cidr, error = %e, "OVN sync_router_snat_remove failed");
+                    }
+                }
             }
         }
-    }
-    if let Some(spec) = build_router_gateway_spec(&st, &existing).await {
-        let _ = st
-            .ovn
-            .sync_router_gateway_options(
-                &spec.port_id,
-                spec.gateway_mtu,
-                spec.reside_on_redirect_chassis,
-            )
-            .await;
+        if let Some(spec) = build_router_gateway_spec(&st, &existing).await {
+            if let Err(e) = st
+                .ovn
+                .sync_router_gateway_options(
+                    &spec.port_id,
+                    spec.gateway_mtu,
+                    spec.reside_on_redirect_chassis,
+                )
+                .await
+            {
+                error!(router_id = %id, gw_port_id = %spec.port_id, error = %e, "OVN sync_router_gateway_options failed");
+            }
+        }
     }
     Ok((StatusCode::OK, standard_headers(), Json(res)))
 }
@@ -475,8 +528,13 @@ pub async fn add_extraroutes(
         .update_router(&id, None, None, None, Some(&routes), None)
         .await?;
     let specs = routes_to_ovn_specs(&r.routes);
-    let _ = st.ovn.sync_router_static_routes(&id, &specs).await;
-    st.metrics.inc_ovn();
+    if st.ml2.is_ovn_enabled() {
+        if let Err(e) = st.ovn.sync_router_static_routes(&id, &specs).await {
+            error!(router_id = %id, error = %e, "OVN sync_router_static_routes failed on add_extraroutes");
+            return Err(ApiError::from(e));
+        }
+        st.metrics.inc_ovn();
+    }
     Ok((
         StatusCode::OK,
         standard_headers(),
@@ -508,8 +566,13 @@ pub async fn remove_extraroutes(
         .update_router(&id, None, None, None, Some(&routes), None)
         .await?;
     let specs = routes_to_ovn_specs(&r.routes);
-    let _ = st.ovn.sync_router_static_routes(&id, &specs).await;
-    st.metrics.inc_ovn();
+    if st.ml2.is_ovn_enabled() {
+        if let Err(e) = st.ovn.sync_router_static_routes(&id, &specs).await {
+            error!(router_id = %id, error = %e, "OVN sync_router_static_routes failed on remove_extraroutes");
+            return Err(ApiError::from(e));
+        }
+        st.metrics.inc_ovn();
+    }
     Ok((
         StatusCode::OK,
         standard_headers(),
@@ -536,7 +599,7 @@ pub async fn add_external_gateways(
             .db()?
             .update_router(&id, None, None, None, None, Some(Some(g)))
             .await?;
-        sync_router_gw_change(&st, &cur, &updated).await;
+        sync_router_gw_change(&st, &cur, &updated).await?;
         updated
     } else {
         cur
@@ -567,7 +630,7 @@ pub async fn update_external_gateways(
             .db()?
             .update_router(&id, None, None, None, None, Some(Some(g)))
             .await?;
-        sync_router_gw_change(&st, &cur, &updated).await;
+        sync_router_gw_change(&st, &cur, &updated).await?;
         updated
     } else {
         cur
@@ -583,18 +646,47 @@ pub async fn remove_external_gateways(
     State(st): State<SharedState>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Json(_body): Json<Value>,
+    Json(body): Json<Value>,
 ) -> Result<impl IntoResponse, ApiError> {
     let auth = authenticate_and_enforce(&st, &headers, "update_router", &PolicyTarget::default()).await?;
     let cur = st.db()?.get_router(&id).await?;
     if !auth.is_owner(&cur.project_id) {
         return Err(ApiError::forbidden("Not allowed to update router"));
     }
-    let r = st
-        .db()?
-        .update_router(&id, None, None, None, None, Some(None))
-        .await?;
-    sync_router_gw_change(&st, &cur, &r).await;
+    // Match upstream neutron/db/l3_extra_gws_db.py:510-524:
+    // if `router.external_gateways` is absent or does not match the current gateway,
+    // leave the router untouched instead of unconditionally wiping its gateway.
+    let Some(gateways) = body
+        .get("router")
+        .and_then(|r| r.get("external_gateways"))
+        .and_then(Value::as_array)
+    else {
+        return Ok((
+            StatusCode::OK,
+            standard_headers(),
+            Json(json!({ "router": router_json(&cur, &st.cfg.default_availability_zones) })),
+        ));
+    };
+    let current_net_id = cur
+        .external_gateway_info
+        .as_ref()
+        .and_then(|g| g.get("network_id"))
+        .and_then(Value::as_str);
+    let matches_current = current_net_id.is_some_and(|cur_nid| {
+        gateways
+            .iter()
+            .any(|g| g.get("network_id").and_then(Value::as_str) == Some(cur_nid))
+    });
+    let r = if matches_current {
+        let updated = st
+            .db()?
+            .update_router(&id, None, None, None, None, Some(None))
+            .await?;
+        sync_router_gw_change(&st, &cur, &updated).await?;
+        updated
+    } else {
+        cur
+    };
     Ok((
         StatusCode::OK,
         standard_headers(),
@@ -672,22 +764,29 @@ pub async fn create_floatingip(
             req["description"].as_str().unwrap_or(""),
         )
         .await?;
-    if let (Some(rid), Some(fip_target), Some(port_id)) = (&f.router_id, &f.fixed_ip_address, &f.fixed_port_id) {
-        let external_mac = lookup_fip_external_mac(&st, &f.id).await;
-        let _ = st
-            .ovn
-            .sync_floatingip_associate(&OvnFloatingIpSpec {
-                fip_id: f.id.clone(),
-                router_id: rid.clone(),
-                network_id: f.floating_network_id.clone(),
-                floating_ip: f.floating_ip_address.clone(),
-                fixed_ip: fip_target.clone(),
-                port_id: port_id.clone(),
-                external_mac,
-                revision_number: f.revision_number,
-            })
-            .await;
-        st.metrics.inc_ovn();
+    if st.ml2.is_ovn_enabled() {
+        if let (Some(rid), Some(fip_target), Some(port_id)) = (&f.router_id, &f.fixed_ip_address, &f.fixed_port_id) {
+            let external_mac = lookup_fip_external_mac(&st, &f.id).await;
+            if let Err(e) = st
+                .ovn
+                .sync_floatingip_associate(&OvnFloatingIpSpec {
+                    fip_id: f.id.clone(),
+                    router_id: rid.clone(),
+                    network_id: f.floating_network_id.clone(),
+                    floating_ip: f.floating_ip_address.clone(),
+                    fixed_ip: fip_target.clone(),
+                    port_id: port_id.clone(),
+                    external_mac,
+                    revision_number: f.revision_number,
+                })
+                .await
+            {
+                error!(fip_id = %f.id, router_id = %rid, error = %e, "OVN sync_floatingip_associate failed; rolling back FIP");
+                let _ = st.db()?.delete_floatingip(&f.id).await;
+                return Err(ApiError::from(e));
+            }
+            st.metrics.inc_ovn();
+        }
     }
     Ok((
         StatusCode::CREATED,
@@ -722,26 +821,39 @@ pub async fn update_floatingip(
             req["description"].as_str(),
         )
         .await?;
-    if let Some(old_rid) = &prev.router_id {
-        let _ = st.ovn.sync_floatingip_disassociate(old_rid, &prev.floating_ip_address).await;
+    if st.ml2.is_ovn_enabled() {
+        if let Some(old_rid) = &prev.router_id {
+            if let Err(e) = st
+                .ovn
+                .sync_floatingip_disassociate(old_rid, &prev.floating_ip_address)
+                .await
+            {
+                error!(fip_id = %id, router_id = %old_rid, error = %e, "OVN sync_floatingip_disassociate failed on update");
+                return Err(ApiError::from(e));
+            }
+        }
+        if let (Some(rid), Some(fip_target), Some(port_id)) = (&f.router_id, &f.fixed_ip_address, &f.fixed_port_id) {
+            let external_mac = lookup_fip_external_mac(&st, &f.id).await;
+            if let Err(e) = st
+                .ovn
+                .sync_floatingip_associate(&OvnFloatingIpSpec {
+                    fip_id: f.id.clone(),
+                    router_id: rid.clone(),
+                    network_id: f.floating_network_id.clone(),
+                    floating_ip: f.floating_ip_address.clone(),
+                    fixed_ip: fip_target.clone(),
+                    port_id: port_id.clone(),
+                    external_mac,
+                    revision_number: f.revision_number,
+                })
+                .await
+            {
+                error!(fip_id = %f.id, router_id = %rid, error = %e, "OVN sync_floatingip_associate failed on update");
+                return Err(ApiError::from(e));
+            }
+        }
+        st.metrics.inc_ovn();
     }
-    if let (Some(rid), Some(fip_target), Some(port_id)) = (&f.router_id, &f.fixed_ip_address, &f.fixed_port_id) {
-        let external_mac = lookup_fip_external_mac(&st, &f.id).await;
-        let _ = st
-            .ovn
-            .sync_floatingip_associate(&OvnFloatingIpSpec {
-                fip_id: f.id.clone(),
-                router_id: rid.clone(),
-                network_id: f.floating_network_id.clone(),
-                floating_ip: f.floating_ip_address.clone(),
-                fixed_ip: fip_target.clone(),
-                port_id: port_id.clone(),
-                external_mac,
-                revision_number: f.revision_number,
-            })
-            .await;
-    }
-    st.metrics.inc_ovn();
     Ok((
         StatusCode::OK,
         standard_headers(),
@@ -760,12 +872,18 @@ pub async fn delete_floatingip(
         return Err(ApiError::forbidden("Not allowed to delete floating IP"));
     }
     let deleted = st.db()?.delete_floatingip(&id).await?;
-    if let Some(rid) = &deleted.router_id {
-        let _ = st
-            .ovn
-            .sync_floatingip_disassociate(rid, &deleted.floating_ip_address)
-            .await;
-        st.metrics.inc_ovn();
+    if st.ml2.is_ovn_enabled() {
+        if let Some(rid) = &deleted.router_id {
+            if let Err(e) = st
+                .ovn
+                .sync_floatingip_disassociate(rid, &deleted.floating_ip_address)
+                .await
+            {
+                error!(fip_id = %deleted.id, router_id = %rid, error = %e, "OVN sync_floatingip_disassociate failed on delete");
+                return Err(ApiError::from(e));
+            }
+            st.metrics.inc_ovn();
+        }
     }
     Ok((StatusCode::NO_CONTENT, standard_headers()))
 }

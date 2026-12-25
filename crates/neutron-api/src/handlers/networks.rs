@@ -10,8 +10,10 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
 };
+use neutron_db::Ml2AllocationConfig;
 use neutron_policy::PolicyTarget;
 use serde_json::{Value, json};
+use tracing::error;
 
 pub async fn list_networks(
     State(st): State<SharedState>,
@@ -90,6 +92,30 @@ pub async fn create_network(
     let req = body
         .get("network")
         .ok_or_else(|| ApiError::bad_request("Missing 'network' body"))?;
+
+    // Attribute-level RBAC enforcement (prevent non-admin spoofing of provider/external attributes)
+    if req.get("provider:network_type").is_some_and(|v| !v.is_null())
+        || req.get("provider:physical_network").is_some_and(|v| !v.is_null())
+        || req.get("provider:segmentation_id").is_some_and(|v| !v.is_null())
+    {
+        authenticate_and_enforce(
+            &st,
+            &headers,
+            "create_network:provider:network_type",
+            &PolicyTarget::default(),
+        )
+        .await?;
+    }
+    if req.get("router:external").and_then(|v| v.as_bool()) == Some(true) {
+        authenticate_and_enforce(
+            &st,
+            &headers,
+            "create_network:router:external",
+            &PolicyTarget::default(),
+        )
+        .await?;
+    }
+
     let pid = req["project_id"]
         .as_str()
         .or_else(|| req["tenant_id"].as_str())
@@ -111,6 +137,14 @@ pub async fn create_network(
     let seg_id = req["provider:segmentation_id"].as_i64().map(|v| v as i32);
     let dns_domain = req["dns_domain"].as_str();
     let qos_id = req["qos_policy_id"].as_str();
+    let ml2_cfg = Ml2AllocationConfig {
+        type_drivers: &st.cfg.type_drivers,
+        flat_networks: &st.cfg.flat_networks,
+        network_vlan_ranges: &st.cfg.network_vlan_ranges,
+        geneve_vni_ranges: &st.cfg.geneve_vni_ranges,
+        vxlan_vni_ranges: &st.cfg.vxlan_vni_ranges,
+        gre_tunnel_id_ranges: &st.cfg.gre_tunnel_id_ranges,
+    };
 
     let n = st
         .db()?
@@ -128,20 +162,30 @@ pub async fn create_network(
             seg_id,
             dns_domain,
             qos_id,
+            &ml2_cfg,
         )
         .await?;
-    let seg = n.segments.first();
-    let _ = st
-        .ovn
-        .sync_network_create(
-            &n.id,
-            &n.name,
-            seg.map(|s| s.network_type.as_str()),
-            seg.and_then(|s| s.physical_network.as_deref()),
-            seg.and_then(|s| s.segmentation_id),
-        )
-        .await;
-    st.metrics.inc_ovn();
+    if st.ml2.is_ovn_enabled() {
+        let seg = n.segments.first();
+        if let Err(e) = st
+            .ovn
+            .sync_network_create(
+                &n.id,
+                &n.name,
+                seg.map(|s| s.network_type.as_str()),
+                seg.and_then(|s| s.physical_network.as_deref()),
+                seg.and_then(|s| s.segmentation_id),
+            )
+            .await
+        {
+            error!(network_id = %n.id, error = %e, "OVN sync_network_create failed; rolling back DB record");
+            if let Err(rb_err) = st.db()?.delete_network(&n.id).await {
+                error!(network_id = %n.id, error = %rb_err, "Rollback delete_network failed");
+            }
+            return Err(ApiError::from(e));
+        }
+        st.metrics.inc_ovn();
+    }
 
     Ok((
         StatusCode::CREATED,
@@ -164,6 +208,15 @@ pub async fn update_network(
     let req = body
         .get("network")
         .ok_or_else(|| ApiError::bad_request("Missing 'network' body"))?;
+    if req.get("router:external").is_some_and(|v| !v.is_null()) {
+        authenticate_and_enforce(
+            &st,
+            &headers,
+            "update_network:router:external",
+            &PolicyTarget::default().with("project_id", existing.project_id.clone()),
+        )
+        .await?;
+    }
     let dns_domain = req
         .get("dns_domain")
         .map(|v| if v.is_null() { None } else { v.as_str() });
@@ -186,11 +239,17 @@ pub async fn update_network(
             qos_policy_id,
         )
         .await?;
-    let _ = st
-        .ovn
-        .sync_network_update(&n.id, &n.name, n.revision_number)
-        .await;
-    st.metrics.inc_ovn();
+    if st.ml2.is_ovn_enabled() {
+        if let Err(e) = st
+            .ovn
+            .sync_network_update(&n.id, &n.name, n.revision_number)
+            .await
+        {
+            error!(network_id = %n.id, error = %e, "OVN sync_network_update failed");
+            return Err(ApiError::from(e));
+        }
+        st.metrics.inc_ovn();
+    }
     Ok((
         StatusCode::OK,
         standard_headers(),
@@ -218,11 +277,18 @@ pub async fn delete_network(
         .map(|s| s.id)
         .collect();
     st.db()?.delete_network(&id).await?;
-    for sid in subnet_ids {
-        let _ = st.ovn.sync_subnet_dhcp_delete(&sid).await;
+    if st.ml2.is_ovn_enabled() {
+        for sid in subnet_ids {
+            if let Err(e) = st.ovn.sync_subnet_dhcp_delete(&sid).await {
+                error!(network_id = %id, subnet_id = %sid, error = %e, "OVN sync_subnet_dhcp_delete failed");
+            }
+        }
+        if let Err(e) = st.ovn.sync_network_delete(&id).await {
+            error!(network_id = %id, error = %e, "OVN sync_network_delete failed");
+            return Err(ApiError::from(e));
+        }
+        st.metrics.inc_ovn();
     }
-    let _ = st.ovn.sync_network_delete(&id).await;
-    st.metrics.inc_ovn();
     Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
 

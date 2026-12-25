@@ -5,9 +5,10 @@ use neutron_api::{AppState, build_router};
 use neutron_auth::{KeystoneHttpValidator, TokenValidator};
 use neutron_config::NeutronConfig;
 use neutron_db::NeutronStore;
+use neutron_ovn::ovsdb::OvsdbTlsConfig;
 use neutron_ovn::{LiveOvnClient, NoopOvnBackend, OvnBackend};
 use neutron_policy::PolicyEnforcer;
-use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{net::SocketAddr, path::Path, path::PathBuf, sync::Arc, time::Duration};
 use tracing::{info, warn};
 
 async fn shutdown_signal() {
@@ -114,30 +115,68 @@ async fn main() -> Result<()> {
         .context("failed to initialize Keystone token validator")?,
     );
 
-    let ovn: Arc<dyn OvnBackend> = if !cfg.ovn_nb_connections.is_empty() {
+    let policy = match cfg.policy_file.as_deref() {
+        Some(pf) if Path::new(pf).exists() => {
+            let loaded = PolicyEnforcer::load_file(pf)
+                .with_context(|| format!("failed to parse policy file {pf}"))?;
+            info!(policy_file = %pf, rules = loaded.rule_count(), "loaded oslo.policy overrides");
+            loaded
+        }
+        Some(pf) => {
+            warn!(policy_file = %pf, "configured policy_file not found; using built-in 2026.2 defaults");
+            PolicyEnforcer::default()
+        }
+        None => PolicyEnforcer::default(),
+    };
+
+    let ovn_enabled = cfg
+        .mechanism_drivers
+        .iter()
+        .any(|d| d.trim().eq_ignore_ascii_case("ovn"));
+
+    let ovn: Arc<dyn OvnBackend> = if ovn_enabled && !cfg.ovn_nb_connections.is_empty() {
+        let nb_tls = OvsdbTlsConfig::from_opts(
+            cfg.ovn_nb_private_key.clone(),
+            cfg.ovn_nb_certificate.clone(),
+            cfg.ovn_nb_ca_cert.clone(),
+        );
+        let sb_tls = OvsdbTlsConfig::from_opts(
+            cfg.ovn_sb_private_key.clone(),
+            cfg.ovn_sb_certificate.clone(),
+            cfg.ovn_sb_ca_cert.clone(),
+        );
         info!(
             nb = ?cfg.ovn_nb_connections,
             sb = ?cfg.ovn_sb_connections,
+            nb_tls = nb_tls.is_some(),
+            sb_tls = sb_tls.is_some(),
+            mechanism_drivers = ?cfg.mechanism_drivers,
+            type_drivers = ?cfg.type_drivers,
             "enabling live OVN OVSDB backend"
         );
-        Arc::new(LiveOvnClient::new(
-            cfg.ovn_nb_connections.clone(),
-            cfg.ovn_sb_connections.clone(),
-        ))
+        Arc::new(
+            LiveOvnClient::with_tls(
+                cfg.ovn_nb_connections.clone(),
+                cfg.ovn_sb_connections.clone(),
+                nb_tls,
+                sb_tls,
+            )
+            .with_agent_down_time(cfg.agent_down_time),
+        )
+    } else if !ovn_enabled {
+        info!(
+            mechanism_drivers = ?cfg.mechanism_drivers,
+            "OVN mechanism driver not enabled; using NoopOvnBackend"
+        );
+        Arc::new(NoopOvnBackend)
     } else {
         warn!("No OVN NB connection configured; using NoopOvnBackend");
         Arc::new(NoopOvnBackend)
     };
 
-    let state = AppState::new(
-        cfg.clone(),
-        db,
-        validator,
-        PolicyEnforcer::default(),
-        ovn,
-    );
+    let state = AppState::new(cfg.clone(), db, validator, policy, ovn);
 
-    if !cfg.ovn_sb_connections.is_empty() {
+    if ovn_enabled && !cfg.ovn_sb_connections.is_empty() {
         neutron_api::nova_notifier::spawn_sb_port_status_watcher(state.clone());
     }
 

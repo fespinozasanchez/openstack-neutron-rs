@@ -13,6 +13,7 @@ use axum::{
 use neutron_ovn::OvnSgRuleSpec;
 use neutron_policy::PolicyTarget;
 use serde_json::{Value, json};
+use tracing::error;
 
 pub async fn list_security_groups(
     State(st): State<SharedState>,
@@ -76,8 +77,16 @@ pub async fn create_security_group(
             req["stateful"].as_bool().unwrap_or(true),
         )
         .await?;
-    let _ = st.ovn.sync_sg_create(&g.id, &g.name).await;
-    st.metrics.inc_ovn();
+    if st.ml2.is_ovn_enabled() {
+        if let Err(e) = st.ovn.sync_sg_create(&g.id, &g.name).await {
+            error!(sg_id = %g.id, error = %e, "OVN sync_sg_create failed; rolling back DB record");
+            if let Err(rb_err) = st.db()?.delete_security_group(&g.id).await {
+                error!(sg_id = %g.id, error = %rb_err, "Rollback delete_security_group failed");
+            }
+            return Err(ApiError::from(e));
+        }
+        st.metrics.inc_ovn();
+    }
     Ok((
         StatusCode::CREATED,
         standard_headers(),
@@ -126,11 +135,18 @@ pub async fn delete_security_group(
         return Err(ApiError::forbidden("Not allowed to delete security group"));
     }
     let deleted_remote_rules = st.db()?.delete_security_group(&id).await?;
-    for (rule_id, rule_sg_id) in deleted_remote_rules {
-        let _ = st.ovn.sync_sg_rule_delete(&rule_id, &rule_sg_id).await;
+    if st.ml2.is_ovn_enabled() {
+        for (rule_id, rule_sg_id) in deleted_remote_rules {
+            if let Err(e) = st.ovn.sync_sg_rule_delete(&rule_id, &rule_sg_id).await {
+                error!(sg_id = %id, rule_id = %rule_id, error = %e, "OVN sync_sg_rule_delete failed");
+            }
+        }
+        if let Err(e) = st.ovn.sync_sg_delete(&id).await {
+            error!(sg_id = %id, error = %e, "OVN sync_sg_delete failed");
+            return Err(ApiError::from(e));
+        }
+        st.metrics.inc_ovn();
     }
-    let _ = st.ovn.sync_sg_delete(&id).await;
-    st.metrics.inc_ovn();
     Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
 
@@ -218,20 +234,29 @@ pub async fn create_security_group_rule(
         )
         .await?;
 
-    let _ = st
-        .ovn
-        .sync_sg_rule_create(&OvnSgRuleSpec {
-            rule_id: r.id.clone(),
-            sg_id: r.security_group_id.clone(),
-            direction: r.direction.clone(),
-            ethertype: r.ethertype.clone(),
-            protocol: r.protocol.clone(),
-            port_range_min: r.port_range_min,
-            port_range_max: r.port_range_max,
-            remote_ip_prefix: r.remote_ip_prefix.clone(),
-        })
-        .await;
-    st.metrics.inc_ovn();
+    if st.ml2.is_ovn_enabled() {
+        if let Err(e) = st
+            .ovn
+            .sync_sg_rule_create(&OvnSgRuleSpec {
+                rule_id: r.id.clone(),
+                sg_id: r.security_group_id.clone(),
+                direction: r.direction.clone(),
+                ethertype: r.ethertype.clone(),
+                protocol: r.protocol.clone(),
+                port_range_min: r.port_range_min,
+                port_range_max: r.port_range_max,
+                remote_ip_prefix: r.remote_ip_prefix.clone(),
+                remote_group_id: r.remote_group_id.clone(),
+                remote_address_group_id: r.remote_address_group_id.clone(),
+            })
+            .await
+        {
+            error!(rule_id = %r.id, sg_id = %r.security_group_id, error = %e, "OVN sync_sg_rule_create failed; rolling back DB record");
+            let _ = st.db()?.delete_security_group_rule(&r.id).await;
+            return Err(ApiError::from(e));
+        }
+        st.metrics.inc_ovn();
+    }
 
     Ok((
         StatusCode::CREATED,
@@ -257,8 +282,13 @@ pub async fn delete_security_group_rule(
         return Err(ApiError::forbidden("Not allowed to delete security group rule"));
     }
     let deleted = st.db()?.delete_security_group_rule(&id).await?;
-    let _ = st.ovn.sync_sg_rule_delete(&deleted.id, &deleted.security_group_id).await;
-    st.metrics.inc_ovn();
+    if st.ml2.is_ovn_enabled() {
+        if let Err(e) = st.ovn.sync_sg_rule_delete(&deleted.id, &deleted.security_group_id).await {
+            error!(rule_id = %deleted.id, sg_id = %deleted.security_group_id, error = %e, "OVN sync_sg_rule_delete failed");
+            return Err(ApiError::from(e));
+        }
+        st.metrics.inc_ovn();
+    }
     Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
 
@@ -324,7 +354,13 @@ pub async fn create_address_group(
             &addrs,
         )
         .await?;
-    let _ = st.ovn.sync_address_group_upsert(&g.id, &g.addresses).await;
+    if st.ml2.is_ovn_enabled() {
+        if let Err(e) = st.ovn.sync_address_group_upsert(&g.id, &g.addresses).await {
+            error!(group_id = %g.id, error = %e, "OVN sync_address_group_upsert failed; rolling back");
+            let _ = st.db()?.delete_address_group(&g.id).await;
+            return Err(ApiError::from(e));
+        }
+    }
     Ok((
         StatusCode::CREATED,
         standard_headers(),
@@ -373,7 +409,12 @@ pub async fn add_address_group_addresses(
         .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
         .unwrap_or_default();
     let g = st.db()?.mutate_address_group_addresses(&id, &addrs, true).await?;
-    let _ = st.ovn.sync_address_group_upsert(&g.id, &g.addresses).await;
+    if st.ml2.is_ovn_enabled() {
+        if let Err(e) = st.ovn.sync_address_group_upsert(&g.id, &g.addresses).await {
+            error!(group_id = %g.id, error = %e, "OVN sync_address_group_upsert failed on add_addresses");
+            return Err(ApiError::from(e));
+        }
+    }
     Ok((
         StatusCode::OK,
         standard_headers(),
@@ -397,7 +438,12 @@ pub async fn remove_address_group_addresses(
         .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
         .unwrap_or_default();
     let g = st.db()?.mutate_address_group_addresses(&id, &addrs, false).await?;
-    let _ = st.ovn.sync_address_group_upsert(&g.id, &g.addresses).await;
+    if st.ml2.is_ovn_enabled() {
+        if let Err(e) = st.ovn.sync_address_group_upsert(&g.id, &g.addresses).await {
+            error!(group_id = %g.id, error = %e, "OVN sync_address_group_upsert failed on remove_addresses");
+            return Err(ApiError::from(e));
+        }
+    }
     Ok((
         StatusCode::OK,
         standard_headers(),
@@ -416,7 +462,12 @@ pub async fn delete_address_group(
         return Err(ApiError::forbidden("Not allowed to delete address group"));
     }
     st.db()?.delete_address_group(&id).await?;
-    let _ = st.ovn.sync_address_group_delete(&id).await;
+    if st.ml2.is_ovn_enabled() {
+        if let Err(e) = st.ovn.sync_address_group_delete(&id).await {
+            error!(group_id = %id, error = %e, "OVN sync_address_group_delete failed");
+            return Err(ApiError::from(e));
+        }
+    }
     Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
 
