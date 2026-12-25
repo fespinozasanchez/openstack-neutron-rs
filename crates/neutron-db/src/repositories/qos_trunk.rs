@@ -845,6 +845,28 @@ impl NeutronStore {
             .ok_or_else(|| DbError::NotFound(format!("Trunk {id}")))
     }
 
+    /// Returns `(parent_port_id, vlan_tag)` when `port_id` is registered as a trunk subport.
+    pub async fn get_subport_parent(&self, port_id: &str) -> Result<Option<(String, i32)>, DbError> {
+        let row = sqlx::query(
+            "SELECT t.port_id AS parent_port_id, sp.segmentation_id
+             FROM subports sp
+             JOIN trunks t ON t.id = sp.trunk_id
+             WHERE sp.port_id = ?
+             LIMIT 1",
+        )
+        .bind(port_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(r) => {
+                let parent_port_id: String = r.try_get("parent_port_id")?;
+                let vlan_tag: i32 = r.try_get("segmentation_id")?;
+                Ok(Some((parent_port_id, vlan_tag)))
+            }
+            None => Ok(None),
+        }
+    }
+
     pub async fn update_trunk(
         &self,
         id: &str,

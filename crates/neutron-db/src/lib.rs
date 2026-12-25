@@ -6,4 +6,7 @@ pub mod store;
 
 pub use error::DbError;
 pub use models::*;
+pub use repositories::networks::{
+    Ml2AllocationConfig, parse_id_ranges, parse_vlan_ranges, validate_segment_request,
+};
 pub use store::NeutronStore;

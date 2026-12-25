@@ -8,6 +8,8 @@ pub enum DbError {
     Conflict(String),
     #[error("Bad request: {0}")]
     BadRequest(String),
+    #[error("No network available: {0}")]
+    NoNetworkAvailable(String),
     #[error("Database error: {0}")]
     Sqlx(#[from] sqlx::Error),
 }

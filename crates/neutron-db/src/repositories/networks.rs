@@ -8,6 +8,218 @@ use sqlx::{MySql, Row};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
+/// ML2 type-driver segment allocation configuration passed from `NeutronConfig`.
+#[derive(Debug, Clone)]
+pub struct Ml2AllocationConfig<'a> {
+    pub type_drivers: &'a [String],
+    pub flat_networks: &'a [String],
+    pub network_vlan_ranges: &'a [String],
+    pub geneve_vni_ranges: &'a [String],
+    pub vxlan_vni_ranges: &'a [String],
+    pub gre_tunnel_id_ranges: &'a [String],
+}
+
+impl Default for Ml2AllocationConfig<'static> {
+    fn default() -> Self {
+        Self {
+            type_drivers: &[],
+            flat_networks: &[],
+            network_vlan_ranges: &[],
+            geneve_vni_ranges: &[],
+            vxlan_vni_ranges: &[],
+            gre_tunnel_id_ranges: &[],
+        }
+    }
+}
+
+/// Parses numeric ML2 ranges like `"100:200"` into `(min, max)` inclusive bounds.
+pub fn parse_id_ranges(raw: &[String]) -> Result<Vec<(i32, i32)>, DbError> {
+    let mut out = Vec::new();
+    for entry in raw {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((min_s, max_s)) = trimmed.split_once(':') else {
+            return Err(DbError::BadRequest(format!(
+                "Invalid ML2 segment range '{trimmed}': expected min:max"
+            )));
+        };
+        let min = min_s.trim().parse::<i32>().map_err(|_| {
+            DbError::BadRequest(format!("Invalid ML2 range minimum in '{trimmed}'"))
+        })?;
+        let max = max_s.trim().parse::<i32>().map_err(|_| {
+            DbError::BadRequest(format!("Invalid ML2 range maximum in '{trimmed}'"))
+        })?;
+        if min > max || min < 1 {
+            return Err(DbError::BadRequest(format!(
+                "Invalid ML2 segment range '{trimmed}': min must be >= 1 and <= max"
+            )));
+        }
+        out.push((min, max));
+    }
+    Ok(out)
+}
+
+/// Parses `network_vlan_ranges` entries (`"physnet"` or `"physnet:min:max"`).
+pub fn parse_vlan_ranges(raw: &[String]) -> Result<Vec<(String, Option<(i32, i32)>)>, DbError> {
+    let mut out = Vec::new();
+    for entry in raw {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split(':').collect();
+        match parts.as_slice() {
+            [phys] => {
+                let name = phys.trim();
+                if name.is_empty() {
+                    return Err(DbError::BadRequest(format!(
+                        "Invalid VLAN range '{trimmed}': empty physical_network"
+                    )));
+                }
+                out.push((name.to_string(), None));
+            }
+            [phys, min_s, max_s] => {
+                let name = phys.trim();
+                let min = min_s.trim().parse::<i32>().map_err(|_| {
+                    DbError::BadRequest(format!("Invalid VLAN range minimum in '{trimmed}'"))
+                })?;
+                let max = max_s.trim().parse::<i32>().map_err(|_| {
+                    DbError::BadRequest(format!("Invalid VLAN range maximum in '{trimmed}'"))
+                })?;
+                if name.is_empty() || !(1..=4094).contains(&min) || !(1..=4094).contains(&max) || min > max {
+                    return Err(DbError::BadRequest(format!(
+                        "Invalid VLAN range '{trimmed}': expected physnet:1..4094:min<=max"
+                    )));
+                }
+                out.push((name.to_string(), Some((min, max))));
+            }
+            _ => {
+                return Err(DbError::BadRequest(format!(
+                    "Invalid VLAN range '{trimmed}': expected physnet or physnet:min:max"
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Validates a flat/vlan `physical_network` and optional `segmentation_id` against ML2 config.
+pub fn validate_segment_request(
+    network_type: &str,
+    physical_network: Option<&str>,
+    segmentation_id: Option<i32>,
+    ml2: &Ml2AllocationConfig<'_>,
+) -> Result<(), DbError> {
+    if !ml2.type_drivers.is_empty()
+        && !ml2
+            .type_drivers
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(network_type))
+    {
+        return Err(DbError::BadRequest(format!(
+            "Invalid input for provider:network_type: '{network_type}' is not enabled in type_drivers"
+        )));
+    }
+    match network_type {
+        "local" => {
+            if physical_network.is_some() || segmentation_id.is_some() {
+                return Err(DbError::BadRequest(
+                    "Invalid input for local network: physical_network and segmentation_id must not be set".into(),
+                ));
+            }
+        }
+        "flat" => {
+            let phys = physical_network.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+                DbError::BadRequest(
+                    "Invalid input: provider:physical_network is required for flat networks".into(),
+                )
+            })?;
+            if segmentation_id.is_some() {
+                return Err(DbError::BadRequest(
+                    "Invalid input: provider:segmentation_id is not allowed for flat networks".into(),
+                ));
+            }
+            let allowed = ml2.flat_networks.iter().any(|f| f == "*" || f == phys);
+            if !allowed {
+                return Err(DbError::BadRequest(format!(
+                    "Invalid input for operation: physical_network '{phys}' unknown for flat provider network."
+                )));
+            }
+        }
+        "vlan" => {
+            let phys = physical_network.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+                DbError::BadRequest(
+                    "Invalid input: provider:physical_network is required for vlan networks".into(),
+                )
+            })?;
+            let ranges = parse_vlan_ranges(ml2.network_vlan_ranges)?;
+            let phys_ranges: Vec<_> = ranges.iter().filter(|(p, _)| p == phys).collect();
+            if phys_ranges.is_empty() {
+                return Err(DbError::BadRequest(format!(
+                    "Invalid input for operation: physical_network '{phys}' unknown for VLAN provider network."
+                )));
+            }
+            if let Some(vid) = segmentation_id {
+                if !(1..=4094).contains(&vid) {
+                    return Err(DbError::BadRequest(format!(
+                        "Invalid input for provider:segmentation_id: VLAN ID {vid} must be between 1 and 4094"
+                    )));
+                }
+            }
+        }
+        "vxlan" => {
+            if physical_network.is_some() {
+                return Err(DbError::BadRequest(
+                    "Invalid input: provider:physical_network is not allowed for vxlan networks".into(),
+                ));
+            }
+            if let Some(vni) = segmentation_id {
+                if !(1..=16_777_215).contains(&vni) {
+                    return Err(DbError::BadRequest(format!(
+                        "Invalid input for provider:segmentation_id: VXLAN VNI {vni} out of range (1..16777215)"
+                    )));
+                }
+            }
+        }
+        "geneve" => {
+            if physical_network.is_some() {
+                return Err(DbError::BadRequest(
+                    "Invalid input: provider:physical_network is not allowed for geneve networks".into(),
+                ));
+            }
+            if let Some(vni) = segmentation_id {
+                if !(1..=16_777_215).contains(&vni) {
+                    return Err(DbError::BadRequest(format!(
+                        "Invalid input for provider:segmentation_id: Geneve VNI {vni} out of range (1..16777215)"
+                    )));
+                }
+            }
+        }
+        "gre" => {
+            if physical_network.is_some() {
+                return Err(DbError::BadRequest(
+                    "Invalid input: provider:physical_network is not allowed for gre networks".into(),
+                ));
+            }
+            if let Some(gid) = segmentation_id {
+                if gid < 1 {
+                    return Err(DbError::BadRequest(format!(
+                        "Invalid input for provider:segmentation_id: GRE tunnel ID {gid} must be >= 1"
+                    )));
+                }
+            }
+        }
+        other => {
+            return Err(DbError::BadRequest(format!(
+                "Invalid input for provider:network_type: unknown network type '{other}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl NeutronStore {
     pub async fn list_networks(&self) -> Result<Vec<NetworkRecord>, DbError> {
         let rows = sqlx::query(
@@ -137,10 +349,24 @@ impl NeutronStore {
         segmentation_id: Option<i32>,
         dns_domain: Option<&str>,
         qos_policy_id: Option<&str>,
+        ml2: &Ml2AllocationConfig<'_>,
     ) -> Result<NetworkRecord, DbError> {
+        validate_segment_request(network_type, physical_network, segmentation_id, ml2)?;
+        let seg_id = self
+            .allocate_network_segment(network_type, physical_network, segmentation_id, ml2)
+            .await?;
+
         let id = Uuid::new_v4().to_string();
-        let std_id = self.create_standard_attr("networks", description).await?;
-        sqlx::query::<MySql>(
+        let std_id = match self.create_standard_attr("networks", description).await {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = self
+                    .release_network_segment(network_type, physical_network, seg_id)
+                    .await;
+                return Err(e);
+            }
+        };
+        if let Err(e) = sqlx::query::<MySql>(
             "INSERT INTO networks
              (project_id, id, name, status, admin_state_up, standard_attr_id, availability_zone_hints, mtu)
              VALUES (?, ?, ?, 'ACTIVE', ?, ?, '[]', ?)",
@@ -153,7 +379,14 @@ impl NeutronStore {
         .bind(mtu)
         .execute(&self.pool)
         .await
-        .map_err(map_conflict)?;
+        .map_err(map_conflict)
+        {
+            let _ = self
+                .release_network_segment(network_type, physical_network, seg_id)
+                .await;
+            let _ = self.delete_standard_attr(std_id).await;
+            return Err(e);
+        }
 
         let _ = sqlx::query::<MySql>(
             "INSERT INTO networksecuritybindings (network_id, port_security_enabled) VALUES (?, ?)",
@@ -210,34 +443,8 @@ impl NeutronStore {
             .await;
         }
 
-        // Allocate segment
-        let seg_id = match (network_type, segmentation_id) {
-            (_, Some(s)) => Some(s),
-            ("geneve", None) => {
-                let row = sqlx::query(
-                    "SELECT geneve_vni FROM ml2_geneve_allocations WHERE allocated = 0 LIMIT 1",
-                )
-                .fetch_optional(&self.pool)
-                .await
-                .ok()
-                .flatten();
-                if let Some(r) = row {
-                    let vni: i32 = r.try_get("geneve_vni")?;
-                    let _ = sqlx::query::<MySql>(
-                        "UPDATE ml2_geneve_allocations SET allocated = 1 WHERE geneve_vni = ?",
-                    )
-                    .bind(vni)
-                    .execute(&self.pool)
-                    .await;
-                    Some(vni)
-                } else {
-                    Some(100)
-                }
-            }
-            _ => None,
-        };
         let seg_std = self.create_standard_attr("networksegments", "").await?;
-        let _ = sqlx::query::<MySql>(
+        sqlx::query::<MySql>(
             "INSERT INTO networksegments
              (id, network_id, network_type, physical_network, segmentation_id, is_dynamic, segment_index, standard_attr_id)
              VALUES (?, ?, ?, ?, ?, 0, 0, ?)",
@@ -249,9 +456,258 @@ impl NeutronStore {
         .bind(seg_id)
         .bind(seg_std)
         .execute(&self.pool)
-        .await;
+        .await
+        .map_err(map_conflict)?;
 
         self.get_network(&id).await
+    }
+
+    async fn allocate_network_segment(
+        &self,
+        network_type: &str,
+        physical_network: Option<&str>,
+        requested_id: Option<i32>,
+        ml2: &Ml2AllocationConfig<'_>,
+    ) -> Result<Option<i32>, DbError> {
+        match network_type {
+            "local" | "flat" => Ok(None),
+            "vlan" => {
+                let phys = physical_network.ok_or_else(|| {
+                    DbError::BadRequest("physical_network required for vlan".into())
+                })?;
+                if let Some(vid) = requested_id {
+                    let res = sqlx::query::<MySql>(
+                        "UPDATE ml2_vlan_allocations SET allocated = 1
+                         WHERE physical_network = ? AND vlan_id = ? AND allocated = 0",
+                    )
+                    .bind(phys)
+                    .bind(vid)
+                    .execute(&self.pool)
+                    .await?;
+                    if res.rows_affected() == 0 {
+                        // Allow explicit provider VLAN outside pre-seeded pool if not already allocated
+                        let exists: Option<i8> = sqlx::query_scalar(
+                            "SELECT allocated FROM ml2_vlan_allocations WHERE physical_network = ? AND vlan_id = ?",
+                        )
+                        .bind(phys)
+                        .bind(vid)
+                        .fetch_optional(&self.pool)
+                        .await?;
+                        if exists.is_some() {
+                            return Err(DbError::Conflict(format!(
+                                "Unable to create the network. The VLAN {vid} on physical network {phys} is in use."
+                            )));
+                        }
+                        sqlx::query::<MySql>(
+                            "INSERT INTO ml2_vlan_allocations (physical_network, vlan_id, allocated)
+                             VALUES (?, ?, 1)",
+                        )
+                        .bind(phys)
+                        .bind(vid)
+                        .execute(&self.pool)
+                        .await
+                        .map_err(map_conflict)?;
+                    }
+                    return Ok(Some(vid));
+                }
+                let ranges = parse_vlan_ranges(ml2.network_vlan_ranges)?;
+                for (r_phys, bounds) in ranges {
+                    if r_phys != phys {
+                        continue;
+                    }
+                    let Some((min, max)) = bounds else {
+                        continue;
+                    };
+                    let row = sqlx::query(
+                        "SELECT vlan_id FROM ml2_vlan_allocations
+                         WHERE physical_network = ? AND allocated = 0 AND vlan_id BETWEEN ? AND ?
+                         ORDER BY vlan_id ASC LIMIT 1",
+                    )
+                    .bind(phys)
+                    .bind(min)
+                    .bind(max)
+                    .fetch_optional(&self.pool)
+                    .await?;
+                    if let Some(r) = row {
+                        let vid: i32 = r.try_get("vlan_id")?;
+                        let upd = sqlx::query::<MySql>(
+                            "UPDATE ml2_vlan_allocations SET allocated = 1
+                             WHERE physical_network = ? AND vlan_id = ? AND allocated = 0",
+                        )
+                        .bind(phys)
+                        .bind(vid)
+                        .execute(&self.pool)
+                        .await?;
+                        if upd.rows_affected() > 0 {
+                            return Ok(Some(vid));
+                        }
+                    }
+                }
+                Err(DbError::NoNetworkAvailable(format!(
+                    "Unable to create the network. No tenant VLAN available on physical network '{phys}'."
+                )))
+            }
+            "vxlan" => {
+                self.allocate_tunnel_id(
+                    "ml2_vxlan_allocations",
+                    "vxlan_vni",
+                    "vxlan",
+                    requested_id,
+                    ml2.vxlan_vni_ranges,
+                )
+                .await
+            }
+            "gre" => {
+                self.allocate_tunnel_id(
+                    "ml2_gre_allocations",
+                    "gre_id",
+                    "gre",
+                    requested_id,
+                    ml2.gre_tunnel_id_ranges,
+                )
+                .await
+            }
+            "geneve" => {
+                self.allocate_tunnel_id(
+                    "ml2_geneve_allocations",
+                    "geneve_vni",
+                    "geneve",
+                    requested_id,
+                    ml2.geneve_vni_ranges,
+                )
+                .await
+            }
+            other => Err(DbError::BadRequest(format!(
+                "Unsupported network_type '{other}'"
+            ))),
+        }
+    }
+
+    async fn allocate_tunnel_id(
+        &self,
+        table: &str,
+        column: &str,
+        net_type: &str,
+        requested_id: Option<i32>,
+        raw_ranges: &[String],
+    ) -> Result<Option<i32>, DbError> {
+        if let Some(tid) = requested_id {
+            let upd_sql = format!("UPDATE {table} SET allocated = 1 WHERE {column} = ? AND allocated = 0");
+            let res = sqlx::query::<MySql>(&upd_sql)
+                .bind(tid)
+                .execute(&self.pool)
+                .await?;
+            if res.rows_affected() == 0 {
+                let check_sql = format!("SELECT allocated FROM {table} WHERE {column} = ?");
+                let exists: Option<i8> = sqlx::query_scalar(&check_sql)
+                    .bind(tid)
+                    .fetch_optional(&self.pool)
+                    .await?;
+                if exists.is_some() {
+                    return Err(DbError::Conflict(format!(
+                        "Unable to create the network. The tunnel ID {tid} is in use for {net_type}."
+                    )));
+                }
+                let ins_sql = format!("INSERT INTO {table} ({column}, allocated) VALUES (?, 1)");
+                sqlx::query::<MySql>(&ins_sql)
+                    .bind(tid)
+                    .execute(&self.pool)
+                    .await
+                    .map_err(map_conflict)?;
+            }
+            return Ok(Some(tid));
+        }
+
+        let ranges = parse_id_ranges(raw_ranges)?;
+        if ranges.is_empty() {
+            let sel_sql = format!(
+                "SELECT {column} FROM {table} WHERE allocated = 0 ORDER BY {column} ASC LIMIT 1"
+            );
+            if let Some(r) = sqlx::query(&sel_sql).fetch_optional(&self.pool).await? {
+                let tid: i32 = r.try_get(column)?;
+                let upd_sql =
+                    format!("UPDATE {table} SET allocated = 1 WHERE {column} = ? AND allocated = 0");
+                let upd = sqlx::query::<MySql>(&upd_sql)
+                    .bind(tid)
+                    .execute(&self.pool)
+                    .await?;
+                if upd.rows_affected() > 0 {
+                    return Ok(Some(tid));
+                }
+            }
+        } else {
+            for (min, max) in ranges {
+                let sel_sql = format!(
+                    "SELECT {column} FROM {table} WHERE allocated = 0 AND {column} BETWEEN ? AND ? ORDER BY {column} ASC LIMIT 1"
+                );
+                if let Some(r) = sqlx::query(&sel_sql)
+                    .bind(min)
+                    .bind(max)
+                    .fetch_optional(&self.pool)
+                    .await?
+                {
+                    let tid: i32 = r.try_get(column)?;
+                    let upd_sql = format!(
+                        "UPDATE {table} SET allocated = 1 WHERE {column} = ? AND allocated = 0"
+                    );
+                    let upd = sqlx::query::<MySql>(&upd_sql)
+                        .bind(tid)
+                        .execute(&self.pool)
+                        .await?;
+                    if upd.rows_affected() > 0 {
+                        return Ok(Some(tid));
+                    }
+                }
+            }
+        }
+
+        Err(DbError::NoNetworkAvailable(format!(
+            "Unable to create the network. No tenant {net_type} network is available for allocation."
+        )))
+    }
+
+    async fn release_network_segment(
+        &self,
+        network_type: &str,
+        physical_network: Option<&str>,
+        segmentation_id: Option<i32>,
+    ) -> Result<(), DbError> {
+        let Some(seg_id) = segmentation_id else {
+            return Ok(());
+        };
+        match network_type {
+            "vlan" => {
+                if let Some(phys) = physical_network {
+                    sqlx::query::<MySql>(
+                        "UPDATE ml2_vlan_allocations SET allocated = 0 WHERE physical_network = ? AND vlan_id = ?",
+                    )
+                    .bind(phys)
+                    .bind(seg_id)
+                    .execute(&self.pool)
+                    .await?;
+                }
+            }
+            "vxlan" => {
+                sqlx::query::<MySql>("UPDATE ml2_vxlan_allocations SET allocated = 0 WHERE vxlan_vni = ?")
+                    .bind(seg_id)
+                    .execute(&self.pool)
+                    .await?;
+            }
+            "gre" => {
+                sqlx::query::<MySql>("UPDATE ml2_gre_allocations SET allocated = 0 WHERE gre_id = ?")
+                    .bind(seg_id)
+                    .execute(&self.pool)
+                    .await?;
+            }
+            "geneve" => {
+                sqlx::query::<MySql>("UPDATE ml2_geneve_allocations SET allocated = 0 WHERE geneve_vni = ?")
+                    .bind(seg_id)
+                    .execute(&self.pool)
+                    .await?;
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -377,18 +833,14 @@ impl NeutronStore {
                 "Unable to complete operation on network {id}. There are one or more ports still in use on the network."
             )));
         }
-        // Release geneve allocations
+        // Release allocated segments across all ML2 type drivers (vlan/vxlan/gre/geneve)
         for seg in &cur.segments {
-            if seg.network_type == "geneve" {
-                if let Some(vni) = seg.segmentation_id {
-                    sqlx::query::<MySql>(
-                        "UPDATE ml2_geneve_allocations SET allocated = 0 WHERE geneve_vni = ?",
-                    )
-                    .bind(vni)
-                    .execute(&self.pool)
-                    .await?;
-                }
-            }
+            self.release_network_segment(
+                &seg.network_type,
+                seg.physical_network.as_deref(),
+                seg.segmentation_id,
+            )
+            .await?;
         }
         // Properly cascade-delete remaining DHCP/distributed ports and subnets
         // using their own repository methods so child FK rows and standard_attrs
