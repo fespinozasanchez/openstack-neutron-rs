@@ -229,7 +229,17 @@ impl DatapathExecutor for SystemDatapathExecutor {
         let ns = namespace_name(&net.network_id);
         let (host_veth, ns_veth) = veth_pair_names(&net.network_id);
 
-        if !Path::new(&format!("/run/netns/{ns}")).exists() {
+        let ns_path = format!("/run/netns/{ns}");
+        let ns_valid = Command::new("ip")
+            .args(["netns", "exec", &ns, "true"])
+            .output()
+            .await
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !ns_valid {
+            // Heal stale/unmounted zero-mode placeholder files left behind by prior crashes.
+            let _ = Self::run_ip(&["netns", "del", &ns]).await;
+            let _ = std::fs::remove_file(&ns_path);
             Self::run_ip(&["netns", "add", &ns]).await?;
         }
         Self::run_ip(&["netns", "exec", &ns, "ip", "link", "set", "lo", "up"]).await?;

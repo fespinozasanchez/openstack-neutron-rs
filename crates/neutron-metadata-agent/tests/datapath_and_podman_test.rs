@@ -238,10 +238,12 @@ async fn reconcile_once_provisions_new_keeps_existing_and_tears_down_stale() {
     assert_eq!(sidecars.started.lock().unwrap().len(), 1);
     assert_eq!(sidecars.started.lock().unwrap()[0].0, "net-new");
 
-    // Foreground config omits `daemon`
+    // Foreground config omits `daemon` and logs to stdout
     let written = std::fs::read_to_string(cfg_dir.join("net-new.conf")).unwrap();
     assert!(!written.contains("daemon"));
+    assert!(written.contains("log         stdout format raw local0 info"));
     assert!(written.contains("http-request add-header X-OVN-Network-ID net-new"));
     let daemon_cfg = render_haproxy_config_with_mode("net-new", "/sock", "/pids", 2, true).unwrap();
     assert!(daemon_cfg.contains("daemon\n"));
+    assert!(daemon_cfg.contains("/dev/log"));
 }

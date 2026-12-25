@@ -43,12 +43,16 @@ pub fn render_haproxy_config_with_mode(
         return None;
     }
     let threads = nbthread.max(1);
-    let daemon_line = if daemon { "    daemon\n" } else { "" };
+    let (log_line, daemon_line) = if daemon {
+        ("    log         /dev/log local0 info\n", "    daemon\n")
+    } else {
+        ("    log         stdout format raw local0 info\n", "")
+    };
     let mut cfg = String::with_capacity(640);
     let _ = write!(
         cfg,
         "global\n\
-         \x20   log         /dev/log local0 info\n\
+         {log_line}\
          \x20   log-tag     haproxy-metadata-proxy-{network_id}\n\
          \x20   user        neutron\n\
          \x20   group       neutron\n\
