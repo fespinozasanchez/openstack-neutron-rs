@@ -705,4 +705,50 @@ impl NeutronStore {
         self.bump_standard_attr(port.standard_attr_id, None).await?;
         self.get_port_binding(port_id, host).await
     }
+
+    pub async fn add_port_fixed_ip(
+        &self,
+        port_id: &str,
+        subnet_id: &str,
+        network_id: &str,
+    ) -> Result<PortRecord, DbError> {
+        let cur = self.get_port(port_id).await?;
+        if cur.fixed_ips.iter().any(|f| f.subnet_id == subnet_id) {
+            return Ok(cur);
+        }
+        let sub = self.get_subnet(subnet_id).await?;
+        let req = vec![json!({ "subnet_id": subnet_id })];
+        let allocated = self
+            .allocate_port_ips(port_id, network_id, &[sub], Some(&req))
+            .await?;
+        for fip in &allocated {
+            sqlx::query::<MySql>(
+                "INSERT INTO ipallocations (port_id, ip_address, subnet_id, network_id) VALUES (?, ?, ?, ?)",
+            )
+            .bind(port_id)
+            .bind(&fip.ip_address)
+            .bind(&fip.subnet_id)
+            .bind(network_id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_conflict)?;
+        }
+        self.bump_standard_attr(cur.standard_attr_id, None).await?;
+        self.get_port(port_id).await
+    }
+
+    pub async fn remove_port_fixed_ip_for_subnet(
+        &self,
+        port_id: &str,
+        subnet_id: &str,
+    ) -> Result<PortRecord, DbError> {
+        let cur = self.get_port(port_id).await?;
+        sqlx::query::<MySql>("DELETE FROM ipallocations WHERE port_id = ? AND subnet_id = ?")
+            .bind(port_id)
+            .bind(subnet_id)
+            .execute(&self.pool)
+            .await?;
+        self.bump_standard_attr(cur.standard_attr_id, None).await?;
+        self.get_port(port_id).await
+    }
 }
