@@ -139,6 +139,127 @@ impl OvsdbClient {
             .cloned()
             .unwrap_or_default())
     }
+
+    pub async fn list_logical_switches(&self, db: &str) -> Result<Vec<Value>, OvnError> {
+        self.select(db, "Logical_Switch", vec![], Some(vec!["_uuid", "name", "external_ids"]))
+            .await
+    }
+
+    pub async fn list_logical_switch_ports(&self, db: &str) -> Result<Vec<Value>, OvnError> {
+        self.select(
+            db,
+            "Logical_Switch_Port",
+            vec![],
+            Some(vec!["_uuid", "name", "type", "up", "external_ids"]),
+        )
+        .await
+    }
+
+    pub async fn list_logical_routers(&self, db: &str) -> Result<Vec<Value>, OvnError> {
+        self.select(db, "Logical_Router", vec![], Some(vec!["_uuid", "name", "external_ids"]))
+            .await
+    }
+
+    pub async fn list_sb_chassis(&self, db: &str) -> Result<Vec<Value>, OvnError> {
+        self.select(db, "Chassis", vec![], Some(vec!["name", "hostname", "external_ids"]))
+            .await
+    }
+
+    pub async fn list_sb_port_bindings(&self, db: &str) -> Result<Vec<Value>, OvnError> {
+        self.select(
+            db,
+            "Port_Binding",
+            vec![],
+            Some(vec![
+                "_uuid",
+                "logical_port",
+                "type",
+                "up",
+                "mac",
+                "chassis",
+                "external_ids",
+            ]),
+        )
+        .await
+    }
+
+    /// Reads local OVS `Open_vSwitch` table `external_ids:system-id` to identify
+    /// this node's own OVN chassis name.
+    pub async fn get_local_system_id(&self) -> Result<Option<String>, OvnError> {
+        let rows = self
+            .select(
+                "Open_vSwitch",
+                "Open_vSwitch",
+                vec![],
+                Some(vec!["external_ids"]),
+            )
+            .await?;
+        Ok(rows
+            .first()
+            .and_then(|r| r.get("external_ids"))
+            .and_then(|ext| ovsdb_map_get(ext, "system-id"))
+            .map(str::to_string))
+    }
+
+    /// Lists `Port_Binding` rows for a given Neutron `network_id` matching
+    /// `ip` (and optional `mac`), 1:1 with `get_network_port_bindings_by_ip`.
+    pub fn filter_port_bindings_by_network_ip<'a>(
+        bindings: &'a [Value],
+        network_id: &str,
+        ip: &str,
+        mac: Option<&str>,
+    ) -> Vec<&'a Value> {
+        let expected_net_name = format!("neutron-{network_id}");
+        bindings
+            .iter()
+            .filter(|b| {
+                let Some(ext) = b.get("external_ids") else {
+                    return false;
+                };
+                let net_matches = ovsdb_map_get(ext, "neutron:network_name")
+                    == Some(expected_net_name.as_str())
+                    || ovsdb_map_get(ext, "neutron:network_id") == Some(network_id);
+                if !net_matches {
+                    return false;
+                }
+                let Some(mac_field) = b.get("mac") else {
+                    return false;
+                };
+                let entries = extract_ovsdb_strings(mac_field);
+                let mac_lower = mac.map(|m| m.to_ascii_lowercase());
+                entries.iter().any(|entry| {
+                    let mut parts = entry.split_whitespace();
+                    let Some(entry_mac) = parts.next() else {
+                        return false;
+                    };
+                    if let Some(ref want_mac) = mac_lower {
+                        if !entry_mac.eq_ignore_ascii_case(want_mac) {
+                            return false;
+                        }
+                    }
+                    parts.any(|addr| addr == ip)
+                })
+            })
+            .collect()
+    }
+}
+
+/// Extracts string entries from either a JSON string or an OVSDB `["set", [...]]`.
+pub fn extract_ovsdb_strings(val: &Value) -> Vec<String> {
+    if let Some(s) = val.as_str() {
+        return vec![s.to_string()];
+    }
+    if let Some(arr) = val.as_array() {
+        if arr.first().and_then(|v| v.as_str()) == Some("set") {
+            if let Some(items) = arr.get(1).and_then(|v| v.as_array()) {
+                return items
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect();
+            }
+        }
+    }
+    Vec::new()
 }
 
 async fn read_json_object<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<Vec<u8>, OvnError> {
