@@ -97,6 +97,13 @@ pub struct OvnRouterInterfaceSpec {
     pub revision_number: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OvnDefaultRouteSpec {
+    pub ip_prefix: String,
+    pub nexthop: String,
+    pub subnet_id: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct OvnRouterGatewaySpec {
     pub router_id: String,
@@ -104,9 +111,14 @@ pub struct OvnRouterGatewaySpec {
     pub network_id: String,
     pub mac_address: String,
     pub networks: Vec<String>,
+    pub subnet_ids: Vec<String>,
     pub external_ip: Option<String>,
     pub snat_cidrs: Vec<String>,
     pub enable_snat: bool,
+    pub gateway_chassis_names: Vec<String>,
+    pub gateway_mtu: Option<i32>,
+    pub reside_on_redirect_chassis: bool,
+    pub default_routes: Vec<OvnDefaultRouteSpec>,
     pub revision_number: i64,
 }
 
@@ -165,6 +177,17 @@ pub trait OvnBackend: Send + Sync {
         &self,
         router_id: &str,
         routes: &[OvnStaticRouteSpec],
+    ) -> Result<(), OvnError>;
+    async fn sync_router_snat_add(
+        &self,
+        router_id: &str,
+        external_ip: &str,
+        logical_ip: &str,
+    ) -> Result<(), OvnError>;
+    async fn sync_router_snat_remove(
+        &self,
+        router_id: &str,
+        logical_ip: &str,
     ) -> Result<(), OvnError>;
     async fn sync_floatingip_associate(&self, spec: &OvnFloatingIpSpec) -> Result<(), OvnError>;
     async fn sync_floatingip_disassociate(
@@ -268,6 +291,21 @@ impl OvnBackend for NoopOvnBackend {
         &self,
         _router_id: &str,
         _routes: &[OvnStaticRouteSpec],
+    ) -> Result<(), OvnError> {
+        Ok(())
+    }
+    async fn sync_router_snat_add(
+        &self,
+        _router_id: &str,
+        _external_ip: &str,
+        _logical_ip: &str,
+    ) -> Result<(), OvnError> {
+        Ok(())
+    }
+    async fn sync_router_snat_remove(
+        &self,
+        _router_id: &str,
+        _logical_ip: &str,
     ) -> Result<(), OvnError> {
         Ok(())
     }
@@ -398,24 +436,40 @@ impl LiveOvnClient {
         ]
     }
 
-    pub fn build_router_gateway_set_ops(spec: &OvnRouterGatewaySpec) -> Vec<Value> {
-        let lr_name = Self::ovn_lr_name(&spec.router_id);
-        let ls_name = Self::ovn_ls_name(&spec.network_id);
-        let lrp_name = Self::ovn_lrp_name(&spec.port_id);
-        let rev = spec.revision_number.to_string();
-        let net_vals: Vec<Value> = spec.networks.iter().map(|n| json!(n)).collect();
-        let mut ops = vec![
+    pub const MAX_GATEWAY_CHASSIS: usize = 5;
+
+    pub fn select_gateway_chassis_names(chassis_rows: &[Value]) -> Vec<String> {
+        let mut names: Vec<String> = chassis_rows
+            .iter()
+            .filter(|ch| {
+                ch.get("other_config")
+                    .and_then(|m| ovsdb_map_get(m, "ovn-cms-options"))
+                    .map(|opts| {
+                        opts.split(',')
+                            .map(str::trim)
+                            .any(|opt| opt == "enable-chassis-as-gw")
+                    })
+                    .unwrap_or(false)
+            })
+            .filter_map(|ch| ch.get("name").and_then(Value::as_str).map(String::from))
+            .collect();
+        names.sort();
+        names.truncate(Self::MAX_GATEWAY_CHASSIS);
+        names
+    }
+
+    pub fn build_snat_add_ops(router_id: &str, external_ip: &str, logical_ip: &str) -> Vec<Value> {
+        let lr_name = Self::ovn_lr_name(router_id);
+        vec![
             json!({
                 "op": "insert",
-                "table": "Logical_Router_Port",
-                "uuid-name": "lrp_gw",
+                "table": "NAT",
+                "uuid-name": "nat_snat_new",
                 "row": {
-                    "name": lrp_name,
-                    "mac": spec.mac_address,
-                    "networks": ovsdb_set(net_vals),
+                    "type": "snat",
+                    "external_ip": external_ip,
+                    "logical_ip": logical_ip,
                     "external_ids": ovsdb_map(&[
-                        ("neutron:network_name", ls_name.as_str()),
-                        ("neutron:revision_number", rev.as_str()),
                         ("neutron:router_name", lr_name.as_str()),
                     ])
                 }
@@ -424,31 +478,179 @@ impl LiveOvnClient {
                 "op": "mutate",
                 "table": "Logical_Router",
                 "where": [["name", "==", lr_name]],
-                "mutations": [["ports", "insert", ["named-uuid", "lrp_gw"]]]
+                "mutations": [["nat", "insert", ["named-uuid", "nat_snat_new"]]]
             }),
-            json!({
+        ]
+    }
+
+    pub fn build_snat_remove_ops(
+        router_id: &str,
+        existing_nat_rows: &[Value],
+        logical_ip: &str,
+    ) -> Vec<Value> {
+        let lr_name = Self::ovn_lr_name(router_id);
+        let mut ops = Vec::new();
+        for row in existing_nat_rows {
+            let owned = row
+                .get("external_ids")
+                .and_then(|m| ovsdb_map_get(m, "neutron:router_name"))
+                == Some(lr_name.as_str());
+            let matches_ip = row.get("logical_ip").and_then(Value::as_str) == Some(logical_ip);
+            if owned && matches_ip && let Some(uuid_val) = row.get("_uuid").cloned() {
+                ops.push(json!({
+                    "op": "mutate",
+                    "table": "Logical_Router",
+                    "where": [["name", "==", lr_name]],
+                    "mutations": [["nat", "delete", uuid_val.clone()]]
+                }));
+                ops.push(json!({
+                    "op": "delete",
+                    "table": "NAT",
+                    "where": [["_uuid", "==", uuid_val]]
+                }));
+            }
+        }
+        ops
+    }
+
+    pub fn build_router_gateway_set_ops(spec: &OvnRouterGatewaySpec) -> Vec<Value> {
+        let lr_name = Self::ovn_lr_name(&spec.router_id);
+        let ls_name = Self::ovn_ls_name(&spec.network_id);
+        let lrp_name = Self::ovn_lrp_name(&spec.port_id);
+        let rev = spec.revision_number.to_string();
+        let net_vals: Vec<Value> = spec.networks.iter().map(|n| json!(n)).collect();
+        let subnet_ids_joined = spec.subnet_ids.join(" ");
+        let mut ops = Vec::new();
+
+        // 1. Schedule Gateway_Chassis rows in descending priority (1:1 with Python OVN driver)
+        let mut gw_chassis_refs: Vec<Value> = Vec::new();
+        let chassis_slice: Vec<&str> = spec
+            .gateway_chassis_names
+            .iter()
+            .take(Self::MAX_GATEWAY_CHASSIS)
+            .map(String::as_str)
+            .collect();
+        let total = chassis_slice.len();
+        for (idx, ch_name) in chassis_slice.iter().enumerate() {
+            let named = format!("gwc_{idx}");
+            let priority = (total - idx) as i64;
+            ops.push(json!({
                 "op": "insert",
-                "table": "Logical_Switch_Port",
-                "uuid-name": "lsp_gw",
+                "table": "Gateway_Chassis",
+                "uuid-name": named,
                 "row": {
-                    "name": spec.port_id,
-                    "type": "router",
-                    "addresses": ovsdb_set(vec![json!("router")]),
-                    "options": ovsdb_map(&[("router-port", lrp_name.as_str())]),
+                    "name": format!("{lrp_name}_{ch_name}"),
+                    "chassis_name": ch_name,
+                    "priority": priority
+                }
+            }));
+            gw_chassis_refs.push(json!(["named-uuid", named]));
+        }
+
+        // 2. Gateway Logical_Router_Port
+        let mtu_str = spec.gateway_mtu.map(|m| m.to_string());
+        let mut lrp_opts: Vec<(&str, &str)> = Vec::new();
+        if let Some(ref m) = mtu_str {
+            lrp_opts.push(("gateway_mtu", m.as_str()));
+        }
+        if spec.reside_on_redirect_chassis {
+            lrp_opts.push(("reside-on-redirect-chassis", "true"));
+        }
+        let mut lrp_ext_ids: Vec<(&str, &str)> = vec![
+            ("neutron:is_ext_gw", "True"),
+            ("neutron:network_name", ls_name.as_str()),
+            ("neutron:revision_number", rev.as_str()),
+            ("neutron:router_name", lr_name.as_str()),
+        ];
+        if !subnet_ids_joined.is_empty() {
+            lrp_ext_ids.push(("neutron:subnet_ids", subnet_ids_joined.as_str()));
+        }
+        let mut lrp_row = serde_json::Map::new();
+        lrp_row.insert("name".into(), json!(lrp_name));
+        lrp_row.insert("mac".into(), json!(spec.mac_address));
+        lrp_row.insert("networks".into(), ovsdb_set(net_vals));
+        if !lrp_opts.is_empty() {
+            lrp_row.insert("options".into(), ovsdb_map(&lrp_opts));
+        }
+        if !gw_chassis_refs.is_empty() {
+            lrp_row.insert("gateway_chassis".into(), ovsdb_set(gw_chassis_refs));
+        }
+        lrp_row.insert("external_ids".into(), ovsdb_map(&lrp_ext_ids));
+
+        ops.push(json!({
+            "op": "insert",
+            "table": "Logical_Router_Port",
+            "uuid-name": "lrp_gw",
+            "row": Value::Object(lrp_row)
+        }));
+        ops.push(json!({
+            "op": "mutate",
+            "table": "Logical_Router",
+            "where": [["name", "==", lr_name]],
+            "mutations": [["ports", "insert", ["named-uuid", "lrp_gw"]]]
+        }));
+
+        // 3. Gateway peer Logical_Switch_Port (1:1 options matching Python OVN driver)
+        ops.push(json!({
+            "op": "insert",
+            "table": "Logical_Switch_Port",
+            "uuid-name": "lsp_gw",
+            "row": {
+                "name": spec.port_id,
+                "type": "router",
+                "enabled": true,
+                "addresses": ovsdb_set(vec![json!("router")]),
+                "options": ovsdb_map(&[
+                    ("exclude-lb-vips-from-garp", "true"),
+                    ("nat-addresses", "router"),
+                    ("router-port", lrp_name.as_str()),
+                ]),
+                "external_ids": ovsdb_map(&[
+                    ("neutron:device_id", spec.router_id.as_str()),
+                    ("neutron:device_owner", "network:router_gateway"),
+                    ("neutron:network_name", ls_name.as_str()),
+                    ("neutron:revision_number", rev.as_str()),
+                    ("neutron:router_name", lr_name.as_str()),
+                ])
+            }
+        }));
+        ops.push(json!({
+            "op": "mutate",
+            "table": "Logical_Switch",
+            "where": [["name", "==", ls_name]],
+            "mutations": [["ports", "insert", ["named-uuid", "lsp_gw"]]]
+        }));
+
+        // 4. Default route(s) 0.0.0.0/0 (or ::/0) -> external subnet gateway_ip
+        for (idx, dr) in spec.default_routes.iter().enumerate() {
+            if dr.nexthop.trim().is_empty() {
+                continue;
+            }
+            let named = format!("sr_gw_{idx}");
+            ops.push(json!({
+                "op": "insert",
+                "table": "Logical_Router_Static_Route",
+                "uuid-name": named,
+                "row": {
+                    "ip_prefix": dr.ip_prefix,
+                    "nexthop": dr.nexthop,
                     "external_ids": ovsdb_map(&[
-                        ("neutron:network_name", ls_name.as_str()),
-                        ("neutron:revision_number", rev.as_str()),
+                        ("neutron:is_ext_gw", "true"),
+                        ("neutron:is_static_route", "true"),
+                        ("neutron:subnet_id", dr.subnet_id.as_str()),
                         ("neutron:router_name", lr_name.as_str()),
                     ])
                 }
-            }),
-            json!({
+            }));
+            ops.push(json!({
                 "op": "mutate",
-                "table": "Logical_Switch",
-                "where": [["name", "==", ls_name]],
-                "mutations": [["ports", "insert", ["named-uuid", "lsp_gw"]]]
-            }),
-        ];
+                "table": "Logical_Router",
+                "where": [["name", "==", lr_name]],
+                "mutations": [["static_routes", "insert", ["named-uuid", named]]]
+            }));
+        }
+
+        // 5. SNAT rules for all attached internal subnets when enable_snat is true
         if spec.enable_snat {
             if let Some(ext_ip) = spec.external_ip.as_deref().filter(|s| !s.is_empty()) {
                 for (idx, cidr) in spec.snat_cidrs.iter().enumerate() {
@@ -497,7 +699,12 @@ impl LiveOvnClient {
                 .get("external_ids")
                 .and_then(|m| ovsdb_map_get(m, "neutron:router_name"))
                 == Some(lr_name.as_str());
-            if !owned {
+            let is_ext_gw = row
+                .get("external_ids")
+                .and_then(|m| ovsdb_map_get(m, "neutron:is_ext_gw"))
+                .map(|v| v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            if !owned || is_ext_gw {
                 continue;
             }
             let prefix = row.get("ip_prefix").and_then(|v| v.as_str()).unwrap_or("");
@@ -784,6 +991,9 @@ impl OvnBackend for LiveOvnClient {
         }
         let mut row = serde_json::Map::new();
         row.insert("name".into(), json!(spec.port_id));
+        if spec.device_owner == "network:distributed" {
+            row.insert("type".into(), json!("localport"));
+        }
         row.insert("enabled".into(), json!(spec.admin_state_up));
         row.insert("addresses".into(), ovsdb_set(vec![json!(addr_entry)]));
         row.insert("port_security".into(), port_sec);
@@ -1315,11 +1525,25 @@ impl OvnBackend for LiveOvnClient {
         if !self.nb.is_configured() {
             return Ok(());
         }
-        let ops = Self::build_router_gateway_set_ops(spec);
+        let mut resolved = spec.clone();
+        if resolved.gateway_chassis_names.is_empty() && self.sb.is_configured() {
+            let chassis_rows = self
+                .sb
+                .select(
+                    OVN_SB_DB,
+                    "Chassis",
+                    vec![],
+                    Some(vec!["name", "other_config"]),
+                )
+                .await
+                .unwrap_or_default();
+            resolved.gateway_chassis_names = Self::select_gateway_chassis_names(&chassis_rows);
+        }
+        let ops = Self::build_router_gateway_set_ops(&resolved);
         if let Err(e) = self.nb.transact(OVN_NB_DB, ops).await {
             warn!(
                 "OVN NB sync_router_gateway_set({}, {}) non-fatal: {e}",
-                spec.router_id, spec.port_id
+                resolved.router_id, resolved.port_id
             );
         }
         Ok(())
@@ -1336,6 +1560,42 @@ impl OvnBackend for LiveOvnClient {
         }
         let lr_name = Self::ovn_lr_name(router_id);
         let mut ops = Vec::new();
+
+        // Delete auto-managed default routes for this router's external gateway
+        let sr_rows = self
+            .nb
+            .select(
+                OVN_NB_DB,
+                "Logical_Router_Static_Route",
+                vec![],
+                Some(vec!["_uuid", "external_ids"]),
+            )
+            .await
+            .unwrap_or_default();
+        for row in sr_rows {
+            let owned = row
+                .get("external_ids")
+                .and_then(|m| ovsdb_map_get(m, "neutron:router_name"))
+                == Some(lr_name.as_str());
+            let is_ext_gw = row
+                .get("external_ids")
+                .and_then(|m| ovsdb_map_get(m, "neutron:is_ext_gw"))
+                .map(|v| v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            if owned && is_ext_gw && let Some(uuid_val) = row.get("_uuid").cloned() {
+                ops.push(json!({
+                    "op": "mutate",
+                    "table": "Logical_Router",
+                    "where": [["name", "==", lr_name]],
+                    "mutations": [["static_routes", "delete", uuid_val.clone()]]
+                }));
+                ops.push(json!({
+                    "op": "delete",
+                    "table": "Logical_Router_Static_Route",
+                    "where": [["_uuid", "==", uuid_val]]
+                }));
+            }
+        }
 
         let nat_rows = self
             .nb
@@ -1375,7 +1635,7 @@ impl OvnBackend for LiveOvnClient {
                     OVN_NB_DB,
                     "Logical_Router_Port",
                     vec![json!(["name", "==", lrp_name])],
-                    Some(vec!["_uuid"]),
+                    Some(vec!["_uuid", "gateway_chassis"]),
                 )
                 .await
                 .unwrap_or_default();
@@ -1391,6 +1651,32 @@ impl OvnBackend for LiveOvnClient {
                     "table": "Logical_Router_Port",
                     "where": [["_uuid", "==", uuid_val]]
                 }));
+            }
+            // Delete Gateway_Chassis rows belonging to this gateway LRP
+            let gwc_prefix = format!("{lrp_name}_");
+            let gwc_rows = self
+                .nb
+                .select(
+                    OVN_NB_DB,
+                    "Gateway_Chassis",
+                    vec![],
+                    Some(vec!["_uuid", "name"]),
+                )
+                .await
+                .unwrap_or_default();
+            for row in gwc_rows {
+                let matches = row
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(|n| n.starts_with(&gwc_prefix))
+                    .unwrap_or(false);
+                if matches && let Some(gwc_uuid) = row.get("_uuid").cloned() {
+                    ops.push(json!({
+                        "op": "delete",
+                        "table": "Gateway_Chassis",
+                        "where": [["_uuid", "==", gwc_uuid]]
+                    }));
+                }
             }
 
             if let Some(net_id) = gw_network_id {
@@ -1451,6 +1737,72 @@ impl OvnBackend for LiveOvnClient {
         if !ops.is_empty() {
             if let Err(e) = self.nb.transact(OVN_NB_DB, ops).await {
                 warn!("OVN NB sync_router_static_routes({router_id}) non-fatal: {e}");
+            }
+        }
+        Ok(())
+    }
+
+    async fn sync_router_snat_add(
+        &self,
+        router_id: &str,
+        external_ip: &str,
+        logical_ip: &str,
+    ) -> Result<(), OvnError> {
+        if !self.nb.is_configured() {
+            return Ok(());
+        }
+        let lr_name = Self::ovn_lr_name(router_id);
+        let existing = self
+            .nb
+            .select(
+                OVN_NB_DB,
+                "NAT",
+                vec![json!(["type", "==", "snat"])],
+                Some(vec!["_uuid", "external_ip", "logical_ip", "external_ids"]),
+            )
+            .await
+            .unwrap_or_default();
+        let already_exists = existing.iter().any(|row| {
+            let owned = row
+                .get("external_ids")
+                .and_then(|m| ovsdb_map_get(m, "neutron:router_name"))
+                == Some(lr_name.as_str());
+            owned
+                && row.get("external_ip").and_then(Value::as_str) == Some(external_ip)
+                && row.get("logical_ip").and_then(Value::as_str) == Some(logical_ip)
+        });
+        if already_exists {
+            return Ok(());
+        }
+        let ops = Self::build_snat_add_ops(router_id, external_ip, logical_ip);
+        if let Err(e) = self.nb.transact(OVN_NB_DB, ops).await {
+            warn!("OVN NB sync_router_snat_add({router_id}, {logical_ip}) non-fatal: {e}");
+        }
+        Ok(())
+    }
+
+    async fn sync_router_snat_remove(
+        &self,
+        router_id: &str,
+        logical_ip: &str,
+    ) -> Result<(), OvnError> {
+        if !self.nb.is_configured() {
+            return Ok(());
+        }
+        let existing = self
+            .nb
+            .select(
+                OVN_NB_DB,
+                "NAT",
+                vec![json!(["type", "==", "snat"])],
+                Some(vec!["_uuid", "logical_ip", "external_ids"]),
+            )
+            .await
+            .unwrap_or_default();
+        let ops = Self::build_snat_remove_ops(router_id, &existing, logical_ip);
+        if !ops.is_empty() {
+            if let Err(e) = self.nb.transact(OVN_NB_DB, ops).await {
+                warn!("OVN NB sync_router_snat_remove({router_id}, {logical_ip}) non-fatal: {e}");
             }
         }
         Ok(())

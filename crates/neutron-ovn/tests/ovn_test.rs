@@ -1,7 +1,7 @@
 use neutron_ovn::ovsdb::{ovsdb_map, ovsdb_map_get, ovsdb_set};
 use neutron_ovn::{
-    LiveOvnClient, NoopOvnBackend, OvnBackend, OvnPortSpec, OvnRouterGatewaySpec,
-    OvnRouterInterfaceSpec, OvnStaticRouteSpec,
+    LiveOvnClient, NoopOvnBackend, OvnBackend, OvnDefaultRouteSpec, OvnPortSpec,
+    OvnRouterGatewaySpec, OvnRouterInterfaceSpec, OvnStaticRouteSpec,
 };
 use serde_json::json;
 
@@ -196,6 +196,46 @@ fn build_router_interface_add_ops_creates_lrp_and_peer_lsp() {
 }
 
 #[test]
+fn select_gateway_chassis_names_filters_sorts_and_caps() {
+    let rows = vec![
+        json!({
+            "name": "worker-1",
+            "other_config": ovsdb_map(&[("ovn-cms-options", "")])
+        }),
+        json!({
+            "name": "gw-z",
+            "other_config": ovsdb_map(&[("ovn-cms-options", "enable-chassis-as-gw,availability-zones=az1")])
+        }),
+        json!({
+            "name": "gw-a",
+            "other_config": ovsdb_map(&[("ovn-cms-options", "enable-chassis-as-gw")])
+        }),
+        json!({
+            "name": "gw-b",
+            "other_config": ovsdb_map(&[("ovn-cms-options", "foo,enable-chassis-as-gw")])
+        }),
+        json!({
+            "name": "gw-c",
+            "other_config": ovsdb_map(&[("ovn-cms-options", "enable-chassis-as-gw")])
+        }),
+        json!({
+            "name": "gw-d",
+            "other_config": ovsdb_map(&[("ovn-cms-options", "enable-chassis-as-gw")])
+        }),
+        json!({
+            "name": "gw-e",
+            "other_config": ovsdb_map(&[("ovn-cms-options", "enable-chassis-as-gw")])
+        }),
+        json!({
+            "name": "not-gw",
+            "other_config": ovsdb_map(&[("ovn-cms-options", "enable-chassis-as-gw-extra")])
+        }),
+    ];
+    let selected = LiveOvnClient::select_gateway_chassis_names(&rows);
+    assert_eq!(selected, vec!["gw-a", "gw-b", "gw-c", "gw-d", "gw-e"]);
+}
+
+#[test]
 fn build_router_gateway_set_ops_respects_enable_snat() {
     let mut spec = OvnRouterGatewaySpec {
         router_id: "rtr-1".into(),
@@ -203,21 +243,120 @@ fn build_router_gateway_set_ops_respects_enable_snat() {
         network_id: "ext-1".into(),
         mac_address: "fa:16:3e:aa:bb:cc".into(),
         networks: vec!["203.0.113.5/24".into()],
+        subnet_ids: vec!["ext-sub-1".into()],
         external_ip: Some("203.0.113.5".into()),
         snat_cidrs: vec!["192.168.10.0/24".into()],
         enable_snat: true,
+        gateway_chassis_names: vec!["igris".into(), "tusk".into(), "tank".into()],
+        gateway_mtu: Some(1442),
+        reside_on_redirect_chassis: true,
+        default_routes: vec![OvnDefaultRouteSpec {
+            ip_prefix: "0.0.0.0/0".into(),
+            nexthop: "203.0.113.1".into(),
+            subnet_id: "ext-sub-1".into(),
+        }],
         revision_number: 5,
     };
     let ops_snat = LiveOvnClient::build_router_gateway_set_ops(&spec);
-    assert_eq!(ops_snat.len(), 6);
-    assert_eq!(ops_snat[4]["table"], "NAT");
-    assert_eq!(ops_snat[4]["row"]["type"], "snat");
-    assert_eq!(ops_snat[4]["row"]["external_ip"], "203.0.113.5");
-    assert_eq!(ops_snat[4]["row"]["logical_ip"], "192.168.10.0/24");
+    // 3 Gateway_Chassis + 2 LRP + 2 LSP + 2 default route + 2 SNAT = 11 ops
+    assert_eq!(ops_snat.len(), 11);
+
+    // Gateway_Chassis rows descending priorities 3, 2, 1
+    assert_eq!(ops_snat[0]["table"], "Gateway_Chassis");
+    assert_eq!(ops_snat[0]["row"]["name"], "lrp-gw-1_igris");
+    assert_eq!(ops_snat[0]["row"]["chassis_name"], "igris");
+    assert_eq!(ops_snat[0]["row"]["priority"], 3);
+    assert_eq!(ops_snat[1]["row"]["priority"], 2);
+    assert_eq!(ops_snat[2]["row"]["priority"], 1);
+
+    // LRP options & external_ids
+    let lrp = &ops_snat[3]["row"];
+    assert_eq!(ovsdb_map_get(&lrp["options"], "gateway_mtu"), Some("1442"));
+    assert_eq!(
+        ovsdb_map_get(&lrp["options"], "reside-on-redirect-chassis"),
+        Some("true")
+    );
+    assert_eq!(ovsdb_map_get(&lrp["external_ids"], "neutron:is_ext_gw"), Some("True"));
+    assert_eq!(
+        ovsdb_map_get(&lrp["external_ids"], "neutron:subnet_ids"),
+        Some("ext-sub-1")
+    );
+    assert_eq!(
+        lrp["gateway_chassis"],
+        ovsdb_set(vec![
+            json!(["named-uuid", "gwc_0"]),
+            json!(["named-uuid", "gwc_1"]),
+            json!(["named-uuid", "gwc_2"]),
+        ])
+    );
+
+    // LSP options & external_ids
+    let lsp = &ops_snat[5]["row"];
+    assert_eq!(
+        ovsdb_map_get(&lsp["options"], "exclude-lb-vips-from-garp"),
+        Some("true")
+    );
+    assert_eq!(ovsdb_map_get(&lsp["options"], "nat-addresses"), Some("router"));
+    assert_eq!(ovsdb_map_get(&lsp["options"], "router-port"), Some("lrp-gw-1"));
+    assert_eq!(
+        ovsdb_map_get(&lsp["external_ids"], "neutron:device_owner"),
+        Some("network:router_gateway")
+    );
+    assert_eq!(ovsdb_map_get(&lsp["external_ids"], "neutron:device_id"), Some("rtr-1"));
+
+    // Default route
+    let dr = &ops_snat[7]["row"];
+    assert_eq!(ops_snat[7]["table"], "Logical_Router_Static_Route");
+    assert_eq!(dr["ip_prefix"], "0.0.0.0/0");
+    assert_eq!(dr["nexthop"], "203.0.113.1");
+    assert_eq!(ovsdb_map_get(&dr["external_ids"], "neutron:is_ext_gw"), Some("true"));
+    assert_eq!(ovsdb_map_get(&dr["external_ids"], "neutron:subnet_id"), Some("ext-sub-1"));
+
+    // SNAT rule
+    assert_eq!(ops_snat[9]["table"], "NAT");
+    assert_eq!(ops_snat[9]["row"]["type"], "snat");
+    assert_eq!(ops_snat[9]["row"]["external_ip"], "203.0.113.5");
+    assert_eq!(ops_snat[9]["row"]["logical_ip"], "192.168.10.0/24");
 
     spec.enable_snat = false;
     let ops_no_snat = LiveOvnClient::build_router_gateway_set_ops(&spec);
-    assert_eq!(ops_no_snat.len(), 4);
+    assert_eq!(ops_no_snat.len(), 9);
+}
+
+#[test]
+fn build_snat_add_and_remove_ops_scope_to_router_and_cidr() {
+    let add_ops = LiveOvnClient::build_snat_add_ops("rtr-1", "203.0.113.5", "10.251.10.0/24");
+    assert_eq!(add_ops.len(), 2);
+    assert_eq!(add_ops[0]["table"], "NAT");
+    assert_eq!(add_ops[0]["row"]["type"], "snat");
+    assert_eq!(add_ops[0]["row"]["external_ip"], "203.0.113.5");
+    assert_eq!(add_ops[0]["row"]["logical_ip"], "10.251.10.0/24");
+    assert_eq!(
+        ovsdb_map_get(&add_ops[0]["row"]["external_ids"], "neutron:router_name"),
+        Some("neutron-rtr-1")
+    );
+
+    let existing = vec![
+        json!({
+            "_uuid": ["uuid", "snat-match"],
+            "logical_ip": "10.251.10.0/24",
+            "external_ids": ovsdb_map(&[("neutron:router_name", "neutron-rtr-1")])
+        }),
+        json!({
+            "_uuid": ["uuid", "snat-other-cidr"],
+            "logical_ip": "10.252.10.0/24",
+            "external_ids": ovsdb_map(&[("neutron:router_name", "neutron-rtr-1")])
+        }),
+        json!({
+            "_uuid": ["uuid", "snat-other-router"],
+            "logical_ip": "10.251.10.0/24",
+            "external_ids": ovsdb_map(&[("neutron:router_name", "neutron-rtr-2")])
+        }),
+    ];
+    let rm_ops = LiveOvnClient::build_snat_remove_ops("rtr-1", &existing, "10.251.10.0/24");
+    assert_eq!(rm_ops.len(), 2);
+    assert_eq!(rm_ops[1]["op"], "delete");
+    assert_eq!(rm_ops[1]["where"], json!([["_uuid", "==", ["uuid", "snat-match"]]]));
 }
 
 #[test]
@@ -240,6 +379,15 @@ fn build_static_route_ops_reconciles_add_keep_and_delete() {
             "ip_prefix": "10.9.0.0/16",
             "nexthop": "192.168.99.1",
             "external_ids": ovsdb_map(&[("neutron:router_name", "neutron-other")])
+        }),
+        json!({
+            "_uuid": ["uuid", "dddd-4444"],
+            "ip_prefix": "0.0.0.0/0",
+            "nexthop": "203.0.113.1",
+            "external_ids": ovsdb_map(&[
+                ("neutron:router_name", "neutron-rtr-1"),
+                ("neutron:is_ext_gw", "true")
+            ])
         }),
     ];
     let desired = vec![
@@ -295,11 +443,24 @@ async fn noop_backend_accepts_router_and_network_sync_methods() {
             network_id: "ext-1".into(),
             mac_address: "fa:16:3e:00:00:02".into(),
             networks: vec!["203.0.113.10/24".into()],
+            subnet_ids: vec!["ext-sub-1".into()],
             external_ip: Some("203.0.113.10".into()),
             snat_cidrs: vec!["10.0.0.0/24".into()],
             enable_snat: true,
+            gateway_chassis_names: vec!["igris".into()],
+            gateway_mtu: Some(1442),
+            reside_on_redirect_chassis: true,
+            default_routes: vec![],
             revision_number: 2,
         })
+        .await
+        .unwrap();
+    backend
+        .sync_router_snat_add("rtr-1", "203.0.113.10", "10.0.0.0/24")
+        .await
+        .unwrap();
+    backend
+        .sync_router_snat_remove("rtr-1", "10.0.0.0/24")
         .await
         .unwrap();
     backend
