@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use hmac::{Hmac, Mac};
 use neutron_config::MetadataAgentConfig;
 use neutron_ovn::OVN_SB_DB;
-use neutron_ovn::ovsdb::{OvsdbClient, ovsdb_map_get};
+use neutron_ovn::ovsdb::{OvsdbClient, OvsdbTlsConfig, ovsdb_map_get};
 use sha2::Sha256;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -217,8 +217,12 @@ pub struct OvnSbPortLookup {
 
 impl OvnSbPortLookup {
     pub fn new(sb_connections: Vec<String>) -> Self {
+        Self::with_tls(sb_connections, None)
+    }
+
+    pub fn with_tls(sb_connections: Vec<String>, sb_tls: Option<OvsdbTlsConfig>) -> Self {
         Self {
-            sb_client: OvsdbClient::new(sb_connections),
+            sb_client: OvsdbClient::with_tls(sb_connections, sb_tls),
         }
     }
 }

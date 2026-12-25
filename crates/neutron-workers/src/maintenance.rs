@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use neutron_db::NeutronStore;
-use neutron_ovn::ovsdb::{OvsdbClient, ovsdb_map_get};
+use neutron_ovn::ovsdb::{OvsdbClient, OvsdbTlsConfig, ovsdb_map_get};
 use neutron_ovn::{OVN_NB_DB, OVN_SB_DB};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -97,6 +97,8 @@ pub fn compute_maintenance_diff(snap: &MaintenanceSnapshot) -> MaintenanceReport
     }
 
     // Chassis <-> SegmentHostMapping parity (`ovn-bridge-mappings` -> physnet).
+    // Match upstream `ovsdb_monitor.py:176-177`: prefer `other_config`, falling back
+    // to legacy `external_ids` only when absent from `other_config`.
     let existing_shm: HashSet<(String, String)> = snap
         .db_segment_host_mappings
         .iter()
@@ -106,10 +108,14 @@ pub fn compute_maintenance_diff(snap: &MaintenanceSnapshot) -> MaintenanceReport
         let Some(hostname) = ch.get("hostname").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
             continue;
         };
-        let Some(ext) = ch.get("external_ids") else {
-            continue;
-        };
-        let Some(mappings_str) = ovsdb_map_get(ext, "ovn-bridge-mappings") else {
+        let Some(mappings_str) = ch
+            .get("other_config")
+            .and_then(|oc| ovsdb_map_get(oc, "ovn-bridge-mappings"))
+            .or_else(|| {
+                ch.get("external_ids")
+                    .and_then(|ext| ovsdb_map_get(ext, "ovn-bridge-mappings"))
+            })
+        else {
             continue;
         };
         let physnets: HashSet<&str> = mappings_str
@@ -148,10 +154,20 @@ pub struct LiveMaintenanceBackend {
 
 impl LiveMaintenanceBackend {
     pub fn new(store: Arc<NeutronStore>, nb_conns: Vec<String>, sb_conns: Vec<String>) -> Self {
+        Self::with_tls(store, nb_conns, sb_conns, None, None)
+    }
+
+    pub fn with_tls(
+        store: Arc<NeutronStore>,
+        nb_conns: Vec<String>,
+        sb_conns: Vec<String>,
+        nb_tls: Option<OvsdbTlsConfig>,
+        sb_tls: Option<OvsdbTlsConfig>,
+    ) -> Self {
         Self {
             store,
-            nb_client: OvsdbClient::new(nb_conns),
-            sb_client: OvsdbClient::new(sb_conns),
+            nb_client: OvsdbClient::with_tls(nb_conns, nb_tls),
+            sb_client: OvsdbClient::with_tls(sb_conns, sb_tls),
         }
     }
 }

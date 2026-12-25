@@ -15,7 +15,8 @@ use neutron_metadata_agent::{
     compute_desired_networks, handle_unix_connection, reconcile_once,
 };
 use neutron_ovn::OVN_SB_DB;
-use neutron_ovn::ovsdb::OvsdbClient;
+use neutron_ovn::ovsdb::{OvsdbClient, OvsdbTlsConfig};
+use sha2::{Digest, Sha256};
 use tokio::net::UnixListener;
 use tokio::sync::watch;
 use tracing::{error, info, warn};
@@ -35,9 +36,9 @@ struct Cli {
     /// Enable dynamic `ovnmeta-<net_id>` netns + HAProxy sidecar reconciliation.
     #[arg(long, env = "NEUTRON_METADATA_RECONCILE", default_value_t = false)]
     reconcile: bool,
-    /// Reconciliation interval in seconds.
-    #[arg(long, env = "NEUTRON_METADATA_SYNC_INTERVAL", default_value_t = 15)]
-    sync_interval_secs: u64,
+    /// Reconciliation interval in seconds (overrides config file when set).
+    #[arg(long, env = "NEUTRON_METADATA_SYNC_INTERVAL")]
+    sync_interval_secs: Option<u64>,
     /// Host path of the shared metadata socket directory (mounted into HAProxy sidecars).
     #[arg(long, env = "NEUTRON_METADATA_SOCKET_HOST_DIR")]
     socket_host_dir: Option<String>,
@@ -81,10 +82,21 @@ async fn main() -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o666));
+        let mode = meta.metadata_proxy_socket_mode.unwrap_or(0o660);
+        if let Err(e) = std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(mode)) {
+            warn!(socket = %socket_path.display(), mode = format_args!("{mode:#o}"), error = %e, "Failed setting metadata socket permissions");
+        }
     }
 
-    let lookup = Arc::new(OvnSbPortLookup::new(cfg.ovn_sb_connections.clone()));
+    let sb_tls = OvsdbTlsConfig::from_opts(
+        cfg.ovn_sb_private_key.clone(),
+        cfg.ovn_sb_certificate.clone(),
+        cfg.ovn_sb_ca_cert.clone(),
+    );
+    let lookup = Arc::new(OvnSbPortLookup::with_tls(
+        cfg.ovn_sb_connections.clone(),
+        sb_tls.clone(),
+    ));
     let forwarder = Arc::new(
         ReqwestMetadataForwarder::new(meta)
             .context("failed to initialize upstream metadata HTTP client")?,
@@ -106,6 +118,13 @@ async fn main() -> Result<()> {
         let _ = tx.send(true);
     });
 
+    let ovs_client = OvsdbClient::new(vec![meta.ovsdb_connection.clone()]);
+    let sb_client = OvsdbClient::with_tls(cfg.ovn_sb_connections.clone(), sb_tls);
+
+    // Best-effort initial Chassis_Private registration (non-clobbering), matching
+    // upstream neutron/agent/ovn/metadata/agent.py:483-489.
+    register_metadata_agent_once(&ovs_client, &sb_client).await;
+
     if cli.reconcile {
         let haproxy_image = meta
             .haproxy_image
@@ -120,8 +139,6 @@ async fn main() -> Result<()> {
         let config_dir = PathBuf::from(&socket_dir).join("ovn-metadata-proxy");
         let pid_dir = PathBuf::from(&socket_dir).join("external/pids");
 
-        let ovs_client = OvsdbClient::new(vec![meta.ovsdb_connection.clone()]);
-        let sb_client = OvsdbClient::new(cfg.ovn_sb_connections.clone());
         let executor = SystemDatapathExecutor::new(
             meta.ovsdb_connection.clone(),
             meta.ovn_bridge.clone(),
@@ -134,7 +151,11 @@ async fn main() -> Result<()> {
         );
         let metadata_socket = meta.metadata_proxy_socket.clone();
         let nbthread = meta.metadata_workers;
-        let interval = Duration::from_secs(cli.sync_interval_secs.max(5));
+        let sync_interval_secs = cli
+            .sync_interval_secs
+            .unwrap_or(meta.sync_interval_secs)
+            .max(1);
+        let interval = Duration::from_secs(sync_interval_secs);
         let mut rec_rx = rx.clone();
 
         tokio::spawn(async move {
@@ -169,6 +190,18 @@ async fn main() -> Result<()> {
                             warn!(system_id = %system_id, "Own chassis UUID not found in OVN SB");
                             continue;
                         };
+                        let meta_id = derive_metadata_agent_id(&chassis_uuid);
+                        if let Err(e) = sb_client
+                            .ensure_chassis_private_external_id(
+                                OVN_SB_DB,
+                                &system_id,
+                                "neutron:ovn-metadata-id",
+                                &meta_id,
+                            )
+                            .await
+                        {
+                            warn!(system_id = %system_id, error = %e, "Failed ensuring Chassis_Private neutron:ovn-metadata-id");
+                        }
                         let bindings = match sb_client.list_sb_port_bindings(OVN_SB_DB).await {
                             Ok(b) => b,
                             Err(e) => {
@@ -248,6 +281,72 @@ fn find_chassis_uuid(rows: &[serde_json::Value], system_id: &str) -> Option<Stri
         }
     }
     None
+}
+
+/// Derives a deterministic UUID string for `neutron:ovn-metadata-id` from the chassis UUID.
+fn derive_metadata_agent_id(chassis_uuid: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(chassis_uuid.as_bytes());
+    hasher.update(b":metadata_agent");
+    let digest = hasher.finalize();
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&digest[..16]);
+    // Set RFC 4122 version (5) and variant (10xx) bits for clean UUID formatting.
+    b[6] = (b[6] & 0x0f) | 0x50;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
+
+async fn register_metadata_agent_once(ovs_client: &OvsdbClient, sb_client: &OvsdbClient) {
+    if !sb_client.is_configured() {
+        return;
+    }
+    let system_id = match ovs_client.get_local_system_id().await {
+        Ok(Some(id)) => id,
+        Ok(None) => {
+            warn!("Local OVS external_ids:system-id not set; skipping initial metadata agent registration");
+            return;
+        }
+        Err(e) => {
+            warn!(error = %e, "Failed reading local OVS system-id for metadata agent registration");
+            return;
+        }
+    };
+    let chassis_rows = match sb_client.list_sb_chassis(OVN_SB_DB).await {
+        Ok(r) => r,
+        Err(e) => {
+            warn!(error = %e, "Failed listing OVN SB chassis for metadata agent registration");
+            return;
+        }
+    };
+    let Some(chassis_uuid) = find_chassis_uuid(&chassis_rows, &system_id) else {
+        warn!(system_id = %system_id, "Own chassis UUID not found in OVN SB during startup");
+        return;
+    };
+    let meta_id = derive_metadata_agent_id(&chassis_uuid);
+    match sb_client
+        .ensure_chassis_private_external_id(
+            OVN_SB_DB,
+            &system_id,
+            "neutron:ovn-metadata-id",
+            &meta_id,
+        )
+        .await
+    {
+        Ok(Some(id)) => {
+            info!(system_id = %system_id, metadata_id = %id, "Registered OVN metadata agent in Chassis_Private");
+        }
+        Ok(None) => {
+            warn!(system_id = %system_id, "Chassis_Private row not found for metadata agent registration");
+        }
+        Err(e) => {
+            warn!(system_id = %system_id, error = %e, "Failed registering OVN metadata agent in Chassis_Private");
+        }
+    }
 }
 
 async fn wait_for_shutdown_signal() {

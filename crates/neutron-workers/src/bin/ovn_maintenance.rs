@@ -6,6 +6,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use neutron_config::NeutronConfig;
 use neutron_db::NeutronStore;
+use neutron_ovn::ovsdb::OvsdbTlsConfig;
 use neutron_workers::maintenance::{
     HASH_RING_GROUP_NAME, LiveMaintenanceBackend, OvnMaintenanceWorker, run_maintenance_cycle,
 };
@@ -43,10 +44,22 @@ async fn main() -> Result<()> {
     );
     store.health_check().await.context("DB healthcheck failed")?;
 
-    let backend = Arc::new(LiveMaintenanceBackend::new(
+    let nb_tls = OvsdbTlsConfig::from_opts(
+        cfg.ovn_nb_private_key.clone(),
+        cfg.ovn_nb_certificate.clone(),
+        cfg.ovn_nb_ca_cert.clone(),
+    );
+    let sb_tls = OvsdbTlsConfig::from_opts(
+        cfg.ovn_sb_private_key.clone(),
+        cfg.ovn_sb_certificate.clone(),
+        cfg.ovn_sb_ca_cert.clone(),
+    );
+    let backend = Arc::new(LiveMaintenanceBackend::with_tls(
         Arc::clone(&store),
         cfg.ovn_nb_connections.clone(),
         cfg.ovn_sb_connections.clone(),
+        nb_tls,
+        sb_tls,
     ));
 
     let worker = OvnMaintenanceWorker {
