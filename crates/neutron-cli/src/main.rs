@@ -2,6 +2,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use neutron_config::NeutronConfig;
 use neutron_db::NeutronStore;
+use neutron_ovn::ovsdb::OvsdbTlsConfig;
 use neutron_ovn::{LiveOvnClient, OvnBackend};
 use std::path::PathBuf;
 
@@ -46,10 +47,23 @@ async fn main() -> Result<()> {
             println!("DB OK: {} networks visible", nets.len());
         }
         Cmd::OvnCheck => {
-            let ovn = LiveOvnClient::new(
+            let nb_tls = OvsdbTlsConfig::from_opts(
+                cfg.ovn_nb_private_key.clone(),
+                cfg.ovn_nb_certificate.clone(),
+                cfg.ovn_nb_ca_cert.clone(),
+            );
+            let sb_tls = OvsdbTlsConfig::from_opts(
+                cfg.ovn_sb_private_key.clone(),
+                cfg.ovn_sb_certificate.clone(),
+                cfg.ovn_sb_ca_cert.clone(),
+            );
+            let ovn = LiveOvnClient::with_tls(
                 cfg.ovn_nb_connections.clone(),
                 cfg.ovn_sb_connections.clone(),
-            );
+                nb_tls,
+                sb_tls,
+            )
+            .with_agent_down_time(cfg.agent_down_time);
             let agents = ovn.list_sb_agents().await?;
             println!("OVN SB OK: {} agents discovered", agents.len());
         }
@@ -62,10 +76,23 @@ async fn main() -> Result<()> {
                 println!("MariaDB OK: {} networks", nets.len());
             }
             if !cfg.ovn_nb_connections.is_empty() {
-                let ovn = LiveOvnClient::new(
+                let nb_tls = OvsdbTlsConfig::from_opts(
+                    cfg.ovn_nb_private_key.clone(),
+                    cfg.ovn_nb_certificate.clone(),
+                    cfg.ovn_nb_ca_cert.clone(),
+                );
+                let sb_tls = OvsdbTlsConfig::from_opts(
+                    cfg.ovn_sb_private_key.clone(),
+                    cfg.ovn_sb_certificate.clone(),
+                    cfg.ovn_sb_ca_cert.clone(),
+                );
+                let ovn = LiveOvnClient::with_tls(
                     cfg.ovn_nb_connections.clone(),
                     cfg.ovn_sb_connections.clone(),
-                );
+                    nb_tls,
+                    sb_tls,
+                )
+                .with_agent_down_time(cfg.agent_down_time);
                 let agents = ovn.list_sb_agents().await?;
                 println!("OVN OK: {} SB agents", agents.len());
             }
