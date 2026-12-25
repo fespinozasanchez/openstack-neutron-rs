@@ -1,0 +1,303 @@
+//! `neutron-ovn-maintenance-worker-rs` implementing:
+//! - `HashRingHealthCheckPeriodics` (`touch_hash_ring_node`, stale cleanup)
+//! - `DBInconsistenciesPeriodics` (Neutron MariaDB ↔ OVN NB/SB audit & safe reconcile)
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use neutron_db::NeutronStore;
+use neutron_ovn::ovsdb::{OvsdbClient, ovsdb_map_get};
+use neutron_ovn::{OVN_NB_DB, OVN_SB_DB};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tracing::{info, warn};
+
+pub const HASH_RING_GROUP_NAME: &str = "mechanism_driver";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaintenanceReport {
+    pub missing_switches: Vec<String>,
+    pub missing_ports: Vec<String>,
+    pub missing_routers: Vec<String>,
+    pub status_mismatches: Vec<(String, String, String)>, // (port_id, db_status, target_status)
+    pub chassis_missing_segment_mappings: Vec<(String, String)>, // (segment_id, host)
+    pub segment_host_mappings_updated: usize,
+    pub port_statuses_updated: usize,
+    pub stale_hash_ring_removed: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MaintenanceSnapshot {
+    pub db_network_ids: Vec<String>,
+    pub db_ports: Vec<(String, String, String)>, // (id, network_id, status)
+    pub db_routers: Vec<(String, String)>,        // (id, status)
+    pub db_segments: Vec<(String, String, Option<String>)>, // (segment_id, network_id, physnet)
+    pub db_segment_host_mappings: Vec<(String, String)>, // (segment_id, host)
+    pub ovn_nb_switches: Vec<Value>,
+    pub ovn_nb_ports: Vec<Value>,
+    pub ovn_nb_routers: Vec<Value>,
+    pub ovn_sb_chassis: Vec<Value>,
+}
+
+/// Pure reconciliation diff engine (easy to unit- and mutation-test).
+pub fn compute_maintenance_diff(snap: &MaintenanceSnapshot) -> MaintenanceReport {
+    let mut report = MaintenanceReport::default();
+
+    let nb_switch_names: HashSet<String> = snap
+        .ovn_nb_switches
+        .iter()
+        .filter_map(|r| r.get("name").and_then(|v| v.as_str()).map(str::to_string))
+        .collect();
+    for net_id in &snap.db_network_ids {
+        let expected = format!("neutron-{net_id}");
+        if !nb_switch_names.contains(&expected) && !nb_switch_names.contains(net_id) {
+            report.missing_switches.push(net_id.clone());
+        }
+    }
+
+    let mut nb_port_up: HashMap<String, bool> = HashMap::new();
+    for p in &snap.ovn_nb_ports {
+        if let Some(name) = p.get("name").and_then(|v| v.as_str()) {
+            let up = p.get("up").and_then(|v| v.as_bool()).unwrap_or(false);
+            nb_port_up.insert(name.to_string(), up);
+        }
+    }
+    for (port_id, _net_id, db_status) in &snap.db_ports {
+        match nb_port_up.get(port_id) {
+            None => report.missing_ports.push(port_id.clone()),
+            Some(&is_up) => {
+                // Only reconcile standard VM/compute ports already in ACTIVE/DOWN/BUILD.
+                if matches!(db_status.as_str(), "ACTIVE" | "DOWN" | "BUILD") {
+                    let target = if is_up { "ACTIVE" } else { "DOWN" };
+                    if db_status != target && !(db_status == "DOWN" && !is_up) {
+                        report
+                            .status_mismatches
+                            .push((port_id.clone(), db_status.clone(), target.to_string()));
+                    }
+                }
+            }
+        }
+    }
+
+    let nb_router_names: HashSet<String> = snap
+        .ovn_nb_routers
+        .iter()
+        .filter_map(|r| r.get("name").and_then(|v| v.as_str()).map(str::to_string))
+        .collect();
+    for (router_id, _status) in &snap.db_routers {
+        let expected = format!("neutron-{router_id}");
+        if !nb_router_names.contains(&expected) && !nb_router_names.contains(router_id) {
+            report.missing_routers.push(router_id.clone());
+        }
+    }
+
+    // Chassis <-> SegmentHostMapping parity (`ovn-bridge-mappings` -> physnet).
+    let existing_shm: HashSet<(String, String)> = snap
+        .db_segment_host_mappings
+        .iter()
+        .cloned()
+        .collect();
+    for ch in &snap.ovn_sb_chassis {
+        let Some(hostname) = ch.get("hostname").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(ext) = ch.get("external_ids") else {
+            continue;
+        };
+        let Some(mappings_str) = ovsdb_map_get(ext, "ovn-bridge-mappings") else {
+            continue;
+        };
+        let physnets: HashSet<&str> = mappings_str
+            .split(',')
+            .filter_map(|entry| entry.split(':').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        for (seg_id, _net_id, maybe_phys) in &snap.db_segments {
+            if let Some(phys) = maybe_phys.as_deref() {
+                if physnets.contains(phys) && !existing_shm.contains(&(seg_id.clone(), hostname.to_string())) {
+                    report
+                        .chassis_missing_segment_mappings
+                        .push((seg_id.clone(), hostname.to_string()));
+                }
+            }
+        }
+    }
+
+    report
+}
+
+#[async_trait]
+pub trait MaintenanceBackend: Send + Sync {
+    async fn load_snapshot(&self) -> Result<MaintenanceSnapshot, String>;
+    async fn ensure_segment_host_mapping(&self, segment_id: &str, host: &str) -> Result<bool, String>;
+    async fn update_port_status(&self, port_id: &str, status: &str) -> Result<bool, String>;
+    async fn cleanup_old_hash_ring(&self, cache_timeout_secs: i64) -> Result<u64, String>;
+}
+
+pub struct LiveMaintenanceBackend {
+    store: Arc<NeutronStore>,
+    nb_client: OvsdbClient,
+    sb_client: OvsdbClient,
+}
+
+impl LiveMaintenanceBackend {
+    pub fn new(store: Arc<NeutronStore>, nb_conns: Vec<String>, sb_conns: Vec<String>) -> Self {
+        Self {
+            store,
+            nb_client: OvsdbClient::new(nb_conns),
+            sb_client: OvsdbClient::new(sb_conns),
+        }
+    }
+}
+
+#[async_trait]
+impl MaintenanceBackend for LiveMaintenanceBackend {
+    async fn load_snapshot(&self) -> Result<MaintenanceSnapshot, String> {
+        let db_network_ids = self.store.list_network_ids().await.map_err(|e| e.to_string())?;
+        let db_ports = self.store.list_port_id_and_status().await.map_err(|e| e.to_string())?;
+        let db_routers = self.store.list_router_id_and_status().await.map_err(|e| e.to_string())?;
+        let db_segments = self
+            .store
+            .list_network_segments()
+            .await
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|s| (s.id, s.network_id, s.physical_network))
+            .collect();
+        let db_segment_host_mappings = self
+            .store
+            .list_segment_host_mappings()
+            .await
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|m| (m.segment_id, m.host))
+            .collect();
+
+        let ovn_nb_switches = self
+            .nb_client
+            .list_logical_switches(OVN_NB_DB)
+            .await
+            .map_err(|e| e.to_string())?;
+        let ovn_nb_ports = self
+            .nb_client
+            .list_logical_switch_ports(OVN_NB_DB)
+            .await
+            .map_err(|e| e.to_string())?;
+        let ovn_nb_routers = self
+            .nb_client
+            .list_logical_routers(OVN_NB_DB)
+            .await
+            .map_err(|e| e.to_string())?;
+        let ovn_sb_chassis = self
+            .sb_client
+            .list_sb_chassis(OVN_SB_DB)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        Ok(MaintenanceSnapshot {
+            db_network_ids,
+            db_ports,
+            db_routers,
+            db_segments,
+            db_segment_host_mappings,
+            ovn_nb_switches,
+            ovn_nb_ports,
+            ovn_nb_routers,
+            ovn_sb_chassis,
+        })
+    }
+
+    async fn ensure_segment_host_mapping(&self, segment_id: &str, host: &str) -> Result<bool, String> {
+        self.store
+            .ensure_segment_host_mapping(segment_id, host)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn update_port_status(&self, port_id: &str, status: &str) -> Result<bool, String> {
+        self.store
+            .rpc_update_port_status(port_id, status)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn cleanup_old_hash_ring(&self, cache_timeout_secs: i64) -> Result<u64, String> {
+        self.store
+            .cleanup_old_hash_ring_nodes(cache_timeout_secs)
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+pub async fn run_maintenance_cycle(
+    backend: &dyn MaintenanceBackend,
+    reconcile: bool,
+    cache_timeout_secs: i64,
+) -> Result<MaintenanceReport, String> {
+    let snap = backend.load_snapshot().await?;
+    let mut report = compute_maintenance_diff(&snap);
+
+    if reconcile {
+        for (seg_id, host) in &report.chassis_missing_segment_mappings {
+            if backend.ensure_segment_host_mapping(seg_id, host).await? {
+                report.segment_host_mappings_updated += 1;
+                info!(segment_id = %seg_id, host = %host, "Updated SegmentHostMapping from OVN SB chassis");
+            }
+        }
+        for (port_id, old_status, target_status) in &report.status_mismatches {
+            if backend.update_port_status(port_id, target_status).await? {
+                report.port_statuses_updated += 1;
+                info!(
+                    port_id = %port_id,
+                    from = %old_status,
+                    to = %target_status,
+                    "Reconciled Neutron port status with OVN NB Logical_Switch_Port"
+                );
+            }
+        }
+    }
+
+    report.stale_hash_ring_removed = backend.cleanup_old_hash_ring(cache_timeout_secs).await?;
+    if !report.missing_switches.is_empty()
+        || !report.missing_ports.is_empty()
+        || !report.missing_routers.is_empty()
+    {
+        warn!(
+            missing_switches = report.missing_switches.len(),
+            missing_ports = report.missing_ports.len(),
+            missing_routers = report.missing_routers.len(),
+            "Detected Neutron MariaDB vs OVN NB drift"
+        );
+    }
+    Ok(report)
+}
+
+pub struct OvnMaintenanceWorker {
+    pub node_uuid: String,
+    pub hostname: String,
+    pub store: Arc<NeutronStore>,
+    pub backend: Arc<dyn MaintenanceBackend>,
+    pub touch_interval_secs: u64,
+    pub maintenance_interval_secs: u64,
+    pub cache_timeout_secs: i64,
+    pub reconcile: bool,
+}
+
+impl OvnMaintenanceWorker {
+    pub async fn touch_once(&self) -> Result<(), String> {
+        let updated = self
+            .store
+            .touch_hash_ring_node(&self.node_uuid)
+            .await
+            .map_err(|e| e.to_string())?;
+        if updated == 0 {
+            self.store
+                .register_hash_ring_node(&self.node_uuid, HASH_RING_GROUP_NAME, &self.hostname)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+}
