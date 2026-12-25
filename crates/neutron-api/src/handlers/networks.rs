@@ -208,7 +208,19 @@ pub async fn delete_network(
     if !auth.is_admin && Some(existing.project_id.as_str()) != auth.identity.project_id.as_deref() {
         return Err(ApiError::forbidden("Not allowed to delete network"));
     }
+    let subnet_ids: Vec<String> = st
+        .db()?
+        .list_subnets()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| s.network_id == id)
+        .map(|s| s.id)
+        .collect();
     st.db()?.delete_network(&id).await?;
+    for sid in subnet_ids {
+        let _ = st.ovn.sync_subnet_dhcp_delete(&sid).await;
+    }
     let _ = st.ovn.sync_network_delete(&id).await;
     st.metrics.inc_ovn();
     Ok((StatusCode::NO_CONTENT, standard_headers()))

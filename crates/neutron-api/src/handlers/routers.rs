@@ -392,6 +392,16 @@ pub async fn add_router_interface(
             }
         }
     }
+    if let Some(spec) = build_router_gateway_spec(&st, &existing).await {
+        let _ = st
+            .ovn
+            .sync_router_gateway_options(
+                &spec.port_id,
+                spec.gateway_mtu,
+                spec.reside_on_redirect_chassis,
+            )
+            .await;
+    }
     Ok((StatusCode::OK, standard_headers(), Json(res)))
 }
 
@@ -422,6 +432,16 @@ pub async fn remove_router_interface(
                 let _ = st.ovn.sync_router_snat_remove(&id, &sub.cidr).await;
             }
         }
+    }
+    if let Some(spec) = build_router_gateway_spec(&st, &existing).await {
+        let _ = st
+            .ovn
+            .sync_router_gateway_options(
+                &spec.port_id,
+                spec.gateway_mtu,
+                spec.reside_on_redirect_chassis,
+            )
+            .await;
     }
     Ok((StatusCode::OK, standard_headers(), Json(res)))
 }

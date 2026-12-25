@@ -113,10 +113,13 @@ async fn sync_subnet_dhcp_to_ovn(st: &SharedState, s: &SubnetRecord) {
         }
         Err(_) => Some(1442),
     };
-    let port_ids: Vec<String> = db
-        .list_ports()
-        .await
-        .unwrap_or_default()
+    let all_ports = db.list_ports().await.unwrap_or_default();
+    let metadata_ip = all_ports
+        .iter()
+        .find(|p| p.network_id == s.network_id && p.device_owner == "network:distributed")
+        .and_then(|p| p.fixed_ips.iter().find(|ip| ip.subnet_id == s.id))
+        .map(|ip| ip.ip_address.clone());
+    let port_ids: Vec<String> = all_ports
         .into_iter()
         .filter(|p| {
             p.network_id == s.network_id
@@ -131,6 +134,7 @@ async fn sync_subnet_dhcp_to_ovn(st: &SharedState, s: &SubnetRecord) {
         cidr: s.cidr.clone(),
         ip_version: s.ip_version,
         gateway_ip: s.gateway_ip.clone(),
+        metadata_ip,
         enable_dhcp: s.enable_dhcp,
         dns_nameservers: s.dns_nameservers.clone(),
         host_routes: s
@@ -269,8 +273,8 @@ pub async fn create_subnet(
         )
         .await?;
     if s.enable_dhcp {
-        sync_subnet_dhcp_to_ovn(&st, &s).await;
         ensure_metadata_port_for_subnet(&st, &s).await;
+        sync_subnet_dhcp_to_ovn(&st, &s).await;
     }
     Ok((
         StatusCode::CREATED,
@@ -319,12 +323,12 @@ pub async fn update_subnet(
             routes.as_deref(),
         )
         .await?;
-    sync_subnet_dhcp_to_ovn(&st, &s).await;
     if s.enable_dhcp {
         ensure_metadata_port_for_subnet(&st, &s).await;
     } else if existing.enable_dhcp {
         cleanup_metadata_port_for_subnet(&st, &s.network_id, &s.id).await;
     }
+    sync_subnet_dhcp_to_ovn(&st, &s).await;
     Ok((
         StatusCode::OK,
         standard_headers(),
