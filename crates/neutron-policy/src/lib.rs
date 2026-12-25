@@ -1,10 +1,19 @@
 use std::collections::HashMap;
+use std::path::Path;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum PolicyError {
     #[error("Policy disallowed action '{action}'")]
     Forbidden { action: String },
+    #[error("Failed to read policy file {path}: {source}")]
+    Io {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("Invalid policy file syntax on line {line}: {message}")]
+    Parse { line: usize, message: String },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -105,6 +114,8 @@ impl Default for PolicyEnforcer {
             "delete_default_security_group_rule",
             "create_network:provider:network_type",
             "create_network:router:external",
+            "update_network:router:external",
+            "create_port:binding:host_id",
             "update_port:binding:host_id",
             "create_port_binding",
             "delete_port_binding",
@@ -211,37 +222,85 @@ impl Default for PolicyEnforcer {
 }
 
 impl PolicyEnforcer {
+    /// Loads RBAC rule overrides from an `oslo.policy` YAML (or JSON) policy file,
+    /// overlaying them on top of Neutron `2026.2` defaults.
+    pub fn load_file<P: AsRef<Path>>(path: P) -> Result<Self, PolicyError> {
+        let p = path.as_ref();
+        let content = std::fs::read_to_string(p).map_err(|e| PolicyError::Io {
+            path: p.display().to_string(),
+            source: e,
+        })?;
+        Self::from_yaml_str(&content)
+    }
+
+    /// Parses `oslo.policy` YAML (`key: value` lines, comments, single/double quotes)
+    /// and overlays the rules onto `Self::default()`.
+    pub fn from_yaml_str(content: &str) -> Result<Self, PolicyError> {
+        let mut enforcer = Self::default();
+        let mut loaded = 0usize;
+        let trimmed = content.trim();
+        if trimmed.is_empty() || trimmed == "{}" || trimmed == "---" {
+            return Ok(enforcer);
+        }
+        for (idx, raw_line) in content.lines().enumerate() {
+            let line_no = idx + 1;
+            let stripped = strip_yaml_comment(raw_line).trim();
+            if stripped.is_empty()
+                || stripped == "---"
+                || stripped == "..."
+                || stripped == "{"
+                || stripped == "}"
+            {
+                continue;
+            }
+            let cleaned = stripped.strip_suffix(',').unwrap_or(stripped).trim();
+            let Some((raw_key, raw_val)) = split_yaml_kv(cleaned) else {
+                return Err(PolicyError::Parse {
+                    line: line_no,
+                    message: format!("expected 'rule: expression', got '{cleaned}'"),
+                });
+            };
+            let key = unquote_yaml(raw_key.trim());
+            if key.is_empty() {
+                return Err(PolicyError::Parse {
+                    line: line_no,
+                    message: "empty rule name".into(),
+                });
+            }
+            let val = unquote_yaml(raw_val.trim());
+            enforcer.rules.insert(key, val);
+            loaded += 1;
+        }
+        let _ = loaded;
+        Ok(enforcer)
+    }
+
+    pub fn rule_count(&self) -> usize {
+        self.rules.len()
+    }
+
+    pub fn rule(&self, action: &str) -> Option<&str> {
+        self.rules.get(action).map(String::as_str)
+    }
+
     pub fn enforce(
         &self,
         action: &str,
         ctx: &PolicyContext,
         target: &PolicyTarget,
     ) -> Result<(), PolicyError> {
-        if ctx.is_admin() || ctx.is_service() {
-            return Ok(());
-        }
+        let has_override = self.rules.contains_key(action);
         let rule = self
             .rules
             .get(action)
             .map(String::as_str)
             .unwrap_or("admin_or_reader");
-        let allowed = match rule {
-            "admin_or_service" => false,
-            "admin_or_member" => {
-                let owner_match = target
-                    .get("project_id")
-                    .map(|p| ctx.project_id.as_deref() == Some(p))
-                    .unwrap_or(true);
-                ctx.is_member() && owner_match
-            }
-            _ => {
-                let owner_match = target
-                    .get("project_id")
-                    .map(|p| ctx.project_id.as_deref() == Some(p))
-                    .unwrap_or(true);
-                ctx.is_reader() && owner_match
-            }
-        };
+        // Fast path: preserve historical behavior where admin/service bypass default rules
+        // unless an explicit deny rule ("!") is configured in policy.yaml.
+        if (ctx.is_admin() || ctx.is_service()) && !(has_override && rule.trim() == "!") {
+            return Ok(());
+        }
+        let allowed = self.eval_expr(rule, ctx, target, 0);
         if allowed {
             Ok(())
         } else {
@@ -249,5 +308,239 @@ impl PolicyEnforcer {
                 action: action.to_string(),
             })
         }
+    }
+
+    fn eval_expr(&self, expr: &str, ctx: &PolicyContext, target: &PolicyTarget, depth: u8) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        let e = expr.trim();
+        if e.is_empty() || e == "@" {
+            return true;
+        }
+        if e == "!" {
+            return false;
+        }
+        // Handle `or` at lowest precedence (outside parentheses)
+        if let Some(parts) = split_logical_op(e, "or") {
+            return parts.iter().any(|p| self.eval_expr(p, ctx, target, depth + 1));
+        }
+        // Handle `and` at higher precedence
+        if let Some(parts) = split_logical_op(e, "and") {
+            return parts.iter().all(|p| self.eval_expr(p, ctx, target, depth + 1));
+        }
+        // Strip outer matching parentheses
+        if let Some(inner) = strip_outer_parens(e) {
+            return self.eval_expr(inner, ctx, target, depth + 1);
+        }
+        // Handle leading `not `
+        if let Some(rest) = e.strip_prefix("not ").or_else(|| e.strip_prefix("NOT ")) {
+            return !self.eval_expr(rest, ctx, target, depth + 1);
+        }
+        match e {
+            "admin_only" => ctx.is_admin(),
+            "admin_or_service" => ctx.is_admin() || ctx.is_service(),
+            "admin_or_member" => {
+                let owner_match = target
+                    .get("project_id")
+                    .map(|p| ctx.project_id.as_deref() == Some(p))
+                    .unwrap_or(true);
+                ctx.is_member() && owner_match
+            }
+            "admin_or_reader" => {
+                let owner_match = target
+                    .get("project_id")
+                    .map(|p| ctx.project_id.as_deref() == Some(p))
+                    .unwrap_or(true);
+                ctx.is_reader() && owner_match
+            }
+            "system_admin" => ctx.is_admin() && ctx.system_scope.as_deref() == Some("all"),
+            _ => {
+                if let Some(role) = e.strip_prefix("role:") {
+                    return ctx.has_role(role.trim());
+                }
+                if let Some(alias) = e.strip_prefix("rule:") {
+                    let alias_name = alias.trim();
+                    if let Some(alias_expr) = self.rules.get(alias_name) {
+                        return self.eval_expr(alias_expr, ctx, target, depth + 1);
+                    }
+                    // Built-in oslo.policy rule aliases
+                    return match alias_name {
+                        "admin_only" | "context_is_admin" | "admin_required" => ctx.is_admin(),
+                        "admin_or_service" | "service_role" => ctx.is_admin() || ctx.is_service(),
+                        "admin_or_owner" | "admin_or_member" | "project_member" => {
+                            let owner_match = target
+                                .get("project_id")
+                                .map(|p| ctx.project_id.as_deref() == Some(p))
+                                .unwrap_or(true);
+                            ctx.is_member() && owner_match
+                        }
+                        "admin_or_reader" | "project_reader" => {
+                            let owner_match = target
+                                .get("project_id")
+                                .map(|p| ctx.project_id.as_deref() == Some(p))
+                                .unwrap_or(true);
+                            ctx.is_reader() && owner_match
+                        }
+                        "owner" => target
+                            .get("project_id")
+                            .map(|p| ctx.project_id.as_deref() == Some(p))
+                            .unwrap_or(false),
+                        _ => false,
+                    };
+                }
+                if let Some(scope) = e.strip_prefix("system_scope:") {
+                    return ctx.system_scope.as_deref() == Some(scope.trim());
+                }
+                if let Some((lhs, rhs)) = e.split_once(':') {
+                    let l = lhs.trim();
+                    let r = rhs.trim();
+                    if (l == "project_id" || l == "tenant_id") && r == "%(project_id)s" {
+                        return target
+                            .get("project_id")
+                            .map(|p| ctx.project_id.as_deref() == Some(p))
+                            .unwrap_or(false);
+                    }
+                    if l == "user_id" && r == "%(user_id)s" {
+                        return target
+                            .get("user_id")
+                            .map(|u| ctx.user_id == u)
+                            .unwrap_or(false);
+                    }
+                    if l == "field" {
+                        // e.g. field:networks:router:external=True
+                        if let Some((_res_attr, expected)) = r.split_once('=') {
+                            let attr = _res_attr.split_once(':').map(|(_, a)| a).unwrap_or(_res_attr);
+                            return target
+                                .get(attr)
+                                .map(|v| v.eq_ignore_ascii_case(expected.trim()))
+                                .unwrap_or(false);
+                        }
+                    }
+                }
+                false
+            }
+        }
+    }
+}
+
+fn strip_yaml_comment(line: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (i, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_double => escaped = true,
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '#' if !in_single && !in_double => return &line[..i],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn split_yaml_kv(line: &str) -> Option<(&str, &str)> {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let bytes = line.as_bytes();
+    for (i, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_double => escaped = true,
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            ':' if !in_single && !in_double => {
+                // In YAML, key:value separator requires whitespace or EOL after ':'
+                let next = bytes.get(i + 1).copied();
+                if next.is_none() || matches!(next, Some(b' ' | b'\t')) {
+                    return Some((&line[..i], &line[i + 1..]));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn unquote_yaml(s: &str) -> String {
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        s[1..s.len() - 1]
+            .replace("\\\"", "\"")
+            .replace("\\\\", "\\")
+    } else if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
+        s[1..s.len() - 1].replace("''", "'")
+    } else {
+        s.to_string()
+    }
+}
+
+fn strip_outer_parens(s: &str) -> Option<&str> {
+    if !(s.starts_with('(') && s.ends_with(')')) {
+        return None;
+    }
+    let mut depth = 0i32;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 && i < s.len() - 1 {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth == 0 {
+        Some(&s[1..s.len() - 1])
+    } else {
+        None
+    }
+}
+
+fn split_logical_op<'a>(s: &'a str, op: &str) -> Option<Vec<&'a str>> {
+    let mut depth = 0i32;
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let op_len = op.len();
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ if depth == 0 && i + op_len <= bytes.len() => {
+                let slice = &s[i..i + op_len];
+                if slice.eq_ignore_ascii_case(op) {
+                    let prev_ok = i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b')';
+                    let next_ok = i + op_len == bytes.len()
+                        || bytes[i + op_len].is_ascii_whitespace()
+                        || bytes[i + op_len] == b'(';
+                    if prev_ok && next_ok {
+                        parts.push(s[start..i].trim());
+                        start = i + op_len;
+                        i += op_len;
+                        continue;
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        parts.push(s[start..].trim());
+        Some(parts)
     }
 }
