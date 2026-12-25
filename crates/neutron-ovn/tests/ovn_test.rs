@@ -128,6 +128,7 @@ async fn noop_backend_accepts_subnet_dhcp_and_fip_specs() {
             cidr: "198.51.100.0/24".to_string(),
             ip_version: 4,
             gateway_ip: Some("198.51.100.1".to_string()),
+            metadata_ip: Some("198.51.100.2".to_string()),
             enable_dhcp: true,
             dns_nameservers: vec!["198.51.100.2".to_string()],
             host_routes: vec![],
@@ -321,6 +322,47 @@ fn build_router_gateway_set_ops_respects_enable_snat() {
     spec.enable_snat = false;
     let ops_no_snat = LiveOvnClient::build_router_gateway_set_ops(&spec);
     assert_eq!(ops_no_snat.len(), 9);
+}
+
+#[test]
+fn build_dhcp_classless_static_routes_includes_metadata_and_default_route() {
+    let csr = LiveOvnClient::build_dhcp_classless_static_routes(
+        Some("10.251.10.1"),
+        Some("10.251.10.2"),
+        &[],
+    );
+    assert_eq!(
+        csr.as_deref(),
+        Some("{169.254.169.254/32,10.251.10.2, 0.0.0.0/0,10.251.10.1}")
+    );
+    let custom = LiveOvnClient::build_dhcp_classless_static_routes(
+        Some("10.251.10.1"),
+        Some("10.251.10.2"),
+        &[("10.99.0.0/16".into(), "10.251.10.254".into())],
+    );
+    assert_eq!(
+        custom.as_deref(),
+        Some("{169.254.169.254/32,10.251.10.2, 10.99.0.0/16,10.251.10.254, 0.0.0.0/0,10.251.10.1}")
+    );
+    let none = LiveOvnClient::build_dhcp_classless_static_routes(None, None, &[]);
+    assert_eq!(none, None);
+}
+
+#[test]
+fn build_router_gateway_options_ops_sets_mtu_and_redirect() {
+    let ops = LiveOvnClient::build_router_gateway_options_ops("gw-9", Some(1442), true);
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0]["op"], "update");
+    assert_eq!(ops[0]["table"], "Logical_Router_Port");
+    assert_eq!(ops[0]["where"], json!([["name", "==", "lrp-gw-9"]]));
+    assert_eq!(
+        ovsdb_map_get(&ops[0]["row"]["options"], "gateway_mtu"),
+        Some("1442")
+    );
+    assert_eq!(
+        ovsdb_map_get(&ops[0]["row"]["options"], "reside-on-redirect-chassis"),
+        Some("true")
+    );
 }
 
 #[test]

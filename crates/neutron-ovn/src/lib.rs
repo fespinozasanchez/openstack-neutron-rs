@@ -79,6 +79,7 @@ pub struct OvnSubnetDhcpSpec {
     pub cidr: String,
     pub ip_version: i32,
     pub gateway_ip: Option<String>,
+    pub metadata_ip: Option<String>,
     pub enable_dhcp: bool,
     pub dns_nameservers: Vec<String>,
     pub host_routes: Vec<(String, String)>,
@@ -188,6 +189,12 @@ pub trait OvnBackend: Send + Sync {
         &self,
         router_id: &str,
         logical_ip: &str,
+    ) -> Result<(), OvnError>;
+    async fn sync_router_gateway_options(
+        &self,
+        gw_port_id: &str,
+        gateway_mtu: Option<i32>,
+        reside_on_redirect_chassis: bool,
     ) -> Result<(), OvnError>;
     async fn sync_floatingip_associate(&self, spec: &OvnFloatingIpSpec) -> Result<(), OvnError>;
     async fn sync_floatingip_disassociate(
@@ -306,6 +313,14 @@ impl OvnBackend for NoopOvnBackend {
         &self,
         _router_id: &str,
         _logical_ip: &str,
+    ) -> Result<(), OvnError> {
+        Ok(())
+    }
+    async fn sync_router_gateway_options(
+        &self,
+        _gw_port_id: &str,
+        _gateway_mtu: Option<i32>,
+        _reside_on_redirect_chassis: bool,
     ) -> Result<(), OvnError> {
         Ok(())
     }
@@ -456,6 +471,54 @@ impl LiveOvnClient {
         names.sort();
         names.truncate(Self::MAX_GATEWAY_CHASSIS);
         names
+    }
+
+    pub fn build_dhcp_classless_static_routes(
+        gateway_ip: Option<&str>,
+        metadata_ip: Option<&str>,
+        host_routes: &[(String, String)],
+    ) -> Option<String> {
+        let mut routes: Vec<String> = Vec::new();
+        if let Some(meta_ip) = metadata_ip.map(str::trim).filter(|m| !m.is_empty())
+            && !host_routes.iter().any(|(d, _)| d == "169.254.169.254/32")
+        {
+            routes.push(format!("169.254.169.254/32,{meta_ip}"));
+        }
+        for (dst, nh) in host_routes {
+            routes.push(format!("{dst},{nh}"));
+        }
+        if let Some(gw_ip) = gateway_ip.map(str::trim).filter(|g| !g.is_empty())
+            && !host_routes.iter().any(|(d, _)| d == "0.0.0.0/0")
+        {
+            routes.push(format!("0.0.0.0/0,{gw_ip}"));
+        }
+        if routes.is_empty() {
+            None
+        } else {
+            Some(format!("{{{}}}", routes.join(", ")))
+        }
+    }
+
+    pub fn build_router_gateway_options_ops(
+        gw_port_id: &str,
+        gateway_mtu: Option<i32>,
+        reside_on_redirect_chassis: bool,
+    ) -> Vec<Value> {
+        let lrp_name = Self::ovn_lrp_name(gw_port_id);
+        let mtu_str = gateway_mtu.map(|m| m.to_string());
+        let mut opts: Vec<(&str, &str)> = Vec::new();
+        if let Some(ref m) = mtu_str {
+            opts.push(("gateway_mtu", m.as_str()));
+        }
+        if reside_on_redirect_chassis {
+            opts.push(("reside-on-redirect-chassis", "true"));
+        }
+        vec![json!({
+            "op": "update",
+            "table": "Logical_Router_Port",
+            "where": [["name", "==", lrp_name]],
+            "row": { "options": ovsdb_map(&opts) }
+        })]
     }
 
     pub fn build_snat_add_ops(router_id: &str, external_ip: &str, logical_ip: &str) -> Vec<Value> {
@@ -1808,6 +1871,26 @@ impl OvnBackend for LiveOvnClient {
         Ok(())
     }
 
+    async fn sync_router_gateway_options(
+        &self,
+        gw_port_id: &str,
+        gateway_mtu: Option<i32>,
+        reside_on_redirect_chassis: bool,
+    ) -> Result<(), OvnError> {
+        if !self.nb.is_configured() {
+            return Ok(());
+        }
+        let ops = Self::build_router_gateway_options_ops(
+            gw_port_id,
+            gateway_mtu,
+            reside_on_redirect_chassis,
+        );
+        if let Err(e) = self.nb.transact(OVN_NB_DB, ops).await {
+            warn!("OVN NB sync_router_gateway_options({gw_port_id}) non-fatal: {e}");
+        }
+        Ok(())
+    }
+
     async fn sync_floatingip_associate(&self, spec: &OvnFloatingIpSpec) -> Result<(), OvnError> {
         if !self.nb.is_configured() {
             return Ok(());
@@ -2063,21 +2146,12 @@ impl OvnBackend for LiveOvnClient {
                     format!("{{{}}}", spec.dns_nameservers.join(",")),
                 ));
             }
-            let mut routes: Vec<String> = spec
-                .host_routes
-                .iter()
-                .map(|(dst, nh)| format!("{dst},{nh}"))
-                .collect();
-            if let Some(gw_ip) = gw
-                && !spec.host_routes.iter().any(|(d, _)| d == "0.0.0.0/0")
-            {
-                routes.push(format!("0.0.0.0/0,{gw_ip}"));
-            }
-            if !routes.is_empty() {
-                opts.push((
-                    "classless_static_route".to_string(),
-                    format!("{{{}}}", routes.join(", ")),
-                ));
+            if let Some(csr) = Self::build_dhcp_classless_static_routes(
+                gw,
+                spec.metadata_ip.as_deref(),
+                &spec.host_routes,
+            ) {
+                opts.push(("classless_static_route".to_string(), csr));
             }
         }
 
