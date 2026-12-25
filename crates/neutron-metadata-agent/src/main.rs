@@ -1,18 +1,24 @@
 //! Standalone `neutron-ovn-metadata-agent-rs` daemon serving the OVN metadata
-//! Unix domain socket proxy with raw-byte responses and HMAC-SHA256 signing.
+//! Unix domain socket proxy (raw-byte responses, HMAC-SHA256 signing) AND
+//! optional dynamic `ovnmeta-<net_id>` datapath + HAProxy sidecar reconciler
+//! via pure-Rust OVSDB + Podman Libpod v4 REST API.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::Parser;
 use neutron_config::NeutronConfig;
 use neutron_metadata_agent::{
-    OvnSbPortLookup, ReqwestMetadataForwarder, handle_unix_connection,
+    OvnSbPortLookup, PodmanSidecarManager, ReqwestMetadataForwarder, SystemDatapathExecutor,
+    compute_desired_networks, handle_unix_connection, reconcile_once,
 };
+use neutron_ovn::OVN_SB_DB;
+use neutron_ovn::ovsdb::OvsdbClient;
 use tokio::net::UnixListener;
 use tokio::sync::watch;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -26,6 +32,15 @@ struct Cli {
         default_value = "/etc/neutron/neutron_ovn_metadata_agent.ini"
     )]
     metadata_config: PathBuf,
+    /// Enable dynamic `ovnmeta-<net_id>` netns + HAProxy sidecar reconciliation.
+    #[arg(long, env = "NEUTRON_METADATA_RECONCILE", default_value_t = false)]
+    reconcile: bool,
+    /// Reconciliation interval in seconds.
+    #[arg(long, env = "NEUTRON_METADATA_SYNC_INTERVAL", default_value_t = 15)]
+    sync_interval_secs: u64,
+    /// Host path of the shared metadata socket directory (mounted into HAProxy sidecars).
+    #[arg(long, env = "NEUTRON_METADATA_SOCKET_HOST_DIR")]
+    socket_host_dir: Option<String>,
 }
 
 #[tokio::main]
@@ -80,6 +95,7 @@ async fn main() -> Result<()> {
         nova_metadata_host = %meta.nova_metadata_host,
         nova_metadata_port = meta.nova_metadata_port,
         protocol = %meta.nova_metadata_protocol,
+        reconcile = cli.reconcile,
         "Starting neutron-ovn-metadata-agent-rs"
     );
 
@@ -89,6 +105,105 @@ async fn main() -> Result<()> {
         info!("Received shutdown signal; stopping neutron-ovn-metadata-agent-rs");
         let _ = tx.send(true);
     });
+
+    if cli.reconcile {
+        let haproxy_image = meta
+            .haproxy_image
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .context("NEUTRON_HAPROXY_IMAGE must be set when --reconcile is enabled")?;
+        let socket_dir = socket_path
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| meta.state_path.clone());
+        let host_dir = cli.socket_host_dir.clone().unwrap_or_else(|| socket_dir.clone());
+        let config_dir = PathBuf::from(&socket_dir).join("ovn-metadata-proxy");
+        let pid_dir = PathBuf::from(&socket_dir).join("external/pids");
+
+        let ovs_client = OvsdbClient::new(vec![meta.ovsdb_connection.clone()]);
+        let sb_client = OvsdbClient::new(cfg.ovn_sb_connections.clone());
+        let executor = SystemDatapathExecutor::new(
+            meta.ovsdb_connection.clone(),
+            meta.ovn_bridge.clone(),
+        );
+        let sidecars = PodmanSidecarManager::new(
+            meta.podman_socket.clone(),
+            haproxy_image,
+            host_dir,
+            socket_dir,
+        );
+        let metadata_socket = meta.metadata_proxy_socket.clone();
+        let nbthread = meta.metadata_workers;
+        let interval = Duration::from_secs(cli.sync_interval_secs.max(5));
+        let mut rec_rx = rx.clone();
+
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            loop {
+                tokio::select! {
+                    _ = rec_rx.changed() => {
+                        if *rec_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        let system_id = match ovs_client.get_local_system_id().await {
+                            Ok(Some(id)) => id,
+                            Ok(None) => {
+                                warn!("Local OVS external_ids:system-id not set; skipping metadata reconcile");
+                                continue;
+                            }
+                            Err(e) => {
+                                error!(error = %e, "Failed reading local OVS system-id");
+                                continue;
+                            }
+                        };
+                        let chassis_rows = match sb_client.list_sb_chassis(OVN_SB_DB).await {
+                            Ok(r) => r,
+                            Err(e) => {
+                                error!(error = %e, "Failed listing OVN SB chassis");
+                                continue;
+                            }
+                        };
+                        let Some(chassis_uuid) = find_chassis_uuid(&chassis_rows, &system_id) else {
+                            warn!(system_id = %system_id, "Own chassis UUID not found in OVN SB");
+                            continue;
+                        };
+                        let bindings = match sb_client.list_sb_port_bindings(OVN_SB_DB).await {
+                            Ok(b) => b,
+                            Err(e) => {
+                                error!(error = %e, "Failed listing OVN SB Port_Binding");
+                                continue;
+                            }
+                        };
+                        let desired = compute_desired_networks(&chassis_uuid, &bindings);
+                        match reconcile_once(
+                            &desired,
+                            &config_dir,
+                            &pid_dir,
+                            &metadata_socket,
+                            nbthread,
+                            &executor,
+                            &sidecars,
+                        ).await {
+                            Ok(rep) => {
+                                if rep.provisioned > 0 || rep.torn_down > 0 {
+                                    info!(
+                                        provisioned = rep.provisioned,
+                                        torn_down = rep.torn_down,
+                                        "Metadata datapath reconcile applied changes"
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                error!(error = %e, "Metadata datapath reconcile failed");
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     loop {
         tokio::select! {
@@ -117,6 +232,22 @@ async fn main() -> Result<()> {
 
     let _ = std::fs::remove_file(socket_path);
     Ok(())
+}
+
+fn find_chassis_uuid(rows: &[serde_json::Value], system_id: &str) -> Option<String> {
+    for r in rows {
+        if r.get("name").and_then(|v| v.as_str()) == Some(system_id) {
+            if let Some(uuid) = r
+                .get("_uuid")
+                .and_then(|u| u.as_array())
+                .and_then(|a| a.get(1))
+                .and_then(|v| v.as_str())
+            {
+                return Some(uuid.to_string());
+            }
+        }
+    }
+    None
 }
 
 async fn wait_for_shutdown_signal() {

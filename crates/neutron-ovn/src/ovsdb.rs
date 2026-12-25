@@ -161,7 +161,7 @@ impl OvsdbClient {
     }
 
     pub async fn list_sb_chassis(&self, db: &str) -> Result<Vec<Value>, OvnError> {
-        self.select(db, "Chassis", vec![], Some(vec!["name", "hostname", "external_ids"]))
+        self.select(db, "Chassis", vec![], Some(vec!["_uuid", "name", "hostname", "external_ids"]))
             .await
     }
 

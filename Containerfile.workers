@@ -102,8 +102,20 @@ USER 42435:42435
 ENTRYPOINT ["/usr/local/bin/neutron-periodic-worker-rs"]
 CMD ["--config", "/etc/neutron/neutron.conf", "--ml2-config", "/etc/neutron/ml2_conf.ini"]
 
-FROM scratch AS metadata-agent
-COPY --from=builder /rootfs-metadata-agent /
-USER 42435:42435
+FROM alpine:3.21 AS metadata-agent
+RUN apk add --no-cache iproute2 ca-certificates \
+    && addgroup -g 42435 -S neutron \
+    && adduser -u 42435 -G neutron -S -H -s /sbin/nologin neutron \
+    && mkdir -p /etc/neutron /var/lib/neutron/kolla /var/log/kolla/neutron \
+    && chown -R 42435:42435 /etc/neutron /var/lib/neutron /var/log/kolla/neutron
+COPY --from=builder /rootfs-metadata-agent/usr/local/bin/neutron-ovn-metadata-agent-rs /usr/local/bin/neutron-ovn-metadata-agent-rs
 ENTRYPOINT ["/usr/local/bin/neutron-ovn-metadata-agent-rs"]
 CMD ["--config", "/etc/neutron/neutron.conf", "--metadata-config", "/etc/neutron/neutron_ovn_metadata_agent.ini"]
+
+FROM alpine:3.21 AS haproxy
+RUN apk add --no-cache haproxy \
+    && addgroup -g 42435 -S neutron \
+    && adduser -u 42435 -G neutron -S -H -s /sbin/nologin neutron \
+    && mkdir -p /var/lib/neutron/kolla/external/pids /var/lib/neutron/kolla/ovn-metadata-proxy \
+    && chown -R 42435:42435 /var/lib/neutron
+ENTRYPOINT ["/usr/sbin/haproxy"]

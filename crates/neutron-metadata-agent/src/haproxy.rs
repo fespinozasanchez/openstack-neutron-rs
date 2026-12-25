@@ -26,6 +26,16 @@ pub fn render_haproxy_config(
     pid_dir: &str,
     nbthread: usize,
 ) -> Option<String> {
+    render_haproxy_config_with_mode(network_id, metadata_proxy_socket, pid_dir, nbthread, true)
+}
+
+pub fn render_haproxy_config_with_mode(
+    network_id: &str,
+    metadata_proxy_socket: &str,
+    pid_dir: &str,
+    nbthread: usize,
+    daemon: bool,
+) -> Option<String> {
     if !is_safe_network_id(network_id) {
         return None;
     }
@@ -33,6 +43,7 @@ pub fn render_haproxy_config(
         return None;
     }
     let threads = nbthread.max(1);
+    let daemon_line = if daemon { "    daemon\n" } else { "" };
     let mut cfg = String::with_capacity(640);
     let _ = write!(
         cfg,
@@ -44,7 +55,7 @@ pub fn render_haproxy_config(
          \x20   maxconn     1024\n\
          \x20   nbthread    {threads}\n\
          \x20   pidfile     {pid_dir}/{network_id}.pid.haproxy\n\
-         \x20   daemon\n\
+         {daemon_line}\
          \n\
          defaults\n\
          \x20   log global\n\
