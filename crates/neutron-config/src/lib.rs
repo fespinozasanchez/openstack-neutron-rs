@@ -138,6 +138,47 @@ impl Default for QuotaDefaults {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MetadataAgentConfig {
+    pub nova_metadata_host: String,
+    pub nova_metadata_port: u16,
+    pub nova_metadata_protocol: String,
+    pub nova_metadata_insecure: bool,
+    pub metadata_proxy_shared_secret: Option<String>,
+    pub metadata_proxy_socket: String,
+    pub auth_ca_cert: Option<String>,
+    pub ovsdb_connection: String,
+    pub ovsdb_timeout: u64,
+    pub ovn_bridge: String,
+    pub state_path: String,
+    pub metadata_workers: usize,
+    pub podman_socket: String,
+    pub haproxy_image: Option<String>,
+    pub proxy_timeout_secs: u64,
+}
+
+impl Default for MetadataAgentConfig {
+    fn default() -> Self {
+        Self {
+            nova_metadata_host: String::new(),
+            nova_metadata_port: 8775,
+            nova_metadata_protocol: "http".to_string(),
+            nova_metadata_insecure: false,
+            metadata_proxy_shared_secret: None,
+            metadata_proxy_socket: "/var/lib/neutron/metadata_proxy".to_string(),
+            auth_ca_cert: None,
+            ovsdb_connection: "tcp:127.0.0.1:6640".to_string(),
+            ovsdb_timeout: 10,
+            ovn_bridge: "br-int".to_string(),
+            state_path: "/var/lib/neutron".to_string(),
+            metadata_workers: 2,
+            podman_socket: "/run/podman/podman.sock".to_string(),
+            haproxy_image: None,
+            proxy_timeout_secs: 60,
+        }
+    }
+}
+
 /// Complete runtime configuration for `neutron-rs`. Contains ZERO hardcoded URLs,
 /// IPs, credentials, or environment-specific paths.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -146,6 +187,22 @@ pub struct NeutronConfig {
     pub public_endpoint: Option<String>,
     pub database_url: String,
     pub database_ssl_ca: Option<String>,
+    pub transport_url: Option<String>,
+    pub control_exchange: String,
+    pub rpc_response_timeout: u64,
+    pub rabbit_quorum_queue: bool,
+    pub rabbit_stream_fanout: bool,
+    pub rabbit_qos_prefetch_count: u16,
+    pub rabbit_transient_quorum_queue: bool,
+    pub host: Option<String>,
+    pub rpc_workers: usize,
+    pub rpc_state_report_workers: usize,
+    pub agent_down_time: i64,
+    pub periodic_interval: u64,
+    pub hash_ring_touch_interval: u64,
+    pub hash_ring_cache_timeout: i64,
+    pub ovn_maintenance_interval: u64,
+    pub ovn_maintenance_reconcile: bool,
     pub keystone_auth_url: String,
     pub keystone_ssl_ca: Option<String>,
     pub token_cache_ttl_secs: u64,
@@ -185,6 +242,7 @@ pub struct NeutronConfig {
     pub cors_allowed_origins: Vec<String>,
     pub default_availability_zones: Vec<String>,
     pub quota_defaults: QuotaDefaults,
+    pub metadata_agent: MetadataAgentConfig,
 }
 
 impl Default for NeutronConfig {
@@ -194,6 +252,22 @@ impl Default for NeutronConfig {
             public_endpoint: None,
             database_url: String::new(),
             database_ssl_ca: None,
+            transport_url: None,
+            control_exchange: "neutron".to_string(),
+            rpc_response_timeout: 60,
+            rabbit_quorum_queue: false,
+            rabbit_stream_fanout: false,
+            rabbit_qos_prefetch_count: 50,
+            rabbit_transient_quorum_queue: false,
+            host: None,
+            rpc_workers: 1,
+            rpc_state_report_workers: 1,
+            agent_down_time: 75,
+            periodic_interval: 40,
+            hash_ring_touch_interval: 15,
+            hash_ring_cache_timeout: 90,
+            ovn_maintenance_interval: 300,
+            ovn_maintenance_reconcile: true,
             keystone_auth_url: String::new(),
             keystone_ssl_ca: None,
             token_cache_ttl_secs: 60,
@@ -242,11 +316,39 @@ impl Default for NeutronConfig {
             cors_allowed_origins: Vec::new(),
             default_availability_zones: vec!["nova".to_string()],
             quota_defaults: QuotaDefaults::default(),
+            metadata_agent: MetadataAgentConfig::default(),
         }
     }
 }
 
 impl NeutronConfig {
+    pub fn resolved_host(&self) -> String {
+        if let Ok(env_host) = std::env::var("NEUTRON_HOST") {
+            let t = env_host.trim();
+            if !t.is_empty() {
+                return t.to_string();
+            }
+        }
+        if let Some(ref h) = self.host {
+            let t = h.trim();
+            if !t.is_empty() {
+                return t.to_string();
+            }
+        }
+        for path in ["/proc/sys/kernel/hostname", "/etc/hostname"] {
+            if let Ok(contents) = std::fs::read_to_string(path) {
+                let t = contents.trim();
+                if !t.is_empty() {
+                    return t.to_string();
+                }
+            }
+        }
+        std::env::var("HOSTNAME")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "localhost".to_string())
+    }
     pub fn load_files<P: AsRef<Path>>(
         neutron_conf: P,
         ml2_conf: Option<P>,
@@ -423,8 +525,108 @@ impl NeutronConfig {
         if let Some(v) = doc.get_i32("quotas", "quota_rbac_policy") {
             cfg.quota_defaults.rbac_policy = v;
         }
-        if let Some(v) = doc.get_i32("quotas", "quota_trunk") {
-            cfg.quota_defaults.trunk = v;
+        if let Some(v) = doc.get("quotas", "quota_trunk") {
+            if let Ok(n) = v.parse::<i32>() {
+                cfg.quota_defaults.trunk = n;
+            }
+        }
+
+        // [DEFAULT] RPC & worker options
+        if let Some(v) = doc.get("DEFAULT", "transport_url") {
+            if !v.is_empty() {
+                cfg.transport_url = Some(v.to_string());
+            }
+        }
+        if let Some(v) = doc.get("DEFAULT", "control_exchange") {
+            if !v.is_empty() {
+                cfg.control_exchange = v.to_string();
+            }
+        }
+        if let Some(v) = doc.get_u64("DEFAULT", "rpc_response_timeout") {
+            cfg.rpc_response_timeout = v;
+        }
+        if let Some(v) = doc.get("DEFAULT", "host") {
+            if !v.is_empty() {
+                cfg.host = Some(v.to_string());
+            }
+        }
+        if let Some(v) = doc.get_u64("DEFAULT", "rpc_workers") {
+            cfg.rpc_workers = v as usize;
+        }
+        if let Some(v) = doc.get_u64("DEFAULT", "rpc_state_report_workers") {
+            cfg.rpc_state_report_workers = v as usize;
+        }
+        if let Some(v) = doc.get_i32("DEFAULT", "agent_down_time") {
+            cfg.agent_down_time = v as i64;
+        }
+        if let Some(v) = doc.get_u64("DEFAULT", "periodic_interval") {
+            cfg.periodic_interval = v;
+        }
+        if let Some(v) = doc.get("DEFAULT", "state_path") {
+            if !v.is_empty() {
+                cfg.metadata_agent.state_path = v.to_string();
+            }
+        }
+
+        // [oslo_messaging_rabbit]
+        if let Some(b) = doc.get_bool("oslo_messaging_rabbit", "rabbit_quorum_queue") {
+            cfg.rabbit_quorum_queue = b;
+        }
+        if let Some(b) = doc.get_bool("oslo_messaging_rabbit", "rabbit_stream_fanout") {
+            cfg.rabbit_stream_fanout = b;
+        }
+        if let Some(v) = doc.get_u64("oslo_messaging_rabbit", "rabbit_qos_prefetch_count") {
+            cfg.rabbit_qos_prefetch_count = v.min(u16::MAX as u64) as u16;
+        }
+        if let Some(b) = doc.get_bool("oslo_messaging_rabbit", "rabbit_transient_quorum_queue") {
+            cfg.rabbit_transient_quorum_queue = b;
+        }
+
+        // Metadata agent options
+        if let Some(v) = doc.get("DEFAULT", "nova_metadata_host") {
+            cfg.metadata_agent.nova_metadata_host = v.to_string();
+        }
+        if let Some(v) = doc.get_u64("DEFAULT", "nova_metadata_port") {
+            cfg.metadata_agent.nova_metadata_port = v.min(u16::MAX as u64) as u16;
+        }
+        if let Some(v) = doc.get("DEFAULT", "nova_metadata_protocol") {
+            if !v.is_empty() {
+                cfg.metadata_agent.nova_metadata_protocol = v.to_ascii_lowercase();
+            }
+        }
+        if let Some(b) = doc.get_bool("DEFAULT", "nova_metadata_insecure") {
+            cfg.metadata_agent.nova_metadata_insecure = b;
+        }
+        if let Some(v) = doc.get("DEFAULT", "metadata_proxy_shared_secret") {
+            if !v.is_empty() {
+                cfg.metadata_agent.metadata_proxy_shared_secret = Some(v.to_string());
+            }
+        }
+        if let Some(v) = doc.get("DEFAULT", "metadata_proxy_socket") {
+            if !v.is_empty() {
+                cfg.metadata_agent.metadata_proxy_socket = v.to_string();
+            }
+        }
+        if let Some(v) = doc.get("DEFAULT", "auth_ca_cert") {
+            if !v.is_empty() {
+                cfg.metadata_agent.auth_ca_cert = Some(v.to_string());
+            }
+        }
+        if let Some(v) = doc.get_u64("DEFAULT", "metadata_workers") {
+            cfg.metadata_agent.metadata_workers = v.max(1) as usize;
+        }
+        if let Some(v) = doc.get("ovs", "ovsdb_connection") {
+            if !v.is_empty() {
+                cfg.metadata_agent.ovsdb_connection = v.to_string();
+            }
+        }
+        if let Some(v) = doc.get_u64("ovs", "ovsdb_timeout") {
+            cfg.metadata_agent.ovsdb_timeout = v;
+        }
+        if let Some(v) = doc.get("ovs", "integration_bridge") {
+            if !v.is_empty() {
+                cfg.metadata_agent.ovn_bridge = v.to_string();
+            }
         }
 
         cfg
@@ -504,6 +706,75 @@ impl NeutronConfig {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
+        }
+        if let Ok(v) = std::env::var("NEUTRON_TRANSPORT_URL") {
+            if !v.trim().is_empty() {
+                self.transport_url = Some(v.trim().to_string());
+            }
+        }
+        if let Ok(v) = std::env::var("NEUTRON_HOST") {
+            if !v.trim().is_empty() {
+                self.host = Some(v.trim().to_string());
+            }
+        }
+        if let Ok(v) = std::env::var("NEUTRON_CONTROL_EXCHANGE") {
+            if !v.trim().is_empty() {
+                self.control_exchange = v.trim().to_string();
+            }
+        }
+        if let Ok(v) = std::env::var("NEUTRON_AGENT_DOWN_TIME") {
+            if let Ok(n) = v.trim().parse::<i64>() {
+                self.agent_down_time = n;
+            }
+        }
+        if let Ok(v) = std::env::var("NEUTRON_PERIODIC_INTERVAL") {
+            if let Ok(n) = v.trim().parse::<u64>() {
+                self.periodic_interval = n;
+            }
+        }
+        if let Ok(v) = std::env::var("NEUTRON_OVN_MAINTENANCE_INTERVAL") {
+            if let Ok(n) = v.trim().parse::<u64>() {
+                self.ovn_maintenance_interval = n;
+            }
+        }
+        if let Ok(v) = std::env::var("NEUTRON_OVN_MAINTENANCE_RECONCILE") {
+            self.ovn_maintenance_reconcile =
+                matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on");
+        }
+        if let Ok(v) = std::env::var("NEUTRON_METADATA_PROXY_SOCKET") {
+            if !v.trim().is_empty() {
+                self.metadata_agent.metadata_proxy_socket = v.trim().to_string();
+            }
+        }
+        if let Ok(v) = std::env::var("NEUTRON_METADATA_PROXY_SHARED_SECRET") {
+            if !v.trim().is_empty() {
+                self.metadata_agent.metadata_proxy_shared_secret = Some(v.trim().to_string());
+            }
+        }
+        if let Ok(v) = std::env::var("NEUTRON_NOVA_METADATA_HOST") {
+            if !v.trim().is_empty() {
+                self.metadata_agent.nova_metadata_host = v.trim().to_string();
+            }
+        }
+        if let Ok(v) = std::env::var("NEUTRON_NOVA_METADATA_PORT") {
+            if let Ok(n) = v.trim().parse::<u16>() {
+                self.metadata_agent.nova_metadata_port = n;
+            }
+        }
+        if let Ok(v) = std::env::var("NEUTRON_NOVA_METADATA_PROTOCOL") {
+            if !v.trim().is_empty() {
+                self.metadata_agent.nova_metadata_protocol = v.trim().to_ascii_lowercase();
+            }
+        }
+        if let Ok(v) = std::env::var("NEUTRON_HAPROXY_IMAGE") {
+            if !v.trim().is_empty() {
+                self.metadata_agent.haproxy_image = Some(v.trim().to_string());
+            }
+        }
+        if let Ok(v) = std::env::var("NEUTRON_PODMAN_SOCKET") {
+            if !v.trim().is_empty() {
+                self.metadata_agent.podman_socket = v.trim().to_string();
+            }
         }
     }
 }
