@@ -58,6 +58,18 @@ async fn build_ovn_port_spec(st: &SharedState, p: &PortRecord) -> OvnPortSpec {
         project_id: p.project_id.clone(),
         revision_number: p.revision_number,
         port_security_enabled: p.port_security_enabled,
+        allowed_address_pairs: p
+            .allowed_address_pairs
+            .iter()
+            .map(|a| {
+                let mac = if a.mac_address.trim().is_empty() {
+                    None
+                } else {
+                    Some(a.mac_address.clone())
+                };
+                (a.ip_address.clone(), mac)
+            })
+            .collect(),
         host_id: if p.binding_host_id.is_empty() {
             None
         } else {

@@ -40,6 +40,10 @@ fn build_port_external_ids_includes_all_neutron_fields() {
         project_id: "proj-abc".into(),
         revision_number: 7,
         port_security_enabled: true,
+        allowed_address_pairs: vec![
+            ("10.242.0.83".into(), None),
+            ("10.242.0.99".into(), Some("fa:16:3e:aa:bb:cc".into())),
+        ],
         host_id: Some("compute-1".into()),
         device_owner: "compute:nova".into(),
         device_id: "inst-1".into(),
@@ -312,4 +316,35 @@ async fn noop_backend_accepts_router_and_network_sync_methods() {
         )
         .await
         .unwrap();
+}
+
+#[test]
+fn build_port_security_includes_allowed_address_pairs() {
+    let spec = OvnPortSpec {
+        port_id: "vrrp-1".into(),
+        network_id: "net-1".into(),
+        mac_address: "fa:16:3e:5a:bf:e1".into(),
+        ip_addresses: vec!["10.242.0.4".into()],
+        subnet_ids: vec!["sub-1".into()],
+        cidrs: vec!["10.242.0.4/24".into()],
+        project_id: "proj-1".into(),
+        revision_number: 1,
+        port_security_enabled: true,
+        allowed_address_pairs: vec![
+            ("10.242.0.83".into(), None),
+            ("10.242.0.99".into(), Some("fa:16:3e:aa:bb:cc".into())),
+        ],
+        host_id: Some("kaisel".into()),
+        device_owner: "compute:nova".into(),
+        device_id: "amp-1".into(),
+        security_group_ids: vec![],
+        parent_port_id: None,
+        vlan_tag: None,
+        admin_state_up: true,
+    };
+    let ps = LiveOvnClient::build_port_security(&spec);
+    let ps_str = ps.to_string();
+    assert!(ps_str.contains("fa:16:3e:5a:bf:e1 10.242.0.4"));
+    assert!(ps_str.contains("fa:16:3e:5a:bf:e1 10.242.0.83"));
+    assert!(ps_str.contains("fa:16:3e:aa:bb:cc 10.242.0.99"));
 }

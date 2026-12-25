@@ -38,6 +38,7 @@ pub struct OvnPortSpec {
     pub project_id: String,
     pub revision_number: i64,
     pub port_security_enabled: bool,
+    pub allowed_address_pairs: Vec<(String, Option<String>)>,
     pub host_id: Option<String>,
     pub device_owner: String,
     pub device_id: String,
@@ -732,6 +733,40 @@ impl OvnBackend for LiveOvnClient {
         Ok(())
     }
 
+    /// Builds the OVN `port_security` set 1:1 with Python Neutron OVN driver:
+    /// includes the port's primary MAC+fixed IPs plus any `allowed_address_pairs`
+    /// (reusing the port MAC when a pair omits `mac_address`).
+    pub fn build_port_security(spec: &OvnPortSpec) -> Value {
+        if !spec.port_security_enabled {
+            return ovsdb_set(vec![]);
+        }
+        let addr_entry = if spec.ip_addresses.is_empty() {
+            spec.mac_address.clone()
+        } else {
+            format!("{} {}", spec.mac_address, spec.ip_addresses.join(" "))
+        };
+        let mut entries: Vec<Value> = vec![json!(addr_entry)];
+        let mut by_mac: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for (ip, mac_opt) in &spec.allowed_address_pairs {
+            let ip_trimmed = ip.trim();
+            if ip_trimmed.is_empty() {
+                continue;
+            }
+            let mac = mac_opt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&spec.mac_address)
+                .to_string();
+            by_mac.entry(mac).or_default().push(ip_trimmed.to_string());
+        }
+        for (mac, ips) in by_mac {
+            entries.push(json!(format!("{mac} {}", ips.join(" "))));
+        }
+        ovsdb_set(entries)
+    }
+
     async fn sync_port_create(&self, spec: &OvnPortSpec) -> Result<(), OvnError> {
         if !self.nb.is_configured() {
             return Ok(());
@@ -742,11 +777,7 @@ impl OvnBackend for LiveOvnClient {
         } else {
             format!("{} {}", spec.mac_address, spec.ip_addresses.join(" "))
         };
-        let port_sec = if spec.port_security_enabled {
-            ovsdb_set(vec![json!(addr_entry)])
-        } else {
-            ovsdb_set(vec![])
-        };
+        let port_sec = Self::build_port_security(spec);
         let mut options = Vec::new();
         if let Some(h) = spec.host_id.as_deref().filter(|s| !s.is_empty()) {
             options.push(("requested-chassis", h));
@@ -811,20 +842,34 @@ impl OvnBackend for LiveOvnClient {
         } else {
             format!("{} {}", spec.mac_address, spec.ip_addresses.join(" "))
         };
-        let port_sec = if spec.port_security_enabled {
-            ovsdb_set(vec![json!(addr_entry)])
-        } else {
-            ovsdb_set(vec![])
-        };
-        let mut options = Vec::new();
-        if let Some(h) = spec.host_id.as_deref().filter(|s| !s.is_empty()) {
-            options.push(("requested-chassis", h));
-        }
+        let port_sec = Self::build_port_security(spec);
+        let existing_lsp = self
+            .nb
+            .select(
+                OVN_NB_DB,
+                "Logical_Switch_Port",
+                vec![json!(["name", "==", spec.port_id])],
+                Some(vec!["_uuid", "type", "options"]),
+            )
+            .await
+            .unwrap_or_default();
+        let is_virtual = existing_lsp
+            .first()
+            .and_then(|r| r.get("type"))
+            .and_then(Value::as_str)
+            == Some("virtual");
+
         let mut row = serde_json::Map::new();
         row.insert("enabled".into(), json!(spec.admin_state_up));
         row.insert("addresses".into(), ovsdb_set(vec![json!(addr_entry)]));
         row.insert("port_security".into(), port_sec);
-        row.insert("options".into(), ovsdb_map(&options));
+        if !is_virtual {
+            let mut options = Vec::new();
+            if let Some(h) = spec.host_id.as_deref().filter(|s| !s.is_empty()) {
+                options.push(("requested-chassis", h));
+            }
+            row.insert("options".into(), ovsdb_map(&options));
+        }
         row.insert("external_ids".into(), Self::build_port_external_ids(spec));
         if !spec.device_owner.starts_with("network:") {
             let (dhcpv4_uuid, dhcpv6_uuid) = self.find_dhcp_options_uuids(&spec.subnet_ids).await;
@@ -843,17 +888,72 @@ impl OvnBackend for LiveOvnClient {
             "row": Value::Object(row)
         })];
 
+        // 1:1 with Python Neutron OVN driver: register this port as a virtual-parent
+        // on any `type="virtual"` Logical_Switch_Port matching its allowed_address_pairs.
+        if !spec.allowed_address_pairs.is_empty() {
+            let all_lsps = self
+                .nb
+                .select(
+                    OVN_NB_DB,
+                    "Logical_Switch_Port",
+                    vec![json!(["type", "==", "virtual"])],
+                    Some(vec!["name", "addresses", "options"]),
+                )
+                .await
+                .unwrap_or_default();
+            for (aap_ip, _) in &spec.allowed_address_pairs {
+                let vip = aap_ip.trim();
+                if vip.is_empty() {
+                    continue;
+                }
+                for vlsp in &all_lsps {
+                    let Some(vname) = vlsp.get("name").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let addrs_str = vlsp
+                        .get("addresses")
+                        .map(Value::to_string)
+                        .unwrap_or_default();
+                    let cur_vip = vlsp
+                        .get("options")
+                        .and_then(|o| ovsdb_map_get(o, "virtual-ip"));
+                    let matches = cur_vip == Some(vip) || addrs_str.contains(vip);
+                    if !matches {
+                        continue;
+                    }
+                    let mut parents: Vec<String> = vlsp
+                        .get("options")
+                        .and_then(|o| ovsdb_map_get(o, "virtual-parents"))
+                        .map(|s| {
+                            s.split(',')
+                                .map(str::trim)
+                                .filter(|p| !p.is_empty())
+                                .map(ToOwned::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if !parents.iter().any(|p| p == &spec.port_id) {
+                        parents.push(spec.port_id.clone());
+                    }
+                    let parents_joined = parents.join(",");
+                    ops.push(json!({
+                        "op": "update",
+                        "table": "Logical_Switch_Port",
+                        "where": [["name", "==", vname]],
+                        "row": {
+                            "enabled": true,
+                            "options": ovsdb_map(&[
+                                ("virtual-ip", vip),
+                                ("virtual-parents", parents_joined.as_str()),
+                            ])
+                        }
+                    }));
+                }
+            }
+        }
+
         // Sync Port_Group memberships for security groups
-        let lsp_rows = self
-            .nb
-            .select(
-                OVN_NB_DB,
-                "Logical_Switch_Port",
-                vec![json!(["name", "==", spec.port_id])],
-                Some(vec!["_uuid"]),
-            )
-            .await
-            .unwrap_or_default();
+        let lsp_rows = existing_lsp;
         if let Some(lsp_uuid) = lsp_rows.first().and_then(|r| r.get("_uuid")).cloned() {
             let desired_pgs: std::collections::HashSet<String> = spec
                 .security_group_ids
