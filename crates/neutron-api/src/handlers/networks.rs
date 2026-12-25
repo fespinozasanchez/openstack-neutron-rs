@@ -57,6 +57,30 @@ pub async fn get_network(
     ))
 }
 
+fn parse_and_validate_mtu(val: Option<&Value>, default_mtu: Option<i32>) -> Result<Option<i32>, ApiError> {
+    let Some(v) = val else {
+        return Ok(default_mtu);
+    };
+    if v.is_null() {
+        return Ok(default_mtu);
+    }
+    let parsed = if let Some(n) = v.as_i64() {
+        n
+    } else if let Some(s) = v.as_str() {
+        s.trim()
+            .parse::<i64>()
+            .map_err(|_| ApiError::bad_request(format!("Invalid input for mtu: '{s}' is not an integer")))?
+    } else {
+        return Err(ApiError::bad_request("Invalid input for mtu: must be an integer"));
+    };
+    if !(68..=65535).contains(&parsed) {
+        return Err(ApiError::bad_request(format!(
+            "Invalid input for mtu: {parsed} must be between 68 and 65535"
+        )));
+    }
+    Ok(Some(parsed as i32))
+}
+
 pub async fn create_network(
     State(st): State<SharedState>,
     headers: HeaderMap,
@@ -76,9 +100,7 @@ pub async fn create_network(
     let admin_up = req["admin_state_up"].as_bool().unwrap_or(true);
     let shared = req["shared"].as_bool().unwrap_or(false);
     let external = req["router:external"].as_bool().unwrap_or(false);
-    let mtu = req["mtu"]
-        .as_i64()
-        .map(|v| v as i32)
+    let mtu = parse_and_validate_mtu(req.get("mtu"), Some(st.cfg.global_physnet_mtu))?
         .unwrap_or(st.cfg.global_physnet_mtu);
     let port_sec = req["port_security_enabled"].as_bool().unwrap_or(true);
     let net_type = req["provider:network_type"]
@@ -148,6 +170,7 @@ pub async fn update_network(
     let qos_policy_id = req
         .get("qos_policy_id")
         .map(|v| if v.is_null() { None } else { v.as_str() });
+    let mtu = parse_and_validate_mtu(req.get("mtu"), None)?;
     let n = st
         .db()?
         .update_network(
@@ -157,7 +180,7 @@ pub async fn update_network(
             req["admin_state_up"].as_bool(),
             req["shared"].as_bool(),
             req["router:external"].as_bool(),
-            req["mtu"].as_i64().map(|v| v as i32),
+            mtu,
             req["port_security_enabled"].as_bool(),
             dns_domain,
             qos_policy_id,

@@ -92,26 +92,41 @@ impl NeutronStore {
     }
 
     pub async fn load_tags_map(&self) -> Result<HashMap<i64, Vec<String>>, DbError> {
-        let rows = sqlx::query("SELECT standard_attr_id, tag FROM tags ORDER BY tag")
-            .fetch_all(&self.pool)
-            .await?;
+        let rows = sqlx::query(
+            "SELECT standard_attr_id, CAST(tag AS CHAR) AS tag FROM tags ORDER BY tag",
+        )
+        .fetch_all(&self.pool)
+        .await?;
         let mut map: HashMap<i64, Vec<String>> = HashMap::new();
         for r in rows {
             let id: i64 = r.try_get("standard_attr_id")?;
-            let tag: String = r.try_get("tag")?;
+            let tag = r
+                .try_get::<String, _>("tag")
+                .or_else(|_| {
+                    r.try_get::<Vec<u8>, _>("tag")
+                        .map(|b| String::from_utf8_lossy(&b).into_owned())
+                })?;
             map.entry(id).or_default().push(tag);
         }
         Ok(map)
     }
 
     pub async fn list_tags(&self, std_id: i64) -> Result<Vec<String>, DbError> {
-        let rows = sqlx::query("SELECT tag FROM tags WHERE standard_attr_id = ? ORDER BY tag")
-            .bind(std_id)
-            .fetch_all(&self.pool)
-            .await?;
+        let rows = sqlx::query(
+            "SELECT CAST(tag AS CHAR) AS tag FROM tags WHERE standard_attr_id = ? ORDER BY tag",
+        )
+        .bind(std_id)
+        .fetch_all(&self.pool)
+        .await?;
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
-            out.push(r.try_get("tag")?);
+            let tag = r
+                .try_get::<String, _>("tag")
+                .or_else(|_| {
+                    r.try_get::<Vec<u8>, _>("tag")
+                        .map(|b| String::from_utf8_lossy(&b).into_owned())
+                })?;
+            out.push(tag);
         }
         Ok(out)
     }

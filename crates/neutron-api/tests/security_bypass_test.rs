@@ -563,3 +563,36 @@ async fn all_new_extension_routes_are_mounted_and_accept_expected_verbs() {
         );
     }
 }
+
+#[tokio::test]
+async fn create_network_rejects_invalid_mtu_values_with_400() {
+    let app = test_app();
+    for bad_body in [
+        r#"{"network":{"name":"bad","mtu":-1}}"#,
+        r#"{"network":{"name":"bad","mtu":0}}"#,
+        r#"{"network":{"name":"bad","mtu":67}}"#,
+        r#"{"network":{"name":"bad","mtu":65536}}"#,
+        r#"{"network":{"name":"bad","mtu":"not-a-number"}}"#,
+        r#"{"network":{"name":"bad","mtu":true}}"#,
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2.0/networks")
+                    .header("X-Auth-Token", "admin-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(bad_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for body {bad_body}, got {}",
+            resp.status()
+        );
+    }
+}
