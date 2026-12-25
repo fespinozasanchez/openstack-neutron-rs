@@ -201,3 +201,224 @@ async fn list_sb_chassis_selects_other_config_and_registers_metadata_id() {
         .unwrap();
     assert_eq!(id2.as_deref(), Some("existing-meta-id"));
 }
+
+#[test]
+fn ovsdb_tls_config_from_opts_and_client_metadata() {
+    assert!(OvsdbTlsConfig::from_opts(None, None, None).is_none());
+    assert!(OvsdbTlsConfig::from_opts(Some("".into()), Some("   ".into()), Some("\t".into())).is_none());
+
+    let ca_only = OvsdbTlsConfig::from_opts(None, None, Some("/tmp/ca.pem".into())).unwrap();
+    assert_eq!(ca_only.private_key, None);
+    assert_eq!(ca_only.certificate, None);
+    assert_eq!(ca_only.ca_cert.as_deref(), Some("/tmp/ca.pem"));
+
+    let key_only = OvsdbTlsConfig::from_opts(Some("/tmp/key.pem".into()), Some("  ".into()), None).unwrap();
+    assert_eq!(key_only.private_key.as_deref(), Some("/tmp/key.pem"));
+    assert_eq!(key_only.certificate, None);
+    assert_eq!(key_only.ca_cert, None);
+
+    let cert_only = OvsdbTlsConfig::from_opts(None, Some("/tmp/cert.pem".into()), None).unwrap();
+    assert_eq!(cert_only.private_key, None);
+    assert_eq!(cert_only.certificate.as_deref(), Some("/tmp/cert.pem"));
+
+    let full = OvsdbTlsConfig::from_opts(
+        Some("/tmp/k.pem".into()),
+        Some("/tmp/c.pem".into()),
+        Some("/tmp/ca.pem".into()),
+    )
+    .unwrap();
+
+    let tcp = OvsdbClient::new(vec!["tcp:127.0.0.1:6641".into()]);
+    assert!(tcp.is_configured());
+    assert!(!tcp.has_tls_endpoints());
+    assert!(tcp.tls_config().is_none());
+    let tcp_dbg = format!("{tcp:?}");
+    assert!(tcp_dbg.contains("OvsdbClient"));
+    assert!(tcp_dbg.contains("tls_configured: false"));
+
+    let ssl_cfg = OvsdbClient::with_tls(vec!["ssl:127.0.0.1:6642".into()], Some(full));
+    assert!(ssl_cfg.has_tls_endpoints());
+    assert_eq!(
+        ssl_cfg.tls_config().and_then(|t| t.ca_cert.as_deref()),
+        Some("/tmp/ca.pem")
+    );
+    let ssl_dbg = format!("{ssl_cfg:?}");
+    assert!(ssl_dbg.contains("Ssl"));
+
+    // Empty scheme values are dropped cleanly
+    let empty_ssl = OvsdbClient::new(vec!["ssl:".into(), "tcp:".into(), "   ".into()]);
+    assert!(!empty_ssl.is_configured());
+    assert!(!empty_ssl.has_tls_endpoints());
+}
+
+#[tokio::test]
+async fn ssl_endpoint_rejects_missing_empty_and_mismatched_certs_and_reports_display_addr() {
+    let dir = std::env::temp_dir().join(format!("neutron_ovsdb_tls_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let empty_ca = dir.join("empty_ca.pem");
+    std::fs::write(&empty_ca, "").unwrap();
+
+    // Missing CA path
+    let c_missing_ca = OvsdbClient::with_tls(
+        vec!["ssl:127.0.0.1:1".into()],
+        OvsdbTlsConfig::from_opts(None, None, Some(dir.join("missing_ca.pem").display().to_string())),
+    );
+    let err = c_missing_ca.select("OVN_Northbound", "NB_Global", vec![], None).await.unwrap_err();
+    assert!(err.to_string().contains("CA cert"), "got: {err}");
+
+    // Empty CA file
+    let c_empty_ca = OvsdbClient::with_tls(
+        vec!["ssl:127.0.0.1:1".into()],
+        OvsdbTlsConfig::from_opts(None, None, Some(empty_ca.display().to_string())),
+    );
+    let err = c_empty_ca.select("OVN_Northbound", "NB_Global", vec![], None).await.unwrap_err();
+    assert!(err.to_string().contains("no certificates"), "got: {err}");
+
+    // Explicit error when ssl: has no TLS config at all
+    let c_ssl_nocfg = OvsdbClient::new(vec!["ssl:127.0.0.1:6649".into()]);
+    let err = c_ssl_nocfg.select("OVN_Northbound", "NB_Global", vec![], None).await.unwrap_err();
+    assert!(
+        err.to_string().contains("without TLS certificates"),
+        "got: {err}"
+    );
+
+    // Display formatting in connect error message for tcp:
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let unused_addr = listener.local_addr().unwrap();
+    drop(listener);
+    let c_tcp_dead = OvsdbClient::new(vec![format!("tcp:{unused_addr}")]);
+    let err = c_tcp_dead.select("OVN_Northbound", "NB_Global", vec![], None).await.unwrap_err();
+    assert!(err.to_string().contains(&format!("tcp:{unused_addr}")), "got: {err}");
+
+    // Generate two independent ephemeral self-signed certs via openssl to test valid CA + mismatched pair + key-only
+    let ca_key = dir.join("ca.key");
+    let ca_cert = dir.join("ca.crt");
+    let other_key = dir.join("other.key");
+    let other_cert = dir.join("other.crt");
+    let gen_cert = |key: &std::path::Path, cert: &std::path::Path, cn: &str| {
+        let status = std::process::Command::new("openssl")
+            .args([
+                "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                "-keyout", &key.display().to_string(),
+                "-out", &cert.display().to_string(),
+                "-days", "1", "-subj", &format!("/CN={cn}"),
+            ])
+            .output();
+        status.map(|o| o.status.success()).unwrap_or(false)
+    };
+    if gen_cert(&ca_key, &ca_cert, "test-ca") && gen_cert(&other_key, &other_cert, "test-other") {
+        // Key without cert
+        let c_key_only = OvsdbClient::with_tls(
+            vec!["ssl:127.0.0.1:1".into()],
+            OvsdbTlsConfig::from_opts(Some(ca_key.display().to_string()), None, Some(ca_cert.display().to_string())),
+        );
+        let err = c_key_only.select("OVN_Northbound", "NB_Global", vec![], None).await.unwrap_err();
+        assert!(err.to_string().contains("both certificate and private_key"), "got: {err}");
+
+        // Mismatched cert/key pair
+        let c_mismatch = OvsdbClient::with_tls(
+            vec!["ssl:127.0.0.1:1".into()],
+            OvsdbTlsConfig::from_opts(
+                Some(other_key.display().to_string()),
+                Some(ca_cert.display().to_string()),
+                Some(ca_cert.display().to_string()),
+            ),
+        );
+        let err = c_mismatch.select("OVN_Northbound", "NB_Global", vec![], None).await.unwrap_err();
+        assert!(err.to_string().contains("Invalid OVSDB mTLS cert/key pair"), "got: {err}");
+
+        // Valid matching cert/key pair initializes TLS connector cleanly and includes ssl:<addr> in connect errors
+        let c_ok = OvsdbClient::with_tls(
+            vec![format!("ssl:{unused_addr}")],
+            OvsdbTlsConfig::from_opts(
+                Some(ca_key.display().to_string()),
+                Some(ca_cert.display().to_string()),
+                Some(ca_cert.display().to_string()),
+            ),
+        );
+        assert!(format!("{c_ok:?}").contains("tls_configured: true"));
+        let err = c_ok.select("OVN_Northbound", "NB_Global", vec![], None).await.unwrap_err();
+        assert!(err.to_string().contains(&format!("ssl:{unused_addr}")), "got: {err}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sg_rule_acl_match_and_chassis_liveness_edge_cases() {
+    // Empty/null optional fields produce clean base match
+    let minimal = OvnSgRuleSpec {
+        rule_id: "r-min".into(),
+        sg_id: "sg-1".into(),
+        direction: "ingress".into(),
+        ethertype: "IPv4".into(),
+        protocol: Some("".into()),
+        port_range_min: None,
+        port_range_max: None,
+        remote_ip_prefix: Some("".into()),
+        remote_group_id: Some("".into()),
+        remote_address_group_id: Some("".into()),
+    };
+    assert_eq!(LiveOvnClient::build_sg_rule_acl_match(&minimal), "outport == @pg_sg_1 && ip4");
+
+    // remote_ip_prefix + ICMP (no dst port clause)
+    let icmp_v4 = OvnSgRuleSpec {
+        protocol: Some("icmp".into()),
+        port_range_min: Some(8),
+        port_range_max: Some(0),
+        remote_ip_prefix: Some("10.0.0.0/8".into()),
+        ..minimal.clone()
+    };
+    assert_eq!(
+        LiveOvnClient::build_sg_rule_acl_match(&icmp_v4),
+        "outport == @pg_sg_1 && ip4 && ip4.src == 10.0.0.0/8 && icmp"
+    );
+
+    // Combined remote_ip_prefix + remote_group_id + remote_address_group_id on IPv6 egress
+    let combo_v6 = OvnSgRuleSpec {
+        direction: "egress".into(),
+        ethertype: "ipv6".into(),
+        protocol: Some("sctp".into()),
+        port_range_min: Some(5000),
+        port_range_max: Some(5010),
+        remote_ip_prefix: Some("2001:db8::/32".into()),
+        remote_group_id: Some("rg-1".into()),
+        remote_address_group_id: Some("ag-1".into()),
+        ..minimal.clone()
+    };
+    assert_eq!(
+        LiveOvnClient::build_sg_rule_acl_match(&combo_v6),
+        "inport == @pg_sg_1 && ip6 && ip6.dst == 2001:db8::/32 && ip6.dst == $pg_rg_1_ip6 && ip6.dst == $ag_ag_1_ip6 && sctp && 5000 <= sctp.dst <= 5010"
+    );
+
+    // Protocol with only port_range_min (no max) omits port predicate
+    let half_range = OvnSgRuleSpec {
+        protocol: Some("tcp".into()),
+        port_range_min: Some(80),
+        port_range_max: None,
+        remote_ip_prefix: None,
+        remote_group_id: None,
+        remote_address_group_id: None,
+        ..minimal
+    };
+    assert_eq!(LiveOvnClient::build_sg_rule_acl_match(&half_range), "outport == @pg_sg_1 && ip4 && tcp");
+
+    // Chassis liveness exact boundaries & delta math (kills `-` -> `/` and `<` -> `<=`)
+    let now_ms = 1_700_000_000_000i64;
+    // Exact boundary: age == agent_down_time * 1000 -> dead
+    assert!(!LiveOvnClient::is_chassis_alive(None, None, Some(now_ms - 75_000), now_ms, 75));
+    // 1 ms before boundary -> alive
+    assert!(LiveOvnClient::is_chassis_alive(None, None, Some(now_ms - 74_999), now_ms, 75));
+    // Zero delta (caught up) & negative delta (chassis ahead) with stale timestamp -> alive
+    assert!(LiveOvnClient::is_chassis_alive(Some(10), Some(10), Some(now_ms - 500_000), now_ms, 75));
+    assert!(LiveOvnClient::is_chassis_alive(Some(10), Some(12), Some(now_ms - 500_000), now_ms, 75));
+    // Delta = 3 where integer division 10 / 7 == 1 would falsely pass -> dead
+    assert!(!LiveOvnClient::is_chassis_alive(Some(10), Some(7), Some(now_ms - 500_000), now_ms, 75));
+    // Future timestamp (negative age) -> alive
+    assert!(LiveOvnClient::is_chassis_alive(None, None, Some(now_ms + 5_000), now_ms, 75));
+    // Missing one nb_cfg falls back to timestamp
+    assert!(!LiveOvnClient::is_chassis_alive(Some(10), None, Some(now_ms - 80_000), now_ms, 75));
+    assert!(LiveOvnClient::is_chassis_alive(None, Some(10), Some(now_ms - 10_000), now_ms, 75));
+}
