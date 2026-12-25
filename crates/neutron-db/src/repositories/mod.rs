@@ -6,3 +6,4 @@ pub mod routers;
 pub mod security_groups;
 pub mod subnets;
 pub mod vpnaas_advanced;
+pub mod workers;
