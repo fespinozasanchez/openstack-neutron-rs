@@ -93,6 +93,11 @@ fn build_port_external_ids_includes_all_neutron_fields() {
 fn match_dhcp_options_uuids_separates_v4_and_v6() {
     let rows = vec![
         json!({
+            "_uuid": ["uuid", "99999999-9999-9999-9999-999999999999"],
+            "cidr": "10.99.0.0/24",
+            "external_ids": ovsdb_map(&[("subnet_id", "sub-other-v4")])
+        }),
+        json!({
             "_uuid": ["uuid", "11111111-1111-1111-1111-111111111111"],
             "cidr": "2001:db8::/64",
             "external_ids": ovsdb_map(&[("subnet_id", "sub-v6")])
@@ -116,6 +121,14 @@ fn match_dhcp_options_uuids_separates_v4_and_v6() {
         v6,
         Some(json!(["uuid", "11111111-1111-1111-1111-111111111111"]))
     );
+
+    let (only_v4, no_v6) =
+        LiveOvnClient::match_dhcp_options_uuids(&rows, &["sub-v4".to_string()]);
+    assert_eq!(
+        only_v4,
+        Some(json!(["uuid", "22222222-2222-2222-2222-222222222222"]))
+    );
+    assert_eq!(no_v6, None);
 }
 
 #[tokio::test]

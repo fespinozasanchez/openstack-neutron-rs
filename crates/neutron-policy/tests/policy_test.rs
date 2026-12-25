@@ -92,3 +92,41 @@ fn enforces_owner_mismatch_and_service_role_bypass() {
             .is_err()
     );
 }
+
+#[test]
+fn rejects_unprivileged_context_for_reader_and_member_helpers() {
+    let enforcer = PolicyEnforcer::default();
+    let none = PolicyContext {
+        user_id: "u-none".into(),
+        project_id: Some("p-1".into()),
+        roles: vec!["guest".into()],
+        ..Default::default()
+    };
+    let manager = PolicyContext {
+        user_id: "u-mgr".into(),
+        project_id: Some("p-1".into()),
+        roles: vec!["MANAGER".into()],
+        ..Default::default()
+    };
+    let reader = PolicyContext {
+        user_id: "u-read".into(),
+        project_id: Some("p-1".into()),
+        roles: vec!["reader".into()],
+        ..Default::default()
+    };
+
+    assert!(!none.is_admin());
+    assert!(!none.is_service());
+    assert!(!none.is_member());
+    assert!(!none.is_reader());
+    assert!(
+        enforcer
+            .enforce("get_network", &none, &PolicyTarget::default().with("project_id", "p-1"))
+            .is_err()
+    );
+
+    assert!(manager.is_member());
+    assert!(manager.is_reader());
+    assert!(!reader.is_member());
+    assert!(reader.is_reader());
+}
