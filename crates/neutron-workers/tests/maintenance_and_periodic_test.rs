@@ -88,6 +88,20 @@ fn sample_snapshot() -> MaintenanceSnapshot {
             ("seg-2".into(), "net-ok".into(), Some("physnet2".into())),
         ],
         db_segment_host_mappings: vec![("seg-1".into(), "node-a".into())],
+        db_qos_ports: vec![
+            ("p-qos-ok".into(), "net-ok".into()),
+            ("p-qos-lsp-ok".into(), "net-ok".into()),
+            ("p-qos-missing".into(), "net-ok".into()),
+        ],
+        db_subports: vec![
+            ("sub-ok".into(), "p-up-ok".into(), 100),
+            ("sub-bad-tag".into(), "p-up-ok".into(), 200),
+            ("sub-missing".into(), "p-up-ok".into(), 300),
+        ],
+        db_port_forwardings: vec![
+            ("pf-ok".into(), "fip-1".into(), "tcp".into(), 8080, 8080),
+            ("pf-missing".into(), "fip-2".into(), "udp".into(), 9000, 9002),
+        ],
         ovn_nb_switches: vec![json!({ "name": "neutron-net-ok" })],
         ovn_nb_ports: vec![
             json!({ "name": "p-up-ok", "up": true }),
@@ -96,8 +110,18 @@ fn sample_snapshot() -> MaintenanceSnapshot {
             json!({ "name": "p-down-ok", "up": false }),
             json!({ "name": "p-error-ignored", "up": true }),
             json!({ "name": "p-localport-ignored", "type": "localport", "up": false }),
+            json!({
+                "name": "p-qos-lsp-ok",
+                "options": ["map", [["qos_max_rate", "1000000"]]]
+            }),
+            json!({ "name": "sub-ok", "parent_name": "p-up-ok", "tag_request": 100 }),
+            json!({ "name": "sub-bad-tag", "parent_name": "p-up-ok", "tag_request": 999 }),
         ],
         ovn_nb_routers: vec![json!({ "name": "neutron-r-ok" })],
+        ovn_nb_qos_rows: vec![json!({
+            "external_ids": ["map", [["neutron:port_id", "p-qos-ok"]]]
+        })],
+        ovn_nb_load_balancers: vec![json!({ "name": "pf-floatingip-fip-1-tcp" })],
         ovn_sb_chassis: vec![
             json!({
                 "hostname": "node-a",
@@ -128,6 +152,15 @@ fn compute_maintenance_diff_detects_exact_drift() {
         diff.chassis_missing_segment_mappings,
         vec![("seg-1".into(), "node-b".into())]
     );
+    assert_eq!(diff.missing_qos_ports, vec!["p-qos-missing"]);
+    assert_eq!(
+        diff.missing_trunk_subports,
+        vec![
+            ("sub-bad-tag".into(), "p-up-ok".into(), 200),
+            ("sub-missing".into(), "p-up-ok".into(), 300),
+        ]
+    );
+    assert_eq!(diff.missing_port_forwardings, vec!["pf-missing"]);
 }
 
 #[tokio::test]

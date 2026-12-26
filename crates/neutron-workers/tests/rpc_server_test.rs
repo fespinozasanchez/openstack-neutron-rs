@@ -3,7 +3,10 @@ use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
 use neutron_rpc::{DecodedOsloEnvelope, RpcDispatcher};
-use neutron_workers::{Ml2RpcDispatcher, NeutronRpcBackend, build_neutron_rpc_bindings};
+use neutron_workers::{
+    Ml2RpcDispatcher, NeutronRpcBackend, build_neutron_rpc_bindings, build_service_plugin_list,
+    filter_and_sort_subnets, filter_router_ids, is_valid_dhcp_device_id, parse_fip_statuses,
+};
 use serde_json::{Value, json};
 
 #[derive(Default)]
@@ -76,6 +79,87 @@ impl NeutronRpcBackend for FakeRpcBackend {
     async fn delete_agent(&self, agent_id: &str) -> Result<bool, String> {
         Ok(agent_id == "ag-1")
     }
+
+    async fn get_active_networks(&self, host: Option<&str>) -> Result<Vec<Value>, String> {
+        if host == Some("empty-host") {
+            return Ok(vec![]);
+        }
+        Ok(vec![json!({ "id": "net-1" }), json!({ "id": "net-2" })])
+    }
+
+    async fn get_network_info(
+        &self,
+        network_id: &str,
+        enable_dhcp: Option<bool>,
+    ) -> Result<Option<Value>, String> {
+        if network_id == "missing" {
+            return Ok(None);
+        }
+        Ok(Some(json!({
+            "id": network_id,
+            "enable_dhcp_filter": enable_dhcp,
+            "subnets": [],
+            "ports": []
+        })))
+    }
+
+    async fn create_dhcp_port(
+        &self,
+        host: &str,
+        port_req: &Value,
+    ) -> Result<Option<Value>, String> {
+        Ok(Some(json!({
+            "id": "dhcp-p1",
+            "binding:host_id": host,
+            "device_owner": "network:dhcp",
+            "network_id": port_req["port"]["network_id"]
+        })))
+    }
+
+    async fn update_dhcp_port(
+        &self,
+        host: &str,
+        port_id: &str,
+        _port_req: &Value,
+    ) -> Result<Option<Value>, String> {
+        Ok(Some(json!({ "id": port_id, "binding:host_id": host })))
+    }
+
+    async fn release_dhcp_port(&self, _network_id: &str, _device_id: &str) -> Result<u64, String> {
+        Ok(1)
+    }
+
+    async fn get_router_ids(&self, _host: Option<&str>) -> Result<Vec<String>, String> {
+        Ok(vec!["r-1".into(), "r-2".into()])
+    }
+
+    async fn sync_routers(&self, router_ids: Option<&[String]>) -> Result<Vec<Value>, String> {
+        let ids = router_ids.unwrap_or(&[]);
+        if ids.is_empty() {
+            Ok(vec![json!({ "id": "r-1" }), json!({ "id": "r-2" })])
+        } else {
+            Ok(ids.iter().map(|id| json!({ "id": id })).collect())
+        }
+    }
+
+    async fn update_floatingip_statuses(
+        &self,
+        _router_id: &str,
+        statuses: &[(String, String)],
+    ) -> Result<usize, String> {
+        Ok(statuses.len())
+    }
+
+    async fn get_service_plugin_list(&self) -> Result<Vec<String>, String> {
+        Ok(build_service_plugin_list(true, true, true, true, true)
+            .into_iter()
+            .map(String::from)
+            .collect())
+    }
+
+    async fn get_external_network_id(&self) -> Result<Option<String>, String> {
+        Ok(Some("ext-net-1".into()))
+    }
 }
 
 fn env(method: &str, args: Value) -> DecodedOsloEnvelope {
@@ -94,9 +178,9 @@ fn env(method: &str, args: Value) -> DecodedOsloEnvelope {
 }
 
 #[test]
-fn builds_all_six_neutron_rpc_bindings() {
+fn builds_all_twelve_neutron_rpc_bindings() {
     let bindings = build_neutron_rpc_bindings("neutron", "ctrl-1");
-    assert_eq!(bindings.len(), 6);
+    assert_eq!(bindings.len(), 12);
     let names: Vec<&str> = bindings.iter().map(|b| b.queue_name.as_str()).collect();
     assert_eq!(
         names,
@@ -107,11 +191,60 @@ fn builds_all_six_neutron_rpc_bindings() {
             "q-reports-plugin",
             "q-reports-plugin.ctrl-1",
             "q-reports-plugin_fanout",
+            "q-dhcp-plugin",
+            "q-dhcp-plugin.ctrl-1",
+            "q-dhcp-plugin_fanout",
+            "q-l3-plugin",
+            "q-l3-plugin.ctrl-1",
+            "q-l3-plugin_fanout",
         ]
     );
     assert!(!bindings[0].is_fanout);
     assert!(bindings[2].is_fanout);
     assert!(bindings[5].is_fanout);
+    assert!(bindings[8].is_fanout);
+    assert!(bindings[11].is_fanout);
+}
+
+#[test]
+fn rpc_helpers_filter_validate_and_classify() {
+    let subnets = vec![
+        json!({ "id": "s-2", "enable_dhcp": true }),
+        json!({ "id": "s-1", "enable_dhcp": true }),
+        json!({ "id": "s-0", "enable_dhcp": false }),
+    ];
+    let dhcp_only = filter_and_sort_subnets(subnets.clone(), Some(true));
+    assert_eq!(dhcp_only.len(), 2);
+    assert_eq!(dhcp_only[0]["id"], "s-1");
+    assert_eq!(dhcp_only[1]["id"], "s-2");
+    assert_eq!(filter_and_sort_subnets(subnets.clone(), Some(false)).len(), 1);
+    assert_eq!(filter_and_sort_subnets(subnets, None).len(), 3);
+
+    assert!(is_valid_dhcp_device_id("reserved_dhcp_port", "n1", "h1"));
+    assert!(is_valid_dhcp_device_id("dhcp1234-n1", "n1", "h1"));
+    assert!(is_valid_dhcp_device_id("dhcpn1", "n1", "h1"));
+    assert!(!is_valid_dhcp_device_id("dhcp-eviln1", "n1", "h1"));
+    assert!(!is_valid_dhcp_device_id("", "n1", "h1"));
+    assert!(!is_valid_dhcp_device_id("dhcp-n1", "n1", ""));
+    assert!(!is_valid_dhcp_device_id("other-n1", "n1", "h1"));
+
+    let parsed = parse_fip_statuses(&json!({ "f-2": "active", "f-1": "DOWN" })).unwrap();
+    assert_eq!(parsed, vec![("f-1".into(), "DOWN".into()), ("f-2".into(), "ACTIVE".into())]);
+    assert!(parse_fip_statuses(&json!({ "f-1": "BOGUS" })).is_err());
+    assert!(parse_fip_statuses(&json!({ "": "ACTIVE" })).is_err());
+    assert!(parse_fip_statuses(&json!({ "f-1": 123 })).is_err());
+    assert!(parse_fip_statuses(&json!([])).is_err());
+
+    let all = vec!["r-1".into(), "r-2".into(), "r-3".into()];
+    assert_eq!(filter_router_ids(&all, None), all);
+    assert_eq!(
+        filter_router_ids(&all, Some(&["r-3".into(), "r-1".into()])),
+        vec!["r-1".to_string(), "r-3".to_string()]
+    );
+    assert_eq!(
+        build_service_plugin_list(true, false, true, false, true),
+        vec!["router", "trunk", "vpnaas"]
+    );
 }
 
 #[tokio::test]
@@ -278,10 +411,101 @@ async fn dispatches_all_ml2_reports_and_vpnaas_methods() {
         "gw-1"
     );
 
-    // Unknown method + missing args increment errors_total
+    // q-dhcp-plugin callbacks
+    assert_eq!(
+        disp.dispatch("q-dhcp-plugin", &env("get_active_networks", json!({ "host": "h1" })))
+            .await
+            .unwrap(),
+        json!(["net-1", "net-2"])
+    );
+    assert_eq!(
+        disp.dispatch("q-dhcp-plugin", &env("get_active_networks_info", json!({ "host": "h1", "enable_dhcp_filter": false })))
+            .await
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        disp.dispatch("q-dhcp-plugin", &env("get_network_info", json!({ "network_id": "net-1", "enable_dhcp": null })))
+            .await
+            .unwrap()["enable_dhcp_filter"],
+        Value::Null
+    );
+    assert_eq!(
+        disp.dispatch(
+            "q-dhcp-plugin",
+            &env("create_dhcp_port", json!({ "host": "h1", "port": { "port": { "network_id": "net-1" } } }))
+        )
+        .await
+        .unwrap()["device_owner"],
+        "network:dhcp"
+    );
+    assert_eq!(
+        disp.dispatch(
+            "q-dhcp-plugin",
+            &env("update_dhcp_port", json!({ "host": "h1", "port_id": "dhcp-p1", "port": {} }))
+        )
+        .await
+        .unwrap()["id"],
+        "dhcp-p1"
+    );
+    assert!(
+        disp.dispatch(
+            "q-dhcp-plugin",
+            &env("release_dhcp_port", json!({ "network_id": "net-1", "device_id": "dhcp-net-1" }))
+        )
+        .await
+        .is_ok()
+    );
+
+    // q-l3-plugin callbacks
+    assert_eq!(
+        disp.dispatch("q-l3-plugin", &env("get_router_ids", json!({ "host": "h1" })))
+            .await
+            .unwrap(),
+        json!(["r-1", "r-2"])
+    );
+    assert_eq!(
+        disp.dispatch("q-l3-plugin", &env("sync_routers", json!({ "router_ids": ["r-2"] })))
+            .await
+            .unwrap(),
+        json!([{ "id": "r-2" }])
+    );
+    assert!(
+        disp.dispatch(
+            "q-l3-plugin",
+            &env("update_floatingip_statuses", json!({ "router_id": "r-1", "fip_statuses": { "f-1": "ACTIVE" } }))
+        )
+        .await
+        .is_ok()
+    );
+    assert!(
+        disp.dispatch(
+            "q-l3-plugin",
+            &env("update_floatingip_statuses", json!({ "router_id": "r-1", "fip_statuses": { "f-1": "INVALID" } }))
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        disp.dispatch("q-l3-plugin", &env("get_service_plugin_list", json!({})))
+            .await
+            .unwrap(),
+        json!(["router", "qos", "trunk", "port_forwarding", "vpnaas"])
+    );
+    assert_eq!(
+        disp.dispatch("q-l3-plugin", &env("get_external_network_id", json!({})))
+            .await
+            .unwrap(),
+        json!("ext-net-1")
+    );
+
+    // Unknown method + missing/invalid args increment errors_total
     assert!(disp.dispatch("q-plugin", &env("nope", json!({}))).await.is_err());
     assert!(disp.dispatch("q-plugin", &env("report_state", json!({}))).await.is_err());
     assert!(disp.dispatch("q-plugin", &env("get_device_details", json!({}))).await.is_err());
-    assert_eq!(disp.errors_total.load(Ordering::Relaxed), 3);
-    assert!(disp.calls_total.load(Ordering::Relaxed) >= 20);
+    assert_eq!(disp.errors_total.load(Ordering::Relaxed), 4);
+    assert!(disp.calls_total.load(Ordering::Relaxed) >= 30);
 }
