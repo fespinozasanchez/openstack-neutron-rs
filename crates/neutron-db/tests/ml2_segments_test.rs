@@ -5,11 +5,22 @@ use neutron_db::{
 #[test]
 fn parses_valid_and_rejects_invalid_ml2_ranges() {
     assert_eq!(
-        parse_id_ranges(&["".into(), "   ".into(), " 1 : 1 ".into(), "100:200".into(), "500:500".into()]).unwrap(),
-        vec![(1, 1), (100, 200), (500, 500)]
+        parse_id_ranges(&[
+            "".into(),
+            "   ".into(),
+            " 1 : 1 ".into(),
+            "100".into(),
+            " 42 ".into(),
+            "100:200".into(),
+            "500:500".into(),
+        ])
+        .unwrap(),
+        vec![(1, 1), (100, 100), (42, 42), (100, 200), (500, 500)]
     );
     assert!(matches!(parse_id_ranges(&["bad".into()]), Err(DbError::BadRequest(_))));
-    assert!(matches!(parse_id_ranges(&["100".into()]), Err(DbError::BadRequest(_))));
+    assert!(matches!(parse_id_ranges(&["0".into()]), Err(DbError::BadRequest(_))));
+    assert!(matches!(parse_id_ranges(&["-5".into()]), Err(DbError::BadRequest(_))));
+    assert!(matches!(parse_id_ranges(&["1:2:3".into()]), Err(DbError::BadRequest(_))));
     assert!(matches!(parse_id_ranges(&["abc:10".into()]), Err(DbError::BadRequest(_))));
     assert!(matches!(parse_id_ranges(&["10:xyz".into()]), Err(DbError::BadRequest(_))));
     assert!(matches!(parse_id_ranges(&["200:100".into()]), Err(DbError::BadRequest(_))));

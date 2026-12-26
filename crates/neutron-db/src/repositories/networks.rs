@@ -32,7 +32,7 @@ impl Default for Ml2AllocationConfig<'static> {
     }
 }
 
-/// Parses numeric ML2 ranges like `"100:200"` into `(min, max)` inclusive bounds.
+/// Parses numeric ML2 ranges like `"100:200"` or single IDs like `"100"` into `(min, max)` inclusive bounds.
 pub fn parse_id_ranges(raw: &[String]) -> Result<Vec<(i32, i32)>, DbError> {
     let mut out = Vec::new();
     for entry in raw {
@@ -40,17 +40,25 @@ pub fn parse_id_ranges(raw: &[String]) -> Result<Vec<(i32, i32)>, DbError> {
         if trimmed.is_empty() {
             continue;
         }
-        let Some((min_s, max_s)) = trimmed.split_once(':') else {
-            return Err(DbError::BadRequest(format!(
-                "Invalid ML2 segment range '{trimmed}': expected min:max"
-            )));
+        let (min, max) = match trimmed.split_once(':') {
+            Some((min_s, max_s)) => {
+                let min = min_s.trim().parse::<i32>().map_err(|_| {
+                    DbError::BadRequest(format!("Invalid ML2 range minimum in '{trimmed}'"))
+                })?;
+                let max = max_s.trim().parse::<i32>().map_err(|_| {
+                    DbError::BadRequest(format!("Invalid ML2 range maximum in '{trimmed}'"))
+                })?;
+                (min, max)
+            }
+            None => {
+                let id = trimmed.parse::<i32>().map_err(|_| {
+                    DbError::BadRequest(format!(
+                        "Invalid ML2 segment range '{trimmed}': expected id or min:max"
+                    ))
+                })?;
+                (id, id)
+            }
         };
-        let min = min_s.trim().parse::<i32>().map_err(|_| {
-            DbError::BadRequest(format!("Invalid ML2 range minimum in '{trimmed}'"))
-        })?;
-        let max = max_s.trim().parse::<i32>().map_err(|_| {
-            DbError::BadRequest(format!("Invalid ML2 range maximum in '{trimmed}'"))
-        })?;
         if min > max || min < 1 {
             return Err(DbError::BadRequest(format!(
                 "Invalid ML2 segment range '{trimmed}': min must be >= 1 and <= max"
