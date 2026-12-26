@@ -5,8 +5,9 @@ use async_trait::async_trait;
 use neutron_metadata_agent::{
     DatapathError, DatapathExecutor, DesiredNetwork, PodmanError, SidecarManager, SidecarStatus,
     build_haproxy_container_spec, build_ovs_attach_ops, compute_desired_networks,
-    compute_reconcile_plan, parse_network_id_from_container_name, parse_podman_http_response,
-    reconcile_once, render_haproxy_config_with_mode, sidecar_container_name, veth_pair_names,
+    compute_reconcile_plan, compute_stopped_stale_sidecars, parse_network_id_from_container_name,
+    parse_podman_http_response, reconcile_once, render_haproxy_config_with_mode,
+    sidecar_container_name, veth_pair_names,
 };
 use serde_json::json;
 
@@ -246,4 +247,99 @@ async fn reconcile_once_provisions_new_keeps_existing_and_tears_down_stale() {
     let daemon_cfg = render_haproxy_config_with_mode("net-new", "/sock", "/pids", 2, true).unwrap();
     assert!(daemon_cfg.contains("daemon\n"));
     assert!(daemon_cfg.contains("/dev/log"));
+    assert_eq!(rep.reaped_stopped, 0);
+}
+
+#[test]
+fn compute_stopped_stale_sidecars_excludes_desired_and_running_networks() {
+    let desired = vec![
+        DesiredNetwork {
+            network_id: "net-active-running".into(),
+            localport_name: "lp-1".into(),
+            mac: "fa:16:3e:00:00:01".into(),
+            cidrs: vec![],
+        },
+        DesiredNetwork {
+            network_id: "net-active-stopped".into(),
+            localport_name: "lp-2".into(),
+            mac: "fa:16:3e:00:00:02".into(),
+            cidrs: vec![],
+        },
+    ];
+    let existing = vec![
+        SidecarStatus { network_id: "net-active-running".into(), running: true },
+        SidecarStatus { network_id: "net-active-stopped".into(), running: false },
+        SidecarStatus { network_id: "net-removed-running".into(), running: true },
+        SidecarStatus { network_id: "net-removed-stopped".into(), running: false },
+        SidecarStatus { network_id: "net-removed-stopped".into(), running: false },
+        SidecarStatus { network_id: "net-removed-running".into(), running: false },
+    ];
+    assert_eq!(
+        compute_stopped_stale_sidecars(&desired, &existing),
+        vec!["net-removed-stopped"]
+    );
+}
+
+#[tokio::test]
+async fn reconcile_once_reaps_stopped_stale_sidecars_without_touching_active_networks() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_dir = dir.path().join("ovn-metadata-proxy");
+    let pid_dir = dir.path().join("pids");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::write(cfg_dir.join("net-dead-stopped.conf"), "stale").unwrap();
+
+    let desired = vec![
+        DesiredNetwork {
+            network_id: "net-keep".into(),
+            localport_name: "lp-keep".into(),
+            mac: "fa:16:3e:00:00:01".into(),
+            cidrs: vec!["10.0.0.2/24".into()],
+        },
+        DesiredNetwork {
+            network_id: "net-restart".into(),
+            localport_name: "lp-restart".into(),
+            mac: "fa:16:3e:00:00:02".into(),
+            cidrs: vec!["10.0.1.2/24".into()],
+        },
+    ];
+
+    let exec = FakeExecutor::default();
+    let sidecars = FakeSidecars {
+        initial: vec![
+            SidecarStatus { network_id: "net-keep".into(), running: true },
+            SidecarStatus { network_id: "net-restart".into(), running: false },
+            SidecarStatus { network_id: "net-dead-running".into(), running: true },
+            SidecarStatus { network_id: "net-dead-stopped".into(), running: false },
+            SidecarStatus { network_id: "../bad".into(), running: false },
+        ],
+        started: Mutex::new(Vec::new()),
+        removed: Mutex::new(Vec::new()),
+    };
+
+    let rep = reconcile_once(
+        &desired,
+        &cfg_dir,
+        &pid_dir,
+        "/var/lib/neutron/kolla/metadata_proxy",
+        2,
+        &exec,
+        &sidecars,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(rep.provisioned, 1);
+    assert_eq!(rep.torn_down, 2);
+    assert_eq!(rep.reaped_stopped, 1);
+    assert_eq!(*exec.provisioned.lock().unwrap(), vec!["net-restart"]);
+    assert_eq!(
+        *sidecars.removed.lock().unwrap(),
+        vec!["net-dead-running", "net-dead-stopped"]
+    );
+    assert_eq!(
+        *exec.torn_down.lock().unwrap(),
+        vec!["net-dead-running", "net-dead-stopped"]
+    );
+    assert!(!cfg_dir.join("net-dead-stopped.conf").exists());
+    assert!(cfg_dir.join("net-restart.conf").exists());
 }
