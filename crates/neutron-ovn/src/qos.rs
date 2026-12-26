@@ -59,6 +59,72 @@ pub struct OvnPortQosSpec {
     pub rules: OvnQosRuleSet,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OvnFipQosSpec {
+    pub fip_id: String,
+    pub network_id: String,
+    pub router_id: Option<String>,
+    pub gw_port_id: Option<String>,
+    pub floating_ip_address: String,
+    pub fixed_port_id: Option<String>,
+    pub is_distributed: bool,
+    pub rules: OvnQosRuleSet,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OvnRouterGwQosSpec {
+    pub router_id: String,
+    pub gw_port_id: Option<String>,
+    pub gw_network_id: Option<String>,
+    pub rules: OvnQosRuleSet,
+}
+
+/// Converts raw Neutron QoS policy rule JSON entries into an [`OvnQosRuleSet`].
+pub fn qos_rules_from_policy_json(rules: &[Value]) -> OvnQosRuleSet {
+    let mut set = OvnQosRuleSet::default();
+    for r in rules {
+        match r.get("type").and_then(Value::as_str) {
+            Some("bandwidth_limit") => {
+                if let Some(max_kbps) = r.get("max_kbps").and_then(Value::as_i64) {
+                    set.bandwidth_limits.push(OvnQosBandwidthLimitRule {
+                        max_kbps: max_kbps as i32,
+                        max_burst_kbps: r
+                            .get("max_burst_kbps")
+                            .and_then(Value::as_i64)
+                            .map(|v| v as i32),
+                        direction: r
+                            .get("direction")
+                            .and_then(Value::as_str)
+                            .unwrap_or("egress")
+                            .to_string(),
+                    });
+                }
+            }
+            Some("dscp_marking") => {
+                if let Some(dscp_mark) = r.get("dscp_mark").and_then(Value::as_i64) {
+                    set.dscp_marks.push(OvnQosDscpRule {
+                        dscp_mark: dscp_mark as i32,
+                    });
+                }
+            }
+            Some("minimum_bandwidth") => {
+                if let Some(min_kbps) = r.get("min_kbps").and_then(Value::as_i64) {
+                    set.min_bandwidths.push(OvnQosMinBandwidthRule {
+                        min_kbps: min_kbps as i32,
+                        direction: r
+                            .get("direction")
+                            .and_then(Value::as_str)
+                            .unwrap_or("egress")
+                            .to_string(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    set
+}
+
 /// Maps Neutron QoS direction (`"egress"`/`"ingress"`) to OVN NB `QoS.direction`.
 pub fn ovn_qos_direction(direction: &str) -> Result<&'static str, OvnError> {
     match direction.trim().to_ascii_lowercase().as_str() {
@@ -173,21 +239,23 @@ pub fn merge_lsp_qos_options(
     merged
 }
 
-/// Builds a single OVN NB `QoS` table row (combining bandwidth limit and DSCP mark
-/// for the same direction, matching upstream `OVNClientQosExtension._ovn_qos_rule`).
-pub fn build_qos_row(
+/// Builds a single OVN NB `QoS` table row with optional FIP IP/resident-port match.
+#[allow(clippy::too_many_arguments)]
+pub fn build_qos_row_with_match(
     direction: &str,
     port_id: &str,
     bw: Option<&OvnQosBandwidthLimitRule>,
     dscp: Option<&OvnQosDscpRule>,
     fip_id: Option<&str>,
     router_id: Option<&str>,
+    ip_address: Option<&str>,
+    resident_port: Option<&str>,
 ) -> Result<Option<Value>, OvnError> {
     if bw.is_none() && dscp.is_none() {
         return Ok(None);
     }
     let ovn_dir = ovn_qos_direction(direction)?;
-    let match_expr = build_qos_rule_match(direction, port_id, None, None)?;
+    let match_expr = build_qos_rule_match(direction, port_id, ip_address, resident_port)?;
     let priority = if fip_id.is_some_and(|s| !s.trim().is_empty()) {
         OVN_QOS_FIP_RULE_PRIORITY
     } else {
@@ -230,6 +298,19 @@ pub fn build_qos_row(
         "action": ovsdb_int_map(&action_pairs),
         "external_ids": ovsdb_map(&[(ext_key, ext_val)]),
     })))
+}
+
+/// Builds a single OVN NB `QoS` table row (combining bandwidth limit and DSCP mark
+/// for the same direction, matching upstream `OVNClientQosExtension._ovn_qos_rule`).
+pub fn build_qos_row(
+    direction: &str,
+    port_id: &str,
+    bw: Option<&OvnQosBandwidthLimitRule>,
+    dscp: Option<&OvnQosDscpRule>,
+    fip_id: Option<&str>,
+    router_id: Option<&str>,
+) -> Result<Option<Value>, OvnError> {
+    build_qos_row_with_match(direction, port_id, bw, dscp, fip_id, router_id, None, None)
 }
 
 /// Builds the full idempotent OVSDB transaction syncing QoS for a Neutron port:
@@ -323,6 +404,207 @@ pub fn build_port_qos_sync_ops(
         };
         if let Some(row) = build_qos_row(dir, &spec.port_id, bw, dscp, None, None)? {
             let named = format!("qos_{dir}");
+            ops.push(json!({
+                "op": "insert",
+                "table": "QoS",
+                "uuid-name": named,
+                "row": row
+            }));
+            ops.push(json!({
+                "op": "mutate",
+                "table": "Logical_Switch",
+                "where": [["name", "==", ls_name]],
+                "mutations": [["qos_rules", "insert", ["named-uuid", named]]]
+            }));
+        }
+    }
+
+    Ok(ops)
+}
+
+/// Builds the full idempotent OVSDB transaction syncing QoS for a Floating IP
+/// matching upstream `OVNClientQosExtension.update_floatingip`:
+/// - Removes existing `QoS` rows referencing `neutron:fip_id == spec.fip_id`
+///   from the external `Logical_Switch`.
+/// - When `router_id`, `gw_port_id`, and non-empty rules are present, inserts
+///   priority-2003 `QoS` rows matching `gw_port_id`, `ip4.{src,dst}`, and
+///   `is_chassis_resident(resident_port)`.
+pub fn build_fip_qos_sync_ops(
+    spec: &OvnFipQosSpec,
+    existing_qos_rows: &[Value],
+) -> Result<Vec<Value>, OvnError> {
+    let net_id = spec.network_id.trim();
+    if net_id.is_empty() || spec.fip_id.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let ls_name = format!("neutron-{net_id}");
+    let mut ops = Vec::new();
+
+    for row in existing_qos_rows {
+        let owned = row
+            .get("external_ids")
+            .and_then(|m| ovsdb_map_get(m, OVN_FIP_EXT_ID_KEY))
+            == Some(spec.fip_id.as_str());
+        if owned && let Some(uuid_val) = row.get("_uuid").cloned() {
+            ops.push(json!({
+                "op": "mutate",
+                "table": "Logical_Switch",
+                "where": [["name", "==", ls_name]],
+                "mutations": [["qos_rules", "delete", uuid_val.clone()]]
+            }));
+            ops.push(json!({
+                "op": "delete",
+                "table": "QoS",
+                "where": [["_uuid", "==", uuid_val]]
+            }));
+        }
+    }
+
+    let router_id = spec.router_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let gw_port_id = spec.gw_port_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let (Some(router_id), Some(gw_port_id)) = (router_id, gw_port_id) else {
+        return Ok(ops);
+    };
+    if spec.rules.is_empty() {
+        return Ok(ops);
+    }
+
+    for bw in &spec.rules.bandwidth_limits {
+        let _ = ovn_qos_direction(&bw.direction)?;
+    }
+    for min_bw in &spec.rules.min_bandwidths {
+        let _ = ovn_qos_direction(&min_bw.direction)?;
+    }
+
+    let cr_lrp_name = format!("cr-lrp-{gw_port_id}");
+    let resident_port = if spec.is_distributed {
+        spec.fixed_port_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    } else {
+        Some(cr_lrp_name.as_str())
+    };
+    let ip_addr = Some(spec.floating_ip_address.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    for dir in ["egress", "ingress"] {
+        let bw = spec
+            .rules
+            .bandwidth_limits
+            .iter()
+            .find(|r| r.direction.eq_ignore_ascii_case(dir));
+        let dscp = if dir == "egress" {
+            spec.rules.dscp_marks.first()
+        } else {
+            None
+        };
+        if let Some(row) = build_qos_row_with_match(
+            dir,
+            gw_port_id,
+            bw,
+            dscp,
+            Some(&spec.fip_id),
+            Some(router_id),
+            ip_addr,
+            resident_port,
+        )? {
+            let named = format!("fip_qos_{dir}");
+            ops.push(json!({
+                "op": "insert",
+                "table": "QoS",
+                "uuid-name": named,
+                "row": row
+            }));
+            ops.push(json!({
+                "op": "mutate",
+                "table": "Logical_Switch",
+                "where": [["name", "==", ls_name]],
+                "mutations": [["qos_rules", "insert", ["named-uuid", named]]]
+            }));
+        }
+    }
+
+    Ok(ops)
+}
+
+/// Builds the full idempotent OVSDB transaction syncing QoS for a router gateway IP
+/// matching upstream `OVNClientQosExtension.update_router`:
+/// - Removes existing `QoS` rows referencing `neutron:router_id == spec.router_id`
+///   from the gateway `Logical_Switch`.
+/// - When `gw_port_id`, `gw_network_id`, and non-empty rules are present, inserts
+///   priority-2002 `QoS` rows matching `gw_port_id`.
+pub fn build_router_gw_qos_sync_ops(
+    spec: &OvnRouterGwQosSpec,
+    existing_qos_rows: &[Value],
+) -> Result<Vec<Value>, OvnError> {
+    let gw_net_id = spec
+        .gw_network_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(gw_net_id) = gw_net_id else {
+        return Ok(Vec::new());
+    };
+    if spec.router_id.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let ls_name = format!("neutron-{gw_net_id}");
+    let mut ops = Vec::new();
+
+    for row in existing_qos_rows {
+        let owned = row
+            .get("external_ids")
+            .and_then(|m| ovsdb_map_get(m, OVN_ROUTER_ID_EXT_ID_KEY))
+            == Some(spec.router_id.as_str());
+        if owned && let Some(uuid_val) = row.get("_uuid").cloned() {
+            ops.push(json!({
+                "op": "mutate",
+                "table": "Logical_Switch",
+                "where": [["name", "==", ls_name]],
+                "mutations": [["qos_rules", "delete", uuid_val.clone()]]
+            }));
+            ops.push(json!({
+                "op": "delete",
+                "table": "QoS",
+                "where": [["_uuid", "==", uuid_val]]
+            }));
+        }
+    }
+
+    let gw_port_id = spec
+        .gw_port_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(gw_port_id) = gw_port_id else {
+        return Ok(ops);
+    };
+    if spec.rules.is_empty() {
+        return Ok(ops);
+    }
+
+    for bw in &spec.rules.bandwidth_limits {
+        let _ = ovn_qos_direction(&bw.direction)?;
+    }
+    for min_bw in &spec.rules.min_bandwidths {
+        let _ = ovn_qos_direction(&min_bw.direction)?;
+    }
+
+    for dir in ["egress", "ingress"] {
+        let bw = spec
+            .rules
+            .bandwidth_limits
+            .iter()
+            .find(|r| r.direction.eq_ignore_ascii_case(dir));
+        let dscp = if dir == "egress" {
+            spec.rules.dscp_marks.first()
+        } else {
+            None
+        };
+        if let Some(row) = build_qos_row(dir, gw_port_id, bw, dscp, None, Some(&spec.router_id))? {
+            let named = format!("rtr_qos_{dir}");
             ops.push(json!({
                 "op": "insert",
                 "table": "QoS",

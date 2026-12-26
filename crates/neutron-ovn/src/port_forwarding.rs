@@ -36,6 +36,44 @@ pub struct ExpandedPortForwardingVip {
     pub backend: String,
 }
 
+/// Converts a Neutron port-forwarding JSON object into an [`OvnPortForwardingSpec`].
+pub fn pf_value_to_ovn_spec(
+    pf: &Value,
+    fip_id: &str,
+    floating_ip_address: &str,
+    router_id: &str,
+) -> OvnPortForwardingSpec {
+    let i_start = pf["internal_port_start"]
+        .as_i64()
+        .or_else(|| pf["internal_port"].as_i64())
+        .unwrap_or(0) as i32;
+    let i_end = pf["internal_port_end"].as_i64().unwrap_or(i64::from(i_start)) as i32;
+    let e_start = pf["external_port_start"]
+        .as_i64()
+        .or_else(|| pf["external_port"].as_i64())
+        .unwrap_or(0) as i32;
+    let e_end = pf["external_port_end"].as_i64().unwrap_or(i64::from(e_start)) as i32;
+    OvnPortForwardingSpec {
+        pf_id: pf["id"].as_str().unwrap_or_default().to_string(),
+        floatingip_id: fip_id.to_string(),
+        floating_ip_address: floating_ip_address.to_string(),
+        router_id: router_id.to_string(),
+        internal_port_id: pf["internal_port_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        internal_ip_address: pf["internal_ip_address"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        internal_port_start: i_start,
+        internal_port_end: i_end,
+        external_port_start: e_start,
+        external_port_end: e_end,
+        protocol: pf["protocol"].as_str().unwrap_or("tcp").to_string(),
+    }
+}
+
 /// Normalizes a port-forwarding protocol to OVN `Load_Balancer.protocol`.
 pub fn normalize_pf_protocol(protocol: &str) -> Result<&'static str, OvnError> {
     match protocol.trim().to_ascii_lowercase().as_str() {

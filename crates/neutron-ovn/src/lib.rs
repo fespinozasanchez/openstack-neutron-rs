@@ -7,13 +7,16 @@ pub use port_forwarding::{
     ExpandedPortForwardingVip, OvnPortForwardingSpec, PORT_FORWARDING_PLUGIN,
     PORT_FORWARDING_PREFIX, build_port_forwarding_delete_ops, build_port_forwarding_upsert_ops,
     expand_port_forwarding_vips, format_endpoint, normalize_pf_protocol, pf_lb_name,
+    pf_value_to_ovn_spec,
 };
 pub use qos::{
     LSP_OPTION_QOS_BURST, LSP_OPTION_QOS_MAX_RATE, LSP_OPTION_QOS_MIN_RATE,
-    OVN_QOS_DEFAULT_RULE_PRIORITY, OVN_QOS_FIP_RULE_PRIORITY, OvnPortQosSpec,
+    OVN_FIP_EXT_ID_KEY, OVN_PORT_EXT_ID_KEY, OVN_QOS_DEFAULT_RULE_PRIORITY,
+    OVN_QOS_FIP_RULE_PRIORITY, OVN_ROUTER_ID_EXT_ID_KEY, OvnFipQosSpec, OvnPortQosSpec,
     OvnQosBandwidthLimitRule, OvnQosDscpRule, OvnQosMinBandwidthRule, OvnQosRuleSet,
-    build_lsp_qos_options, build_port_qos_sync_ops, build_qos_row, build_qos_rule_match,
-    merge_lsp_qos_options, ovn_qos_direction, validate_dscp_mark,
+    OvnRouterGwQosSpec, build_fip_qos_sync_ops, build_lsp_qos_options, build_port_qos_sync_ops,
+    build_qos_row, build_qos_row_with_match, build_qos_rule_match, build_router_gw_qos_sync_ops,
+    merge_lsp_qos_options, ovn_qos_direction, qos_rules_from_policy_json, validate_dscp_mark,
 };
 pub use trunk::{
     OvnSubPortSpec, TRUNK_SUBPORT_OWNER, build_trunk_subports_attach_ops,
@@ -233,6 +236,8 @@ pub trait OvnBackend: Send + Sync {
     async fn sync_subnet_dhcp(&self, spec: &OvnSubnetDhcpSpec) -> Result<(), OvnError>;
     async fn sync_subnet_dhcp_delete(&self, subnet_id: &str) -> Result<(), OvnError>;
     async fn sync_port_qos(&self, spec: &OvnPortQosSpec) -> Result<(), OvnError>;
+    async fn sync_fip_qos(&self, spec: &OvnFipQosSpec) -> Result<(), OvnError>;
+    async fn sync_router_gw_qos(&self, spec: &OvnRouterGwQosSpec) -> Result<(), OvnError>;
     async fn sync_port_forwarding_upsert(
         &self,
         spec: &OvnPortForwardingSpec,
@@ -391,6 +396,12 @@ impl OvnBackend for NoopOvnBackend {
         Ok(())
     }
     async fn sync_port_qos(&self, _spec: &OvnPortQosSpec) -> Result<(), OvnError> {
+        Ok(())
+    }
+    async fn sync_fip_qos(&self, _spec: &OvnFipQosSpec) -> Result<(), OvnError> {
+        Ok(())
+    }
+    async fn sync_router_gw_qos(&self, _spec: &OvnRouterGwQosSpec) -> Result<(), OvnError> {
         Ok(())
     }
     async fn sync_port_forwarding_upsert(
@@ -2478,6 +2489,52 @@ impl OvnBackend for LiveOvnClient {
         if !ops.is_empty() {
             if let Err(e) = self.nb.transact(OVN_NB_DB, ops).await {
                 error!("OVN NB sync_port_qos({}) failed: {e}", spec.port_id);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    async fn sync_fip_qos(&self, spec: &OvnFipQosSpec) -> Result<(), OvnError> {
+        if !self.nb.is_configured() {
+            return Ok(());
+        }
+        let existing_qos = self
+            .nb
+            .select(
+                OVN_NB_DB,
+                "QoS",
+                vec![],
+                Some(vec!["_uuid", "external_ids"]),
+            )
+            .await?;
+        let ops = build_fip_qos_sync_ops(spec, &existing_qos)?;
+        if !ops.is_empty() {
+            if let Err(e) = self.nb.transact(OVN_NB_DB, ops).await {
+                error!("OVN NB sync_fip_qos({}) failed: {e}", spec.fip_id);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    async fn sync_router_gw_qos(&self, spec: &OvnRouterGwQosSpec) -> Result<(), OvnError> {
+        if !self.nb.is_configured() {
+            return Ok(());
+        }
+        let existing_qos = self
+            .nb
+            .select(
+                OVN_NB_DB,
+                "QoS",
+                vec![],
+                Some(vec!["_uuid", "external_ids"]),
+            )
+            .await?;
+        let ops = build_router_gw_qos_sync_ops(spec, &existing_qos)?;
+        if !ops.is_empty() {
+            if let Err(e) = self.nb.transact(OVN_NB_DB, ops).await {
+                error!("OVN NB sync_router_gw_qos({}) failed: {e}", spec.router_id);
                 return Err(e);
             }
         }
