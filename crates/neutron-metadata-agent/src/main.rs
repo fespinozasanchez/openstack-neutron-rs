@@ -82,10 +82,11 @@ async fn main() -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        // Default to 0666 so non-root HAProxy sidecars (`user neutron`) can always reach the
-        // Unix socket even when the metadata agent runs as root in a container; explicit INI
-        // `metadata_proxy_socket_mode` still overrides this.
-        let mode = meta.metadata_proxy_socket_mode.unwrap_or(0o666);
+        // Exact 1:1 with `neutron/agent/metadata/proxy_base.py:MODE_MAP` & `_get_socket_mode()`:
+        // default `deduce` resolves to USER_MODE (0o644) when metadata_proxy_user is unset/root.
+        // Set `metadata_proxy_socket_mode = all` (0o666) or `group` (0o664) in INI when HAProxy
+        // sidecars run as a different unprivileged user.
+        let mode = meta.metadata_proxy_socket_mode.unwrap_or(0o644);
         if let Err(e) = std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(mode)) {
             warn!(socket = %socket_path.display(), mode = format_args!("{mode:#o}"), error = %e, "Failed setting metadata socket permissions");
         }

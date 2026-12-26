@@ -385,7 +385,11 @@ impl Ml2RpcDispatcher {
                     .map_err(RpcError::Handler)?;
                 Ok(json!(deleted))
             }
-            "has_alive_neutron_server" => Ok(json!(true)),
+            "has_alive_neutron_server" => {
+                // Check DB connectivity matching neutron/db/agents_db.py:501-515.
+                let alive = self.backend.list_agents().await.is_ok();
+                Ok(json!(alive))
+            }
             "get_device_details" => {
                 let device = args
                     .get("device")
@@ -444,12 +448,12 @@ impl Ml2RpcDispatcher {
                 }))
             }
             "get_network_details" => {
+                // Exact 1:1 with neutron/agent/rpc.py:166-168: L2 agent sends 'network'.
                 let net_id = args
-                    .get("network_id")
-                    .or_else(|| args.get("device"))
+                    .get("network")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| {
-                        RpcError::InvalidArgs("get_network_details requires network_id".into())
+                        RpcError::InvalidArgs("get_network_details requires 'network'".into())
                     })?;
                 let net = self
                     .backend
@@ -479,9 +483,8 @@ impl Ml2RpcDispatcher {
             "update_device_up" | "update_port_status_to_active" => {
                 let device = args
                     .get("device")
-                    .or_else(|| args.get("port_id"))
                     .and_then(|v| v.as_str())
-                    .ok_or_else(|| RpcError::InvalidArgs("requires device/port_id".into()))?;
+                    .ok_or_else(|| RpcError::InvalidArgs("update_device_up requires device".into()))?;
                 let _ = self
                     .backend
                     .update_port_status(device, "ACTIVE")
@@ -494,12 +497,12 @@ impl Ml2RpcDispatcher {
                     .get("device")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| RpcError::InvalidArgs("update_device_down requires device".into()))?;
-                let _ = self
+                let exists = self
                     .backend
                     .update_port_status(device, "DOWN")
                     .await
                     .map_err(RpcError::Handler)?;
-                Ok(json!({ "device": device, "exists": true }))
+                Ok(json!({ "device": device, "exists": exists }))
             }
             "update_device_list" => {
                 let mut up_ok = Vec::new();
@@ -520,7 +523,9 @@ impl Ml2RpcDispatcher {
                     for d in downs {
                         if let Some(id) = d.as_str() {
                             match self.backend.update_port_status(id, "DOWN").await {
-                                Ok(_) => down_ok.push(json!(id)),
+                                Ok(exists) => {
+                                    down_ok.push(json!({ "device": id, "exists": exists }))
+                                }
                                 Err(_) => down_fail.push(json!(id)),
                             }
                         }

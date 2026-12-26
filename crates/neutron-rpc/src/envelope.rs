@@ -158,6 +158,38 @@ pub fn build_oslo_v2_reply_envelope(
     })
 }
 
+/// Builds an `oslo.version: "2.0"` RPC cast payload (fire-and-forget, no `_reply_q`),
+/// matching `oslo_messaging` `cctxt.cast(context, method, **kwargs)`.
+pub fn build_oslo_v2_cast_envelope(
+    method: &str,
+    version: &str,
+    args: &Value,
+    context_user_id: &str,
+    context_project_id: &str,
+    context_is_admin: bool,
+) -> Value {
+    let unique_id = Uuid::new_v4().simple().to_string();
+    let request_id = format!("req-{}", Uuid::new_v4());
+    let inner = json!({
+        "method": method,
+        "args": args,
+        "version": version,
+        "_unique_id": unique_id,
+        "_context_user_id": context_user_id,
+        "_context_project_id": context_project_id,
+        "_context_tenant": context_project_id,
+        "_context_request_id": request_id,
+        "_context_is_admin": context_is_admin,
+        "_context_roles": if context_is_admin { json!(["admin"]) } else { json!([]) },
+        "_context_show_deleted": false,
+        "_context_overwrite": true,
+    });
+    json!({
+        "oslo.version": "2.0",
+        "oslo.message": inner.to_string(),
+    })
+}
+
 /// Converts OpenStack multi-host `rabbit://u:p@h1:5672,u:p@h2:5672//` URLs into
 /// `amqp://` URLs consumable by `lapin`.
 pub fn parse_transport_urls(raw: &str) -> Vec<String> {

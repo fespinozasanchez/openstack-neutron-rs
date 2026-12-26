@@ -23,6 +23,22 @@ pub fn filter_and_sort_subnets(subnets: Vec<Value>, enable_dhcp: Option<bool>) -
     out
 }
 
+/// Exact 1:1 with `neutron/common/utils.py:get_dhcp_agent_device_id`:
+/// computes `dhcp{uuid5(NAMESPACE_DNS, host.split('.')[0])}-{network_id}`
+/// (optionally suffixed with `-{segmentation_id}`).
+pub fn get_dhcp_agent_device_id(
+    network_id: &str,
+    host: &str,
+    segmentation_id: Option<&str>,
+) -> String {
+    let local_hostname = host.split('.').next().unwrap_or(host);
+    let host_uuid = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, local_hostname.as_bytes());
+    match segmentation_id.filter(|s| !s.is_empty()) {
+        Some(seg) => format!("dhcp{host_uuid}-{network_id}-{seg}"),
+        None => format!("dhcp{host_uuid}-{network_id}"),
+    }
+}
+
 /// Validates whether `device_id` belongs to a reserved or DHCP-agent-owned port
 /// for `(network_id, host)` matching upstream `DhcpRpcCallback.update_dhcp_port`.
 pub fn is_valid_dhcp_device_id(device_id: &str, network_id: &str, host: &str) -> bool {
@@ -36,11 +52,8 @@ pub fn is_valid_dhcp_device_id(device_id: &str, network_id: &str, host: &str) ->
     if network_id.trim().is_empty() || host.trim().is_empty() {
         return false;
     }
-    let Some(rest) = dev.strip_prefix("dhcp") else {
-        return false;
-    };
-    let net = network_id.trim();
-    rest == net || rest.ends_with(&format!("-{net}"))
+    let expected = get_dhcp_agent_device_id(network_id.trim(), host.trim(), None);
+    dev == expected || dev.starts_with(&format!("{expected}-"))
 }
 
 /// Parses and validates `fip_statuses` map for `update_floatingip_statuses`.

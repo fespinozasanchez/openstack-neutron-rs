@@ -22,13 +22,28 @@ pub async fn list_security_groups(
 ) -> Result<impl IntoResponse, ApiError> {
     let auth = authenticate_and_enforce(&st, &headers, "get_security_group", &PolicyTarget::default()).await?;
     let pid = auth.identity.project_id.as_deref();
-    let sgs: Vec<Value> = st
-        .db()?
+    let db = st.db()?;
+    let shared_for_project = if let Some(p) = pid {
+        db.list_rbac_shared_sg_ids_for_project(p).await?
+    } else {
+        std::collections::HashSet::new()
+    };
+    let sgs: Vec<Value> = db
         .list_security_groups()
         .await?
         .into_iter()
-        .filter(|g| auth.is_admin || g.shared || Some(g.project_id.as_str()) == pid)
-        .map(|g| sg_json(&g))
+        .filter(|g| {
+            auth.is_admin
+                || g.shared
+                || shared_for_project.contains(&g.id)
+                || Some(g.project_id.as_str()) == pid
+        })
+        .map(|mut g| {
+            if !auth.is_admin && shared_for_project.contains(&g.id) {
+                g.shared = true;
+            }
+            sg_json(&g)
+        })
         .collect();
     Ok((
         StatusCode::OK,
@@ -43,9 +58,19 @@ pub async fn get_security_group(
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let auth = authenticate_and_enforce(&st, &headers, "get_security_group", &PolicyTarget::default()).await?;
-    let g = st.db()?.get_security_group(&id).await?;
-    if !auth.is_owner(&g.project_id) && !g.shared {
+    let db = st.db()?;
+    let mut g = db.get_security_group(&id).await?;
+    let shared_for_project = if let Some(p) = auth.identity.project_id.as_deref() {
+        db.list_rbac_shared_sg_ids_for_project(p).await?
+    } else {
+        std::collections::HashSet::new()
+    };
+    let is_shared = g.shared || shared_for_project.contains(&g.id);
+    if !auth.is_owner(&g.project_id) && !is_shared {
         return Err(ApiError::not_found(format!("SecurityGroup {id}")));
+    }
+    if !auth.is_admin && is_shared {
+        g.shared = true;
     }
     Ok((
         StatusCode::OK,
@@ -100,6 +125,7 @@ pub async fn create_security_group(
                     remote_ip_prefix: r.remote_ip_prefix.clone(),
                     remote_group_id: r.remote_group_id.clone(),
                     remote_address_group_id: r.remote_address_group_id.clone(),
+                    stateful: g.stateful,
                 })
                 .await
             {
@@ -238,6 +264,7 @@ pub async fn create_security_group_rule(
         .filter(|s| auth.is_admin && !s.is_empty())
         .unwrap_or(auth.project_id()?);
 
+    let sg = st.db()?.get_security_group(sg_id).await?;
     let r = st
         .db()?
         .create_security_group_rule(
@@ -269,6 +296,7 @@ pub async fn create_security_group_rule(
                 remote_ip_prefix: r.remote_ip_prefix.clone(),
                 remote_group_id: r.remote_group_id.clone(),
                 remote_address_group_id: r.remote_address_group_id.clone(),
+                stateful: sg.stateful,
             })
             .await
         {

@@ -53,6 +53,7 @@ fn sg_rule_acl_match_supports_remote_group_and_address_group() {
         remote_ip_prefix: None,
         remote_group_id: Some("aaaa-bbbb".into()),
         remote_address_group_id: None,
+        stateful: true,
     };
     assert_eq!(
         LiveOvnClient::build_sg_rule_acl_match(&base),
@@ -422,10 +423,11 @@ fn sg_rule_acl_match_and_chassis_liveness_edge_cases() {
         remote_ip_prefix: Some("".into()),
         remote_group_id: Some("".into()),
         remote_address_group_id: Some("".into()),
+        stateful: true,
     };
     assert_eq!(LiveOvnClient::build_sg_rule_acl_match(&minimal), "outport == @pg_sg_1 && ip4");
 
-    // remote_ip_prefix + ICMP (no dst port clause)
+    // remote_ip_prefix + ICMPv4 with type/code (1:1 with neutron/common/ovn/acl.py:120-137)
     let icmp_v4 = OvnSgRuleSpec {
         protocol: Some("icmp".into()),
         port_range_min: Some(8),
@@ -435,7 +437,7 @@ fn sg_rule_acl_match_and_chassis_liveness_edge_cases() {
     };
     assert_eq!(
         LiveOvnClient::build_sg_rule_acl_match(&icmp_v4),
-        "outport == @pg_sg_1 && ip4 && ip4.src == 10.0.0.0/8 && icmp"
+        "outport == @pg_sg_1 && ip4 && ip4.src == 10.0.0.0/8 && icmp4 && icmp4.type == 8 && icmp4.code == 0"
     );
 
     // Combined remote_ip_prefix + remote_group_id + remote_address_group_id on IPv6 egress
@@ -455,7 +457,7 @@ fn sg_rule_acl_match_and_chassis_liveness_edge_cases() {
         "inport == @pg_sg_1 && ip6 && ip6.dst == 2001:db8::/32 && ip6.dst == $pg_rg_1_ip6 && ip6.dst == $ag_ag_1_ip6 && sctp && 5000 <= sctp.dst <= 5010"
     );
 
-    // Protocol with only port_range_min (no max) omits port predicate
+    // Protocol with only port_range_min emits lower bound (1:1 with neutron/common/ovn/acl.py)
     let half_range = OvnSgRuleSpec {
         protocol: Some("tcp".into()),
         port_range_min: Some(80),
@@ -465,7 +467,7 @@ fn sg_rule_acl_match_and_chassis_liveness_edge_cases() {
         remote_address_group_id: None,
         ..minimal
     };
-    assert_eq!(LiveOvnClient::build_sg_rule_acl_match(&half_range), "outport == @pg_sg_1 && ip4 && tcp");
+    assert_eq!(LiveOvnClient::build_sg_rule_acl_match(&half_range), "outport == @pg_sg_1 && ip4 && tcp && tcp.dst >= 80");
 
     // Chassis liveness exact boundaries & delta math (kills `-` -> `/` and `<` -> `<=`)
     let now_ms = 1_700_000_000_000i64;

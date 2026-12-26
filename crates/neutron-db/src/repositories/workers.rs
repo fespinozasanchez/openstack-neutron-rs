@@ -765,6 +765,34 @@ impl NeutronStore {
                 None,
             )
             .await?;
+        let updated = if let Some(fixed_ips) = req.get("fixed_ips").and_then(Value::as_array) {
+            let mut tx = self.pool.begin().await?;
+            sqlx::query::<MySql>("DELETE FROM ipallocations WHERE port_id = ?")
+                .bind(port_id)
+                .execute(&mut *tx)
+                .await?;
+            for entry in fixed_ips {
+                let Some(subnet_id) = entry.get("subnet_id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(ip_address) = entry.get("ip_address").and_then(Value::as_str) else {
+                    continue;
+                };
+                sqlx::query::<MySql>(
+                    "INSERT INTO ipallocations (port_id, ip_address, subnet_id, network_id) VALUES (?, ?, ?, ?)",
+                )
+                .bind(port_id)
+                .bind(ip_address)
+                .bind(subnet_id)
+                .bind(&existing.network_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+            tx.commit().await?;
+            self.get_port(port_id).await?
+        } else {
+            updated
+        };
         serde_json::to_value(updated)
             .map(Some)
             .map_err(|e| DbError::BadRequest(e.to_string()))
@@ -808,13 +836,12 @@ impl NeutronStore {
             .bind(h)
             .fetch_all(&self.pool)
             .await?;
-            if !rows.is_empty() {
-                let mut ids = Vec::with_capacity(rows.len());
-                for r in rows {
-                    ids.push(r.try_get("router_id")?);
-                }
-                return Ok(ids);
+            let mut ids = Vec::with_capacity(rows.len());
+            for r in rows {
+                ids.push(r.try_get("router_id")?);
             }
+            // Exact 1:1 with neutron/api/rpc/handlers/l3_rpc.py: return empty list when host has zero bound routers.
+            return Ok(ids);
         }
         let rows = sqlx::query("SELECT id FROM routers ORDER BY id")
             .fetch_all(&self.pool)

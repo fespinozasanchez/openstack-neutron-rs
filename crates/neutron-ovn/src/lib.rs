@@ -83,6 +83,7 @@ pub struct OvnSgRuleSpec {
     pub remote_ip_prefix: Option<String>,
     pub remote_group_id: Option<String>,
     pub remote_address_group_id: Option<String>,
+    pub stateful: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -968,15 +969,42 @@ impl LiveOvnClient {
         }
         if let Some(proto) = spec.protocol.as_deref().filter(|s| !s.is_empty()) {
             let p = proto.to_lowercase();
-            match_parts.push(p.clone());
-            if let (Some(min), Some(max)) = (spec.port_range_min, spec.port_range_max) {
-                if matches!(p.as_str(), "tcp" | "udp" | "sctp") {
-                    if min == max {
-                        match_parts.push(format!("{p}.dst == {min}"));
-                    } else {
-                        match_parts.push(format!("{min} <= {p}.dst <= {max}"));
+            let mapped = match p.as_str() {
+                "icmp" | "1" => Some("icmp4"),
+                "icmpv6" | "ipv6-icmp" | "58" => Some("icmp6"),
+                "tcp" | "6" => Some("tcp"),
+                "udp" | "17" => Some("udp"),
+                "sctp" | "132" => Some("sctp"),
+                _ => None,
+            };
+            if let Some(m) = mapped {
+                match_parts.push(m.to_string());
+                match m {
+                    "tcp" | "udp" | "sctp" => match (spec.port_range_min, spec.port_range_max) {
+                        (Some(min), Some(max)) if min == max => {
+                            match_parts.push(format!("{m}.dst == {min}"));
+                        }
+                        (Some(min), Some(max)) => {
+                            match_parts.push(format!("{min} <= {m}.dst <= {max}"));
+                        }
+                        (Some(min), None) => match_parts.push(format!("{m}.dst >= {min}")),
+                        (None, Some(max)) => match_parts.push(format!("{m}.dst <= {max}")),
+                        (None, None) => {}
+                    },
+                    "icmp4" | "icmp6" => {
+                        if let Some(t) = spec.port_range_min {
+                            match_parts.push(format!("{m}.type == {t}"));
+                        }
+                        if let Some(c) = spec.port_range_max {
+                            match_parts.push(format!("{m}.code == {c}"));
+                        }
                     }
+                    _ => {}
                 }
+            } else if let Ok(num) = p.parse::<u8>() {
+                match_parts.push(format!("ip.proto == {num}"));
+            } else {
+                match_parts.push(p);
             }
         }
         match_parts.join(" && ")
@@ -1590,6 +1618,11 @@ impl OvnBackend for LiveOvnClient {
             "from-lport"
         };
         let match_expr = Self::build_sg_rule_acl_match(spec);
+        let action = if spec.stateful {
+            "allow-related"
+        } else {
+            "allow-stateless"
+        };
         if let Err(e) = self
             .nb
             .transact(
@@ -1603,7 +1636,7 @@ impl OvnBackend for LiveOvnClient {
                             "direction": direction,
                             "priority": 1002,
                             "match": match_expr,
-                            "action": "allow-related",
+                            "action": action,
                             "external_ids": ovsdb_map(&[("neutron:security_group_rule_id", &spec.rule_id)])
                         }
                     }),

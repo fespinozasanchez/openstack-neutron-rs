@@ -184,10 +184,15 @@ fn floatingip_resolves_router_by_target_subnet_without_cross_tenant_leak() {
     let routers_src = repo_file("src/repositories/routers.rs");
     let resolver = fn_body(&routers_src, "async fn resolve_router_for_floatingip(");
     assert!(resolver.contains("FROM routerports rp"));
-    assert!(resolver.contains("JOIN ipallocations ia ON ia.port_id = rp.port_id"));
-    assert!(resolver.contains("WHERE ia.subnet_id = ?"));
-    assert!(resolver.contains("rp.port_type != 'network:router_gateway'"));
-    assert!(resolver.contains("connected_routers.contains(&r.id)"));
+    assert!(resolver.contains("JOIN ports p ON p.id = rp.port_id"));
+    assert!(resolver.contains("JOIN ipallocations ia ON ia.port_id = p.id"));
+    assert!(resolver.contains("JOIN ports gw_port ON gw_port.device_id = rp.router_id"));
+    assert!(resolver.contains("p.network_id = ?"));
+    assert!(resolver.contains("ia.subnet_id = ?"));
+    assert!(resolver.contains("gw_port.network_id = ?"));
+    assert!(resolver.contains("gw_port.device_owner = 'network:router_gateway'"));
+    assert!(resolver.contains("'network:router_interface'"));
+    assert!(resolver.contains("subnet_gw_ip.as_deref() == Some(iface_ip.as_str())"));
     assert!(resolver.contains("is not reachable from subnet"));
 
     let create_fip = fn_body(&routers_src, "pub async fn create_floatingip(");

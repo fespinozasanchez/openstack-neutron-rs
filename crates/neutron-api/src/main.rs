@@ -174,7 +174,18 @@ async fn main() -> Result<()> {
         Arc::new(NoopOvnBackend)
     };
 
-    let state = AppState::new(cfg.clone(), db, validator, policy, ovn);
+    let rpc: Arc<dyn neutron_rpc::RpcNotifier> = if let Some(ref url) = cfg.transport_url {
+        match neutron_rpc::RabbitMqRpcNotifier::from_transport_url(
+            url,
+            Some(&cfg.control_exchange),
+        ) {
+            Some(n) => Arc::new(n),
+            None => Arc::new(neutron_rpc::NoopRpcNotifier),
+        }
+    } else {
+        Arc::new(neutron_rpc::NoopRpcNotifier)
+    };
+    let state = AppState::new_with_rpc(cfg.clone(), db, validator, policy, ovn, rpc);
 
     if ovn_enabled && !cfg.ovn_sb_connections.is_empty() {
         neutron_api::nova_notifier::spawn_sb_port_status_watcher(state.clone());

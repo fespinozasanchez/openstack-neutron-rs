@@ -125,8 +125,7 @@ impl NeutronStore {
         )
         .bind(router_id)
         .fetch_all(&self.pool)
-        .await
-        .unwrap_or_default();
+        .await?;
         let mut out = Vec::new();
         for r in rows {
             if let Ok(cidr) = r.try_get::<String, _>("endpoint")
@@ -148,8 +147,7 @@ impl NeutronStore {
              FROM vpnservices",
         )
         .fetch_all(&self.pool)
-        .await
-        .unwrap_or_default();
+        .await?;
         // Resolve real dedicated VPN gateway IPs from `vpn_ext_gws.gw_port_id`
         // (1:1 with `BaseOvnIPsecVPNDriver._get_gateway_ips`).
         let gw_rows = sqlx::query(
@@ -158,8 +156,7 @@ impl NeutronStore {
              JOIN ipallocations ia ON ia.port_id = g.gw_port_id",
         )
         .fetch_all(&self.pool)
-        .await
-        .unwrap_or_default();
+        .await?;
         let mut gw_v4: std::collections::HashMap<String, String> = std::collections::HashMap::new();
         let mut gw_v6: std::collections::HashMap<String, String> = std::collections::HashMap::new();
         for gr in gw_rows {
@@ -259,8 +256,7 @@ impl NeutronStore {
              WHERE g.status = 'ACTIVE' AND g.gw_port_id IS NOT NULL AND g.transit_port_id IS NOT NULL",
         )
         .fetch_all(&self.pool)
-        .await
-        .unwrap_or_default();
+        .await?;
         let mut eligible_routers: std::collections::HashSet<String> = std::collections::HashSet::new();
         for gr in gw_ext_rows {
             let Ok(rid) = gr.try_get::<String, _>("router_id") else {
@@ -287,8 +283,7 @@ impl NeutronStore {
              FROM ipsec_site_connections",
         )
         .fetch_all(&self.pool)
-        .await
-        .unwrap_or_default();
+        .await?;
         if conns.is_empty() {
             return Ok(Vec::new());
         }
@@ -297,8 +292,22 @@ impl NeutronStore {
         let ep_groups = self.list_vpn_endpoint_groups().await?;
         let subnet_rows = sqlx::query("SELECT id, cidr FROM subnets")
             .fetch_all(&self.pool)
-            .await
-            .unwrap_or_default();
+            .await?;
+        let peer_cidr_rows = sqlx::query(
+            "SELECT ipsec_site_connection_id, cidr FROM ipsecpeercidrs",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut legacy_peer_cidrs: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        for pcr in peer_cidr_rows {
+            if let (Ok(cid), Ok(cidr)) = (
+                pcr.try_get::<String, _>("ipsec_site_connection_id"),
+                pcr.try_get::<String, _>("cidr"),
+            ) {
+                legacy_peer_cidrs.entry(cid).or_default().push(cidr);
+            }
+        }
         let mut subnet_cidrs: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
         for sr in subnet_rows {
@@ -403,6 +412,11 @@ impl NeutronStore {
                         if let Some(s) = ep.as_str() {
                             peer_cidrs.push(s.to_string());
                         }
+                    }
+                } else {
+                    let conn_id: String = r.try_get("id")?;
+                    if let Some(legacy) = legacy_peer_cidrs.get(&conn_id) {
+                        peer_cidrs.extend(legacy.iter().cloned());
                     }
                 }
                 let peer_address: String = r.try_get("peer_address")?;
@@ -572,11 +586,12 @@ impl NeutronStore {
              FROM ikepolicies",
         )
         .fetch_all(&self.pool)
-        .await
-        .unwrap_or_default();
+        .await?;
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
             let pid: String = r.try_get::<Option<String>, _>("project_id")?.unwrap_or_default();
+            let lt_units: String = r.try_get("lifetime_units")?;
+            let lt_value: i32 = r.try_get("lifetime_value")?;
             out.push(json!({
                 "id": r.try_get::<String, _>("id")?,
                 "tenant_id": pid,
@@ -586,9 +601,11 @@ impl NeutronStore {
                 "auth_algorithm": r.try_get::<String, _>("auth_algorithm")?,
                 "encryption_algorithm": r.try_get::<String, _>("encryption_algorithm")?,
                 "phase1_negotiation_mode": r.try_get::<String, _>("phase1_negotiation_mode")?,
+                "lifetime_units": lt_units,
+                "lifetime_value": lt_value,
                 "lifetime": {
-                    "units": r.try_get::<String, _>("lifetime_units")?,
-                    "value": r.try_get::<i32, _>("lifetime_value")?
+                    "units": lt_units,
+                    "value": lt_value
                 },
                 "ike_version": r.try_get::<String, _>("ike_version")?,
                 "pfs": r.try_get::<String, _>("pfs")?
@@ -697,11 +714,12 @@ impl NeutronStore {
              FROM ipsecpolicies",
         )
         .fetch_all(&self.pool)
-        .await
-        .unwrap_or_default();
+        .await?;
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
             let pid: String = r.try_get::<Option<String>, _>("project_id")?.unwrap_or_default();
+            let lt_units: String = r.try_get("lifetime_units")?;
+            let lt_value: i32 = r.try_get("lifetime_value")?;
             out.push(json!({
                 "id": r.try_get::<String, _>("id")?,
                 "tenant_id": pid,
@@ -712,9 +730,11 @@ impl NeutronStore {
                 "auth_algorithm": r.try_get::<String, _>("auth_algorithm")?,
                 "encryption_algorithm": r.try_get::<String, _>("encryption_algorithm")?,
                 "encapsulation_mode": r.try_get::<String, _>("encapsulation_mode")?,
+                "lifetime_units": lt_units,
+                "lifetime_value": lt_value,
                 "lifetime": {
-                    "units": r.try_get::<String, _>("lifetime_units")?,
-                    "value": r.try_get::<i32, _>("lifetime_value")?
+                    "units": lt_units,
+                    "value": lt_value
                 },
                 "pfs": r.try_get::<String, _>("pfs")?
             }));
@@ -824,8 +844,7 @@ impl NeutronStore {
              FROM ipsec_site_connections",
         )
         .fetch_all(&self.pool)
-        .await
-        .unwrap_or_default();
+        .await?;
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
             let pid: String = r.try_get::<Option<String>, _>("project_id")?.unwrap_or_default();
@@ -917,19 +936,60 @@ impl NeutronStore {
     pub async fn update_ipsec_site_connection(
         &self,
         id: &str,
-        name: Option<&str>,
-        description: Option<&str>,
-        mtu: Option<i32>,
-        admin_state_up: Option<bool>,
+        patch: &Value,
     ) -> Result<Value, DbError> {
         let cur = self.get_ipsec_site_connection(id).await?;
+        let dpd_obj = patch.get("dpd").and_then(Value::as_object);
+        let cur_dpd = cur.get("dpd").and_then(Value::as_object);
+        let dpd_action = dpd_obj
+            .and_then(|d| d.get("action").and_then(Value::as_str))
+            .or_else(|| cur_dpd.and_then(|d| d.get("action").and_then(Value::as_str)))
+            .unwrap_or("hold");
+        let dpd_interval = dpd_obj
+            .and_then(|d| d.get("interval").and_then(Value::as_i64))
+            .or_else(|| cur_dpd.and_then(|d| d.get("interval").and_then(Value::as_i64)))
+            .unwrap_or(30) as i32;
+        let dpd_timeout = dpd_obj
+            .and_then(|d| d.get("timeout").and_then(Value::as_i64))
+            .or_else(|| cur_dpd.and_then(|d| d.get("timeout").and_then(Value::as_i64)))
+            .unwrap_or(120) as i32;
+        let local_id = if patch.get("local_id").is_some() {
+            patch.get("local_id").and_then(Value::as_str)
+        } else {
+            cur.get("local_id").and_then(Value::as_str)
+        };
+        let local_ep = if patch.get("local_ep_group_id").is_some() {
+            patch.get("local_ep_group_id").and_then(Value::as_str)
+        } else {
+            cur.get("local_ep_group_id").and_then(Value::as_str)
+        };
+        let peer_ep = if patch.get("peer_ep_group_id").is_some() {
+            patch.get("peer_ep_group_id").and_then(Value::as_str)
+        } else {
+            cur.get("peer_ep_group_id").and_then(Value::as_str)
+        };
         sqlx::query::<MySql>(
-            "UPDATE ipsec_site_connections SET name = ?, description = ?, mtu = ?, admin_state_up = ? WHERE id = ?",
+            "UPDATE ipsec_site_connections
+             SET name = ?, description = ?, peer_address = ?, peer_id = ?, local_id = ?,
+                 mtu = ?, initiator = ?, psk = COALESCE(?, psk),
+                 dpd_action = ?, dpd_interval = ?, dpd_timeout = ?,
+                 local_ep_group_id = ?, peer_ep_group_id = ?, admin_state_up = ?
+             WHERE id = ?",
         )
-        .bind(name.unwrap_or(cur["name"].as_str().unwrap_or_default()))
-        .bind(description.unwrap_or(cur["description"].as_str().unwrap_or_default()))
-        .bind(mtu.unwrap_or(cur["mtu"].as_i64().unwrap_or(1500) as i32))
-        .bind(if admin_state_up.unwrap_or(cur["admin_state_up"].as_bool().unwrap_or(true)) { 1i8 } else { 0i8 })
+        .bind(patch["name"].as_str().unwrap_or(cur["name"].as_str().unwrap_or_default()))
+        .bind(patch["description"].as_str().unwrap_or(cur["description"].as_str().unwrap_or_default()))
+        .bind(patch["peer_address"].as_str().unwrap_or(cur["peer_address"].as_str().unwrap_or_default()))
+        .bind(patch["peer_id"].as_str().unwrap_or(cur["peer_id"].as_str().unwrap_or_default()))
+        .bind(local_id)
+        .bind(patch["mtu"].as_i64().unwrap_or(cur["mtu"].as_i64().unwrap_or(1500)) as i32)
+        .bind(patch["initiator"].as_str().unwrap_or(cur["initiator"].as_str().unwrap_or("bi-directional")))
+        .bind(patch["psk"].as_str())
+        .bind(dpd_action)
+        .bind(dpd_interval)
+        .bind(dpd_timeout)
+        .bind(local_ep)
+        .bind(peer_ep)
+        .bind(if patch["admin_state_up"].as_bool().unwrap_or(cur["admin_state_up"].as_bool().unwrap_or(true)) { 1i8 } else { 0i8 })
         .bind(id)
         .execute(&self.pool)
         .await?;
@@ -1122,8 +1182,7 @@ impl NeutronStore {
         )
         .bind(router_id)
         .fetch_all(&self.pool)
-        .await
-        .unwrap_or_default();
+        .await?;
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
             out.push(json!({

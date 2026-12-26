@@ -840,8 +840,18 @@ impl NeutronConfig {
 }
 
 /// Parses a Unix permission mode string (e.g. `"0o660"`, `"0660"`, `"660"`) as octal.
+/// Exact 1:1 with `neutron/conf/agent/metadata/config.py:SOCKET_MODES` and
+/// `neutron/agent/metadata/proxy_base.py:MODE_MAP` (`user` -> 0o644, `group` -> 0o664,
+/// `all` -> 0o666, `deduce` -> None), plus explicit octal values.
 fn parse_socket_mode(raw: &str) -> Option<u32> {
     let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "" | "deduce" => return None,
+        "user" => return Some(0o644),
+        "group" => return Some(0o664),
+        "all" => return Some(0o666),
+        _ => {}
+    }
     let digits = trimmed
         .strip_prefix("0o")
         .or_else(|| trimmed.strip_prefix("0O"))

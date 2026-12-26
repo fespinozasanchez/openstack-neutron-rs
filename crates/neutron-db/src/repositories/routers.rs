@@ -543,10 +543,13 @@ impl NeutronStore {
             .ok_or_else(|| DbError::NotFound(format!("FloatingIP {id}")))
     }
 
-    /// Exact 1:1 with `neutron/db/l3_db.py:_get_router_for_floatingip`:
-    /// resolves the router that both (a) has an external gateway on `floating_network_id`
-    /// and (b) has an internal router interface on the target fixed IP's subnet.
-    /// Never falls back to an unrelated tenant's router.
+    /// Exact 1:1 with `neutron/db/l3_db.py:get_router_for_floatingip`:
+    /// finds routers connecting `internal_port.network_id` / `internal_subnet.id`
+    /// (`port_type IN ROUTER_INTERFACE_OWNERS`) to `external_network_id`
+    /// (`gw_port.device_owner = 'network:router_gateway'`).
+    /// Prefers the router whose interface IP equals `internal_subnet.gateway_ip`,
+    /// otherwise returns the first matching router. Never falls back to an
+    /// unrelated tenant's router.
     async fn resolve_router_for_floatingip(
         &self,
         floating_network_id: &str,
@@ -563,39 +566,51 @@ impl NeutronStore {
                 ))
             })?;
         let target_subnet_id = target_fip.subnet_id.as_str();
+        let subnet_gw_ip: Option<String> = self
+            .get_subnet(target_subnet_id)
+            .await
+            .ok()
+            .and_then(|s| s.gateway_ip)
+            .filter(|g| !g.is_empty());
 
-        // Find all routers connected to `target_subnet_id`.
         let rows = sqlx::query(
-            "SELECT DISTINCT rp.router_id
+            "SELECT DISTINCT rp.router_id, ia.ip_address
              FROM routerports rp
-             JOIN ipallocations ia ON ia.port_id = rp.port_id
-             WHERE ia.subnet_id = ?
-               AND rp.port_type != 'network:router_gateway'",
+             JOIN ports p ON p.id = rp.port_id
+             JOIN ipallocations ia ON ia.port_id = p.id
+             JOIN ports gw_port ON gw_port.device_id = rp.router_id
+             WHERE p.network_id = ?
+               AND rp.port_type IN (
+                   'network:router_interface',
+                   'network:router_interface_distributed',
+                   'network:ha_router_replicated_interface'
+               )
+               AND ia.subnet_id = ?
+               AND gw_port.network_id = ?
+               AND gw_port.device_owner = 'network:router_gateway'",
         )
+        .bind(&port.network_id)
         .bind(target_subnet_id)
+        .bind(floating_network_id)
         .fetch_all(&self.pool)
         .await?;
-        let connected_routers: std::collections::HashSet<String> = rows
-            .into_iter()
-            .filter_map(|r| r.try_get::<String, _>("router_id").ok())
-            .collect();
 
-        let routers = self.list_routers().await?;
-        routers
-            .into_iter()
-            .find(|r| {
-                connected_routers.contains(&r.id)
-                    && r.external_gateway_info
-                        .as_ref()
-                        .and_then(|g| g["network_id"].as_str())
-                        == Some(floating_network_id)
-            })
-            .map(|r| r.id)
-            .ok_or_else(|| {
-                DbError::NotFound(format!(
-                    "External network {floating_network_id} is not reachable from subnet {target_subnet_id}"
-                ))
-            })
+        let mut first_router_id: Option<String> = None;
+        for row in rows {
+            let rid: String = row.try_get("router_id")?;
+            let iface_ip: String = row.try_get("ip_address")?;
+            if subnet_gw_ip.as_deref() == Some(iface_ip.as_str()) {
+                return Ok(rid);
+            }
+            if first_router_id.is_none() {
+                first_router_id = Some(rid);
+            }
+        }
+        first_router_id.ok_or_else(|| {
+            DbError::NotFound(format!(
+                "External network {floating_network_id} is not reachable from subnet {target_subnet_id}"
+            ))
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -723,10 +738,11 @@ impl NeutronStore {
             ),
         };
         sqlx::query::<MySql>(
-            "UPDATE floatingips SET fixed_port_id = ?, fixed_ip_address = ?, router_id = ?, status = ? WHERE id = ?",
+            "UPDATE floatingips SET fixed_port_id = ?, fixed_ip_address = ?, last_known_router_id = ?, router_id = ?, status = ? WHERE id = ?",
         )
         .bind(new_port_id.as_deref())
         .bind(new_fixed_ip.as_deref())
+        .bind(cur.router_id.as_deref())
         .bind(new_router_id.as_deref())
         .bind(&new_status)
         .bind(id)

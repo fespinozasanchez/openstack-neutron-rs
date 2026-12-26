@@ -87,17 +87,28 @@ pub async fn create_rbac_policy(
     let req = body
         .get("rbac_policy")
         .ok_or_else(|| ApiError::bad_request("Missing 'rbac_policy' body"))?;
+    let object_type = req["object_type"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError::bad_request("Missing rbac_policy.object_type"))?;
+    let object_id = req["object_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError::bad_request("Missing object_id"))?;
+    let action = req["action"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError::bad_request("Missing rbac_policy.action"))?;
+    let target_project = req["target_project"]
+        .as_str()
+        .or_else(|| req["target_tenant"].as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ApiError::bad_request("Missing rbac_policy.target_project (or target_tenant)")
+        })?;
     let p = st
         .db()?
-        .create_rbac_policy(
-            auth.project_id()?,
-            req["object_type"].as_str().unwrap_or("network"),
-            req["object_id"]
-                .as_str()
-                .ok_or_else(|| ApiError::bad_request("Missing object_id"))?,
-            req["action"].as_str().unwrap_or("access_as_shared"),
-            req["target_tenant"].as_str().unwrap_or("*"),
-        )
+        .create_rbac_policy(auth.project_id()?, object_type, object_id, action, target_project)
         .await?;
     Ok((
         StatusCode::CREATED,
@@ -120,9 +131,13 @@ pub async fn update_rbac_policy(
     let req = body
         .get("rbac_policy")
         .ok_or_else(|| ApiError::bad_request("Missing 'rbac_policy' body"))?;
-    let target = req["target_tenant"]
+    let target = req["target_project"]
         .as_str()
-        .ok_or_else(|| ApiError::bad_request("Missing rbac_policy.target_tenant"))?;
+        .or_else(|| req["target_tenant"].as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ApiError::bad_request("Missing rbac_policy.target_project (or target_tenant)")
+        })?;
     let p = st.db()?.update_rbac_policy(&id, target).await?;
     Ok((
         StatusCode::OK,
@@ -1052,6 +1067,53 @@ async fn sync_vpn_static_routes(st: &SharedState, router_id: &str) {
     }
 }
 
+const ALLOWED_VPN_AUTH_ALGORITHMS: &[&str] = &[
+    "sha256", "sha384", "sha512", "aes-xcbc", "aes-cmac",
+];
+
+const ALLOWED_VPN_ENC_ALGORITHMS: &[&str] = &[
+    "aes-128", "aes-192", "aes-256",
+    "aes-128-ctr", "aes-192-ctr", "aes-256-ctr",
+    "aes-128-ccm-8", "aes-192-ccm-8", "aes-256-ccm-8",
+    "aes-128-ccm-12", "aes-192-ccm-12", "aes-256-ccm-12",
+    "aes-128-ccm-16", "aes-192-ccm-16", "aes-256-ccm-16",
+    "aes-128-gcm-8", "aes-192-gcm-8", "aes-256-gcm-8",
+    "aes-128-gcm-12", "aes-192-gcm-12", "aes-256-gcm-12",
+    "aes-128-gcm-16", "aes-192-gcm-16", "aes-256-gcm-16",
+];
+
+fn validate_vpn_algorithms(auth: &str, enc: &str) -> Result<(), ApiError> {
+    if !ALLOWED_VPN_AUTH_ALGORITHMS.contains(&auth) {
+        return Err(ApiError::bad_request(format!(
+            "Invalid auth_algorithm '{auth}': sha1 was removed in 2026.2; allowed: {:?}",
+            ALLOWED_VPN_AUTH_ALGORITHMS
+        )));
+    }
+    if !ALLOWED_VPN_ENC_ALGORITHMS.contains(&enc) {
+        return Err(ApiError::bad_request(format!(
+            "Invalid encryption_algorithm '{enc}': 3des was removed in 2026.2; allowed: {:?}",
+            ALLOWED_VPN_ENC_ALGORITHMS
+        )));
+    }
+    Ok(())
+}
+
+/// Mirror `neutron_vpnaas/services/vpn/service_drivers/__init__.py:73-110`:
+/// cast `vpnservice_updated` (`{"router": {"id": router_id}}`, v"1.0") to `ipsec_agent.<host>`.
+async fn notify_vpn_agents_router_updated(st: &SharedState, router_id: &str) {
+    let Ok(db) = st.db() else { return };
+    let Ok(agents) = db.list_db_agents().await else { return };
+    for a in agents {
+        if a.agent_type == "VPN agent" && a.admin_state_up && !a.host.is_empty() {
+            let routing_key = format!("ipsec_agent.{}", a.host);
+            let args = json!({ "router": { "id": router_id } });
+            if let Err(e) = st.rpc.cast(&routing_key, "vpnservice_updated", "1.0", args).await {
+                warn!(routing_key = %routing_key, router_id = %router_id, error = %e, "Failed casting vpnservice_updated");
+            }
+        }
+    }
+}
+
 pub async fn create_vpnservice(
     State(st): State<SharedState>,
     headers: HeaderMap,
@@ -1077,6 +1139,7 @@ pub async fn create_vpnservice(
             req["admin_state_up"].as_bool().unwrap_or(true),
         )
         .await?;
+    notify_vpn_agents_router_updated(&st, router_id).await;
     Ok((
         StatusCode::CREATED,
         standard_headers(),
@@ -1107,6 +1170,9 @@ pub async fn update_vpnservice(
             req["admin_state_up"].as_bool(),
         )
         .await?;
+    if let Some(rid) = v["router_id"].as_str() {
+        notify_vpn_agents_router_updated(&st, rid).await;
+    }
     Ok((StatusCode::OK, standard_headers(), Json(json!({ "vpnservice": v }))))
 }
 
@@ -1122,6 +1188,9 @@ pub async fn delete_vpnservice(
     }
     let router_id = existing["router_id"].as_str().unwrap_or_default().to_string();
     st.db()?.delete_vpnservice(&id).await?;
+    if !router_id.is_empty() {
+        notify_vpn_agents_router_updated(&st, &router_id).await;
+    }
     if !router_id.is_empty()
         && st.db()?.count_vpnservices_for_router(&router_id).await.unwrap_or(1) == 0
     {
@@ -1176,19 +1245,22 @@ pub async fn create_ikepolicy(
         .ok_or_else(|| ApiError::bad_request("Missing 'ikepolicy' body"))?;
     let lifetime_units = req["lifetime"]["units"].as_str().unwrap_or("seconds");
     let lifetime_value = req["lifetime"]["value"].as_i64().unwrap_or(3600) as i32;
+    let auth_alg = req["auth_algorithm"].as_str().unwrap_or("sha256");
+    let enc_alg = req["encryption_algorithm"].as_str().unwrap_or("aes-128");
+    validate_vpn_algorithms(auth_alg, enc_alg)?;
     let v = st
         .db()?
         .create_ikepolicy(
             auth.project_id()?,
             req["name"].as_str().unwrap_or(""),
             req["description"].as_str().unwrap_or(""),
-            req["auth_algorithm"].as_str().unwrap_or("sha1"),
-            req["encryption_algorithm"].as_str().unwrap_or("aes-128"),
+            auth_alg,
+            enc_alg,
             req["phase1_negotiation_mode"].as_str().unwrap_or("main"),
             lifetime_units,
             lifetime_value,
-            req["ike_version"].as_str().unwrap_or("v1"),
-            req["pfs"].as_str().unwrap_or("group5"),
+            req["ike_version"].as_str().unwrap_or("v2"),
+            req["pfs"].as_str().unwrap_or("group14"),
         )
         .await?;
     Ok((StatusCode::CREATED, standard_headers(), Json(json!({ "ikepolicy": v }))))
@@ -1208,14 +1280,21 @@ pub async fn update_ikepolicy(
     let req = body
         .get("ikepolicy")
         .ok_or_else(|| ApiError::bad_request("Missing 'ikepolicy' body"))?;
+    let auth_alg_opt = req["auth_algorithm"].as_str();
+    let enc_alg_opt = req["encryption_algorithm"].as_str();
+    if let Some(a) = auth_alg_opt {
+        validate_vpn_algorithms(a, enc_alg_opt.unwrap_or("aes-128"))?;
+    } else if let Some(e) = enc_alg_opt {
+        validate_vpn_algorithms("sha256", e)?;
+    }
     let v = st
         .db()?
         .update_ikepolicy(
             &id,
             req["name"].as_str(),
             req["description"].as_str(),
-            req["auth_algorithm"].as_str(),
-            req["encryption_algorithm"].as_str(),
+            auth_alg_opt,
+            enc_alg_opt,
             req["pfs"].as_str(),
         )
         .await?;
@@ -1280,6 +1359,9 @@ pub async fn create_ipsecpolicy(
         .ok_or_else(|| ApiError::bad_request("Missing 'ipsecpolicy' body"))?;
     let lifetime_units = req["lifetime"]["units"].as_str().unwrap_or("seconds");
     let lifetime_value = req["lifetime"]["value"].as_i64().unwrap_or(3600) as i32;
+    let auth_alg = req["auth_algorithm"].as_str().unwrap_or("sha256");
+    let enc_alg = req["encryption_algorithm"].as_str().unwrap_or("aes-128");
+    validate_vpn_algorithms(auth_alg, enc_alg)?;
     let v = st
         .db()?
         .create_ipsecpolicy(
@@ -1287,12 +1369,12 @@ pub async fn create_ipsecpolicy(
             req["name"].as_str().unwrap_or(""),
             req["description"].as_str().unwrap_or(""),
             req["transform_protocol"].as_str().unwrap_or("esp"),
-            req["auth_algorithm"].as_str().unwrap_or("sha1"),
-            req["encryption_algorithm"].as_str().unwrap_or("aes-128"),
+            auth_alg,
+            enc_alg,
             req["encapsulation_mode"].as_str().unwrap_or("tunnel"),
             lifetime_units,
             lifetime_value,
-            req["pfs"].as_str().unwrap_or("group5"),
+            req["pfs"].as_str().unwrap_or("group14"),
         )
         .await?;
     Ok((StatusCode::CREATED, standard_headers(), Json(json!({ "ipsecpolicy": v }))))
@@ -1312,14 +1394,21 @@ pub async fn update_ipsecpolicy(
     let req = body
         .get("ipsecpolicy")
         .ok_or_else(|| ApiError::bad_request("Missing 'ipsecpolicy' body"))?;
+    let auth_alg_opt = req["auth_algorithm"].as_str();
+    let enc_alg_opt = req["encryption_algorithm"].as_str();
+    if let Some(a) = auth_alg_opt {
+        validate_vpn_algorithms(a, enc_alg_opt.unwrap_or("aes-128"))?;
+    } else if let Some(e) = enc_alg_opt {
+        validate_vpn_algorithms("sha256", e)?;
+    }
     let v = st
         .db()?
         .update_ipsecpolicy(
             &id,
             req["name"].as_str(),
             req["description"].as_str(),
-            req["auth_algorithm"].as_str(),
-            req["encryption_algorithm"].as_str(),
+            auth_alg_opt,
+            enc_alg_opt,
             req["pfs"].as_str(),
         )
         .await?;
@@ -1386,15 +1475,32 @@ pub async fn create_ipsec_site_connection(
     let req = body
         .get("ipsec_site_connection")
         .ok_or_else(|| ApiError::bad_request("Missing 'ipsec_site_connection' body"))?;
+    let mtu_val = req["mtu"].as_i64().unwrap_or(1500) as i32;
+    let peer_addr = req["peer_address"]
+        .as_str()
+        .ok_or_else(|| ApiError::bad_request("Missing peer_address"))?;
+    let min_mtu = if peer_addr.contains(':') { 1280 } else { 68 };
+    if mtu_val < min_mtu {
+        return Err(ApiError::bad_request(format!(
+            "Invalid MTU {mtu_val}: must be >= {min_mtu}"
+        )));
+    }
+    if let Some(dpd) = req.get("dpd").and_then(Value::as_object) {
+        let interval = dpd.get("interval").and_then(Value::as_i64).unwrap_or(30);
+        let timeout = dpd.get("timeout").and_then(Value::as_i64).unwrap_or(120);
+        if interval < 1 || timeout <= interval {
+            return Err(ApiError::bad_request(format!(
+                "Invalid DPD interval/timeout ({interval}/{timeout}): timeout must be greater than interval"
+            )));
+        }
+    }
     let v = st
         .db()?
         .create_ipsec_site_connection(
             auth.project_id()?,
             req["name"].as_str().unwrap_or(""),
             req["description"].as_str().unwrap_or(""),
-            req["peer_address"]
-                .as_str()
-                .ok_or_else(|| ApiError::bad_request("Missing peer_address"))?,
+            peer_addr,
             req["peer_id"]
                 .as_str()
                 .ok_or_else(|| ApiError::bad_request("Missing peer_id"))?,
@@ -1410,7 +1516,7 @@ pub async fn create_ipsec_site_connection(
                 .ok_or_else(|| ApiError::bad_request("Missing ikepolicy_id"))?,
             req["local_ep_group_id"].as_str(),
             req["peer_ep_group_id"].as_str(),
-            req["mtu"].as_i64().unwrap_or(1500) as i32,
+            mtu_val,
             req["initiator"].as_str().unwrap_or("bi-directional"),
             req["admin_state_up"].as_bool().unwrap_or(true),
         )
@@ -1420,6 +1526,7 @@ pub async fn create_ipsec_site_connection(
         && let Some(rid) = svc["router_id"].as_str()
     {
         sync_vpn_static_routes(&st, rid).await;
+        notify_vpn_agents_router_updated(&st, rid).await;
     }
     Ok((
         StatusCode::CREATED,
@@ -1442,16 +1549,43 @@ pub async fn update_ipsec_site_connection(
     let req = body
         .get("ipsec_site_connection")
         .ok_or_else(|| ApiError::bad_request("Missing 'ipsec_site_connection' body"))?;
-    let v = st
-        .db()?
-        .update_ipsec_site_connection(
-            &id,
-            req["name"].as_str(),
-            req["description"].as_str(),
-            req["mtu"].as_i64().map(|m| m as i32),
-            req["admin_state_up"].as_bool(),
-        )
-        .await?;
+    let eff_peer = req["peer_address"]
+        .as_str()
+        .or_else(|| existing["peer_address"].as_str())
+        .unwrap_or_default();
+    if let Some(mtu_val) = req["mtu"].as_i64() {
+        let min_mtu = if eff_peer.contains(':') { 1280 } else { 68 };
+        if mtu_val < min_mtu {
+            return Err(ApiError::bad_request(format!(
+                "Invalid MTU {mtu_val}: must be >= {min_mtu}"
+            )));
+        }
+    }
+    if let Some(dpd) = req.get("dpd").and_then(Value::as_object) {
+        let interval = dpd
+            .get("interval")
+            .and_then(Value::as_i64)
+            .or_else(|| existing.pointer("/dpd/interval").and_then(Value::as_i64))
+            .unwrap_or(30);
+        let timeout = dpd
+            .get("timeout")
+            .and_then(Value::as_i64)
+            .or_else(|| existing.pointer("/dpd/timeout").and_then(Value::as_i64))
+            .unwrap_or(120);
+        if interval < 1 || timeout <= interval {
+            return Err(ApiError::bad_request(format!(
+                "Invalid DPD interval/timeout ({interval}/{timeout}): timeout must be greater than interval"
+            )));
+        }
+    }
+    let v = st.db()?.update_ipsec_site_connection(&id, req).await?;
+    if let Some(svc_id) = v["vpnservice_id"].as_str()
+        && let Ok(svc) = st.db()?.get_vpnservice(svc_id).await
+        && let Some(rid) = svc["router_id"].as_str()
+    {
+        sync_vpn_static_routes(&st, rid).await;
+        notify_vpn_agents_router_updated(&st, rid).await;
+    }
     Ok((
         StatusCode::OK,
         standard_headers(),
@@ -1481,6 +1615,7 @@ pub async fn delete_ipsec_site_connection(
     st.db()?.delete_ipsec_site_connection(&id).await?;
     if let Some(rid) = router_id {
         sync_vpn_static_routes(&st, &rid).await;
+        notify_vpn_agents_router_updated(&st, &rid).await;
     }
     Ok((StatusCode::NO_CONTENT, standard_headers()))
 }

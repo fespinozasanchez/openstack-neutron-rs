@@ -9,6 +9,25 @@ use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 impl NeutronStore {
+    pub async fn list_rbac_shared_sg_ids_for_project(
+        &self,
+        project_id: &str,
+    ) -> Result<HashSet<String>, DbError> {
+        let rows = sqlx::query(
+            "SELECT DISTINCT object_id FROM securitygrouprbacs WHERE action = 'access_as_shared' AND (target_project = '*' OR target_project = ?)",
+        )
+        .bind(project_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut set = HashSet::new();
+        for r in rows {
+            if let Ok(id) = r.try_get::<String, _>("object_id") {
+                set.insert(id);
+            }
+        }
+        Ok(set)
+    }
+
     pub async fn list_security_groups(&self) -> Result<Vec<SecurityGroupRecord>, DbError> {
         let rows = sqlx::query(
             "SELECT sg.id, sg.project_id, sg.name, sg.stateful, sg.standard_attr_id,
@@ -24,8 +43,7 @@ impl NeutronStore {
             "SELECT DISTINCT object_id FROM securitygrouprbacs WHERE action = 'access_as_shared' AND target_project = '*'",
         )
         .fetch_all(&self.pool)
-        .await
-        .unwrap_or_default();
+        .await?;
         let mut shared_set: HashSet<String> = HashSet::new();
         for r in shared_rows {
             if let Ok(id) = r.try_get::<String, _>("object_id") {

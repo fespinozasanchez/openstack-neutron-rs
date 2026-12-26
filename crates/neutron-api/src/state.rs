@@ -5,6 +5,7 @@ use neutron_config::NeutronConfig;
 use neutron_db::NeutronStore;
 use neutron_ovn::OvnBackend;
 use neutron_policy::PolicyEnforcer;
+use neutron_rpc::{NoopRpcNotifier, RpcNotifier};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -35,6 +36,7 @@ pub struct AppState {
     pub validator: Arc<dyn TokenValidator>,
     pub policy: PolicyEnforcer,
     pub ovn: Arc<dyn OvnBackend>,
+    pub rpc: Arc<dyn RpcNotifier>,
     pub ml2: MechanismDriverRegistry,
     pub metrics: Metrics,
 }
@@ -49,6 +51,17 @@ impl AppState {
         policy: PolicyEnforcer,
         ovn: Arc<dyn OvnBackend>,
     ) -> SharedState {
+        Self::new_with_rpc(cfg, db, validator, policy, ovn, Arc::new(NoopRpcNotifier))
+    }
+
+    pub fn new_with_rpc(
+        cfg: NeutronConfig,
+        db: Option<NeutronStore>,
+        validator: Arc<dyn TokenValidator>,
+        policy: PolicyEnforcer,
+        ovn: Arc<dyn OvnBackend>,
+        rpc: Arc<dyn RpcNotifier>,
+    ) -> SharedState {
         let ml2 = MechanismDriverRegistry::from_names(&cfg.mechanism_drivers);
         Arc::new(Self {
             cfg,
@@ -56,6 +69,7 @@ impl AppState {
             validator,
             policy,
             ovn,
+            rpc,
             ml2,
             metrics: Metrics::default(),
         })

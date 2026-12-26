@@ -232,9 +232,13 @@ fn rpc_helpers_filter_validate_and_classify() {
     assert_eq!(filter_and_sort_subnets(subnets.clone(), Some(false)).len(), 1);
     assert_eq!(filter_and_sort_subnets(subnets, None).len(), 3);
 
+    let expected_h1 = neutron_workers::rpc_helpers::get_dhcp_agent_device_id("n1", "h1", None);
     assert!(is_valid_dhcp_device_id("reserved_dhcp_port", "n1", "h1"));
-    assert!(is_valid_dhcp_device_id("dhcp1234-n1", "n1", "h1"));
-    assert!(is_valid_dhcp_device_id("dhcpn1", "n1", "h1"));
+    assert!(is_valid_dhcp_device_id(&expected_h1, "n1", "h1"));
+    assert!(is_valid_dhcp_device_id(&format!("{expected_h1}-42"), "n1", "h1"));
+    assert!(!is_valid_dhcp_device_id(&expected_h1, "n1", "h2"));
+    assert!(!is_valid_dhcp_device_id("dhcp1234-n1", "n1", "h1"));
+    assert!(!is_valid_dhcp_device_id("dhcpn1", "n1", "h1"));
     assert!(!is_valid_dhcp_device_id("dhcp-eviln1", "n1", "h1"));
     assert!(!is_valid_dhcp_device_id("", "n1", "h1"));
     assert!(!is_valid_dhcp_device_id("   ", "n1", "h1"));
@@ -356,7 +360,7 @@ async fn dispatches_all_ml2_reports_and_vpnaas_methods() {
     assert_eq!(with_failed["failed_devices"], json!(["p-bad"]));
 
     assert_eq!(
-        disp.dispatch("q-plugin", &env("get_network_details", json!({ "network_id": "n-1" })))
+        disp.dispatch("q-plugin", &env("get_network_details", json!({ "network": "n-1" })))
             .await
             .unwrap()["mtu"],
         1442
@@ -377,7 +381,7 @@ async fn dispatches_all_ml2_reports_and_vpnaas_methods() {
             .is_ok()
     );
     assert!(
-        disp.dispatch("q-plugin", &env("update_port_status_to_active", json!({ "port_id": "p-2" })))
+        disp.dispatch("q-plugin", &env("update_port_status_to_active", json!({ "device": "p-2" })))
             .await
             .is_ok()
     );
@@ -399,7 +403,7 @@ async fn dispatches_all_ml2_reports_and_vpnaas_methods() {
         .unwrap();
     assert_eq!(dev_list["devices_up"], json!(["p-4"]));
     assert_eq!(dev_list["failed_devices_up"], json!(["p-bad"]));
-    assert_eq!(dev_list["devices_down"], json!(["p-5"]));
+    assert_eq!(dev_list["devices_down"], json!([{ "device": "p-5", "exists": true }]));
     assert_eq!(dev_list["failed_devices_down"], json!(["p-bad"]));
 
     let tun = disp

@@ -205,6 +205,7 @@ pub async fn create_port(
                             remote_ip_prefix: r.remote_ip_prefix.clone(),
                             remote_group_id: r.remote_group_id.clone(),
                             remote_address_group_id: r.remote_address_group_id.clone(),
+                            stateful: def_sg.stateful,
                         })
                         .await
                     {

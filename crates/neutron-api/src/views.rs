@@ -219,7 +219,8 @@ pub fn rbac_json(p: &RbacPolicyRecord) -> Value {
         "object_type": p.object_type,
         "object_id": p.object_id,
         "action": p.action,
-        "target_tenant": p.target_tenant
+        "target_tenant": p.target_tenant,
+        "target_project": p.target_tenant
     })
 }
 
