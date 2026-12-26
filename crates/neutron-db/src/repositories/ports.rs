@@ -471,6 +471,29 @@ impl NeutronStore {
         self.get_port(id).await
     }
 
+    /// Sets or clears the port-level QoS policy binding in `qos_port_policy_bindings`.
+    pub async fn set_port_qos_policy(
+        &self,
+        port_id: &str,
+        qos_policy_id: Option<&str>,
+    ) -> Result<(), DbError> {
+        sqlx::query::<MySql>("DELETE FROM qos_port_policy_bindings WHERE port_id = ?")
+            .bind(port_id)
+            .execute(&self.pool)
+            .await?;
+        if let Some(pid) = qos_policy_id.map(str::trim).filter(|s| !s.is_empty()) {
+            sqlx::query::<MySql>(
+                "INSERT INTO qos_port_policy_bindings (policy_id, port_id) VALUES (?, ?)",
+            )
+            .bind(pid)
+            .bind(port_id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_conflict)?;
+        }
+        Ok(())
+    }
+
     /// Disassociate any floating IPs referencing `fixed_port_id` (matching Python
     /// Neutron L3 plugin `disassociate_floatingips` called during `delete_port`).
     /// Returns `(router_id, floating_ip_address)` pairs for OVN NAT cleanup.

@@ -564,4 +564,340 @@ impl NeutronStore {
             "external_network": external_network,
         })))
     }
+
+    // -------------------------------------------------------------------------
+    // DHCP Plugin RPC callbacks (`q-dhcp-plugin`)
+    // -------------------------------------------------------------------------
+
+    pub async fn rpc_get_active_networks(
+        &self,
+        host: Option<&str>,
+    ) -> Result<Vec<Value>, DbError> {
+        let rows = if let Some(h) = host.filter(|s| !s.trim().is_empty()) {
+            let bound = sqlx::query(
+                "SELECT n.id, n.project_id, n.name, n.admin_state_up, n.status, n.mtu
+                 FROM networks n
+                 JOIN networkdhcpagentbindings b ON b.network_id = n.id
+                 JOIN agents a ON a.id = b.dhcp_agent_id
+                 WHERE a.host = ? AND a.admin_state_up = 1 AND n.admin_state_up = 1
+                 ORDER BY n.id",
+            )
+            .bind(h)
+            .fetch_all(&self.pool)
+            .await?;
+            if !bound.is_empty() {
+                bound
+            } else {
+                let agent_up: Option<i8> = sqlx::query_scalar(
+                    "SELECT admin_state_up FROM agents WHERE agent_type = 'DHCP agent' AND host = ? LIMIT 1",
+                )
+                .bind(h)
+                .fetch_optional(&self.pool)
+                .await?;
+                if agent_up != Some(1) {
+                    return Ok(Vec::new());
+                }
+                sqlx::query(
+                    "SELECT id, project_id, name, admin_state_up, status, mtu
+                     FROM networks WHERE admin_state_up = 1 ORDER BY id",
+                )
+                .fetch_all(&self.pool)
+                .await?
+            }
+        } else {
+            sqlx::query(
+                "SELECT id, project_id, name, admin_state_up, status, mtu
+                 FROM networks WHERE admin_state_up = 1 ORDER BY id",
+            )
+            .fetch_all(&self.pool)
+            .await?
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(json!({
+                "id": r.try_get::<String, _>("id")?,
+                "project_id": r.try_get::<Option<String>, _>("project_id")?.unwrap_or_default(),
+                "name": r.try_get::<Option<String>, _>("name")?.unwrap_or_default(),
+                "admin_state_up": r.try_get::<i8, _>("admin_state_up")? != 0,
+                "status": r.try_get::<String, _>("status")?,
+                "mtu": r.try_get::<Option<i32>, _>("mtu")?.unwrap_or(1442),
+            }));
+        }
+        Ok(out)
+    }
+
+    pub async fn rpc_get_network_info(
+        &self,
+        network_id: &str,
+        enable_dhcp: Option<bool>,
+    ) -> Result<Option<Value>, DbError> {
+        let net = match self.get_network(network_id).await {
+            Ok(n) => n,
+            Err(DbError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mut subnets: Vec<Value> = self
+            .list_subnets()
+            .await?
+            .into_iter()
+            .filter(|s| s.network_id == network_id)
+            .filter(|s| match enable_dhcp {
+                Some(want) => s.enable_dhcp == want,
+                None => true,
+            })
+            .filter_map(|s| serde_json::to_value(s).ok())
+            .collect();
+        subnets.sort_by(|a, b| {
+            a["id"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(b["id"].as_str().unwrap_or(""))
+        });
+        let ports: Vec<Value> = self
+            .list_ports()
+            .await?
+            .into_iter()
+            .filter(|p| p.network_id == network_id)
+            .filter_map(|p| serde_json::to_value(p).ok())
+            .collect();
+        let segments: Vec<Value> = net
+            .segments
+            .iter()
+            .filter_map(|s| serde_json::to_value(s).ok())
+            .collect();
+        let mut ret = json!({
+            "id": net.id,
+            "project_id": net.project_id,
+            "admin_state_up": net.admin_state_up,
+            "mtu": net.mtu,
+            "subnets": subnets,
+            "non_local_subnets": [],
+            "ports": ports,
+        });
+        if !segments.is_empty() {
+            ret["segments"] = Value::Array(segments);
+        }
+        Ok(Some(ret))
+    }
+
+    pub async fn rpc_create_dhcp_port(
+        &self,
+        host: &str,
+        port_req: &Value,
+    ) -> Result<Option<Value>, DbError> {
+        let req = port_req.get("port").unwrap_or(port_req);
+        let network_id = req["network_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| DbError::BadRequest("create_dhcp_port requires port.network_id".into()))?;
+        let net = match self.get_network(network_id).await {
+            Ok(n) => n,
+            Err(DbError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let project_id = req["project_id"]
+            .as_str()
+            .or_else(|| req["tenant_id"].as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&net.project_id);
+        let fixed_ips = req.get("fixed_ips").and_then(Value::as_array).map(Vec::as_slice);
+        let created = self
+            .create_port(
+                project_id,
+                network_id,
+                req["name"].as_str().unwrap_or(""),
+                req["description"].as_str().unwrap_or(""),
+                req["mac_address"].as_str(),
+                req["admin_state_up"].as_bool().unwrap_or(true),
+                req["device_id"].as_str().unwrap_or(""),
+                "network:dhcp",
+                fixed_ips,
+                Some(&[]),
+                Some(false),
+                Some(host),
+                req["binding:vnic_type"].as_str(),
+                req.get("binding:profile"),
+                &[],
+            )
+            .await?;
+        serde_json::to_value(created)
+            .map(Some)
+            .map_err(|e| DbError::BadRequest(e.to_string()))
+    }
+
+    pub async fn rpc_update_dhcp_port(
+        &self,
+        host: &str,
+        port_id: &str,
+        port_req: &Value,
+    ) -> Result<Option<Value>, DbError> {
+        let req = port_req.get("port").unwrap_or(port_req);
+        let existing = match self.get_port(port_id).await {
+            Ok(p) => p,
+            Err(DbError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let updated = self
+            .update_port(
+                port_id,
+                req["name"].as_str(),
+                req["description"].as_str(),
+                req["admin_state_up"].as_bool(),
+                req["device_id"].as_str().or(Some(&existing.device_id)),
+                Some("network:dhcp"),
+                None,
+                None,
+                Some(host),
+                req.get("binding:profile"),
+                None,
+            )
+            .await?;
+        serde_json::to_value(updated)
+            .map(Some)
+            .map_err(|e| DbError::BadRequest(e.to_string()))
+    }
+
+    pub async fn rpc_release_dhcp_port(
+        &self,
+        network_id: &str,
+        device_id: &str,
+    ) -> Result<u64, DbError> {
+        let rows = sqlx::query(
+            "SELECT id FROM ports WHERE network_id = ? AND device_id = ? AND device_owner = 'network:dhcp'",
+        )
+        .bind(network_id)
+        .bind(device_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut deleted = 0u64;
+        for r in rows {
+            let pid: String = r.try_get("id")?;
+            if self.delete_port(&pid).await.is_ok() {
+                deleted += 1;
+            }
+        }
+        Ok(deleted)
+    }
+
+    // -------------------------------------------------------------------------
+    // L3 Plugin RPC callbacks (`q-l3-plugin`)
+    // -------------------------------------------------------------------------
+
+    pub async fn rpc_get_router_ids(&self, host: Option<&str>) -> Result<Vec<String>, DbError> {
+        if let Some(h) = host.filter(|s| !s.trim().is_empty()) {
+            let rows = sqlx::query(
+                "SELECT b.router_id
+                 FROM routerl3agentbindings b
+                 JOIN agents a ON a.id = b.l3_agent_id
+                 WHERE a.host = ? AND a.admin_state_up = 1
+                 ORDER BY b.router_id",
+            )
+            .bind(h)
+            .fetch_all(&self.pool)
+            .await?;
+            if !rows.is_empty() {
+                let mut ids = Vec::with_capacity(rows.len());
+                for r in rows {
+                    ids.push(r.try_get("router_id")?);
+                }
+                return Ok(ids);
+            }
+        }
+        let rows = sqlx::query("SELECT id FROM routers ORDER BY id")
+            .fetch_all(&self.pool)
+            .await?;
+        let mut ids = Vec::with_capacity(rows.len());
+        for r in rows {
+            ids.push(r.try_get("id")?);
+        }
+        Ok(ids)
+    }
+
+    pub async fn rpc_sync_routers(
+        &self,
+        router_ids: Option<&[String]>,
+    ) -> Result<Vec<Value>, DbError> {
+        let all_routers = self.list_routers().await?;
+        let all_ports = self.list_ports().await?;
+        let all_fips = self.list_floatingips().await?;
+        let mut out = Vec::new();
+        for r in all_routers {
+            if let Some(filter_ids) = router_ids {
+                if !filter_ids.iter().any(|id| id == &r.id) {
+                    continue;
+                }
+            }
+            let gw_port = r
+                .gw_port_id
+                .as_deref()
+                .and_then(|gid| all_ports.iter().find(|p| p.id == gid))
+                .and_then(|p| serde_json::to_value(p).ok());
+            let interfaces: Vec<Value> = all_ports
+                .iter()
+                .filter(|p| {
+                    p.device_id == r.id
+                        && matches!(
+                            p.device_owner.as_str(),
+                            "network:router_interface"
+                                | "network:router_interface_distributed"
+                                | "network:ha_router_replicated_interface"
+                        )
+                })
+                .filter_map(|p| serde_json::to_value(p).ok())
+                .collect();
+            let mut fips = Vec::new();
+            for f in all_fips.iter().filter(|f| f.router_id.as_deref() == Some(&r.id)) {
+                let mut f_val = serde_json::to_value(f).unwrap_or_else(|_| json!({}));
+                let pfs = self.list_port_forwardings(&f.id).await.unwrap_or_default();
+                if let Some(obj) = f_val.as_object_mut() {
+                    obj.insert("port_forwardings".into(), Value::Array(pfs));
+                }
+                fips.push(f_val);
+            }
+            let mut r_val = serde_json::to_value(&r).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = r_val.as_object_mut() {
+                obj.insert("gw_port".into(), gw_port.unwrap_or(Value::Null));
+                obj.insert("_interfaces".into(), Value::Array(interfaces));
+                obj.insert("_floatingips".into(), Value::Array(fips));
+            }
+            out.push(r_val);
+        }
+        Ok(out)
+    }
+
+    pub async fn rpc_update_floatingip_statuses(
+        &self,
+        router_id: &str,
+        statuses: &[(String, String)],
+    ) -> Result<usize, DbError> {
+        let mut updated = 0usize;
+        for (fip_id, status) in statuses {
+            let res = sqlx::query::<MySql>("UPDATE floatingips SET status = ? WHERE id = ?")
+                .bind(status)
+                .bind(fip_id)
+                .execute(&self.pool)
+                .await?;
+            if res.rows_affected() > 0 {
+                updated += 1;
+            }
+        }
+        // Per upstream L3RpcCallback.update_floatingip_statuses: any FIP last known
+        // on this router that is now disassociated is marked DOWN.
+        let _ = sqlx::query::<MySql>(
+            "UPDATE floatingips SET status = 'DOWN'
+             WHERE last_known_router_id = ? AND router_id IS NULL",
+        )
+        .bind(router_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(updated)
+    }
+
+    pub async fn rpc_get_external_network_id(&self) -> Result<Option<String>, DbError> {
+        let row: Option<String> =
+            sqlx::query_scalar("SELECT network_id FROM externalnetworks LIMIT 1")
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row)
+    }
 }

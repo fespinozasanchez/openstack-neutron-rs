@@ -672,6 +672,35 @@ impl NeutronStore {
 
     // --- Floating IP Port Forwardings ---
 
+    fn port_forwarding_row_json(r: &sqlx::mysql::MySqlRow) -> Result<Value, DbError> {
+        let id: String = r.try_get("id")?;
+        let internal_port_id: String = r.try_get("internal_neutron_port_id")?;
+        let protocol: String = r.try_get("protocol")?;
+        let internal_ip: String = r.try_get("internal_ip_address")?;
+        let i_start: i32 = r.try_get("internal_port_start")?;
+        let i_end: i32 = r.try_get("internal_port_end")?;
+        let e_start: i32 = r.try_get("external_port_start")?;
+        let e_end: i32 = r.try_get("external_port_end")?;
+        let mut obj = serde_json::Map::new();
+        obj.insert("id".into(), json!(id));
+        obj.insert("internal_port_id".into(), json!(internal_port_id));
+        obj.insert("protocol".into(), json!(protocol));
+        obj.insert("internal_ip_address".into(), json!(internal_ip));
+        obj.insert("internal_port".into(), json!(i_start));
+        obj.insert("external_port".into(), json!(e_start));
+        obj.insert("internal_port_start".into(), json!(i_start));
+        obj.insert("internal_port_end".into(), json!(i_end));
+        obj.insert("external_port_start".into(), json!(e_start));
+        obj.insert("external_port_end".into(), json!(e_end));
+        if i_start != i_end {
+            obj.insert("internal_port_range".into(), json!(format!("{i_start}:{i_end}")));
+        }
+        if e_start != e_end {
+            obj.insert("external_port_range".into(), json!(format!("{e_start}:{e_end}")));
+        }
+        Ok(Value::Object(obj))
+    }
+
     pub async fn list_port_forwardings(&self, fip_id: &str) -> Result<Vec<Value>, DbError> {
         let rows = sqlx::query(
             "SELECT id, floatingip_id, internal_neutron_port_id, protocol, internal_ip_address,
@@ -683,26 +712,57 @@ impl NeutronStore {
         .await?;
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
-            out.push(json!({
-                "id": r.try_get::<String, _>("id")?,
-                "internal_port_id": r.try_get::<String, _>("internal_neutron_port_id")?,
-                "protocol": r.try_get::<String, _>("protocol")?,
-                "internal_ip_address": r.try_get::<String, _>("internal_ip_address")?,
-                "internal_port": r.try_get::<i32, _>("internal_port_start")?,
-                "external_port": r.try_get::<i32, _>("external_port_start")?
-            }));
+            out.push(Self::port_forwarding_row_json(&r)?);
         }
         Ok(out)
     }
 
-    pub async fn create_port_forwarding(
+    /// Lists all floating IP port forwardings joined with parent floating IP metadata
+    /// (used by `maintenance.rs` for Neutron MariaDB <-> OVN NB drift auditing).
+    pub async fn list_all_port_forwardings_with_fip(&self) -> Result<Vec<Value>, DbError> {
+        let rows = sqlx::query(
+            "SELECT pf.id, pf.floatingip_id, pf.internal_neutron_port_id, pf.protocol,
+                    pf.internal_ip_address, pf.internal_port_start, pf.internal_port_end,
+                    pf.external_port_start, pf.external_port_end,
+                    f.floating_ip_address, f.router_id
+             FROM portforwardings pf
+             JOIN floatingips f ON f.id = pf.floatingip_id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let mut val = Self::port_forwarding_row_json(&r)?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "floatingip_id".into(),
+                    json!(r.try_get::<String, _>("floatingip_id")?),
+                );
+                obj.insert(
+                    "floating_ip_address".into(),
+                    json!(r.try_get::<String, _>("floating_ip_address")?),
+                );
+                obj.insert(
+                    "router_id".into(),
+                    json!(r.try_get::<Option<String>, _>("router_id")?),
+                );
+            }
+            out.push(val);
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_port_forwarding_range(
         &self,
         fip_id: &str,
         internal_port_id: &str,
         protocol: &str,
         internal_ip: &str,
-        internal_port: i32,
-        external_port: i32,
+        internal_port_start: i32,
+        internal_port_end: i32,
+        external_port_start: i32,
+        external_port_end: i32,
     ) -> Result<Value, DbError> {
         let _ = self.get_floatingip(fip_id).await?;
         let id = Uuid::new_v4().to_string();
@@ -719,21 +779,36 @@ impl NeutronStore {
         .bind(protocol)
         .bind(std_id)
         .bind(internal_ip)
-        .bind(internal_port)
-        .bind(internal_port)
-        .bind(external_port)
-        .bind(external_port)
+        .bind(internal_port_start)
+        .bind(internal_port_end)
+        .bind(external_port_start)
+        .bind(external_port_end)
         .execute(&self.pool)
         .await
         .map_err(map_conflict)?;
-        Ok(json!({
-            "id": id,
-            "internal_port_id": internal_port_id,
-            "protocol": protocol,
-            "internal_ip_address": internal_ip,
-            "internal_port": internal_port,
-            "external_port": external_port
-        }))
+        self.get_port_forwarding(fip_id, &id).await
+    }
+
+    pub async fn create_port_forwarding(
+        &self,
+        fip_id: &str,
+        internal_port_id: &str,
+        protocol: &str,
+        internal_ip: &str,
+        internal_port: i32,
+        external_port: i32,
+    ) -> Result<Value, DbError> {
+        self.create_port_forwarding_range(
+            fip_id,
+            internal_port_id,
+            protocol,
+            internal_ip,
+            internal_port,
+            internal_port,
+            external_port,
+            external_port,
+        )
+        .await
     }
 
     pub async fn get_port_forwarding(&self, fip_id: &str, pf_id: &str) -> Result<Value, DbError> {
@@ -742,6 +817,52 @@ impl NeutronStore {
             .into_iter()
             .find(|pf| pf["id"].as_str() == Some(pf_id))
             .ok_or_else(|| DbError::NotFound(format!("PortForwarding {pf_id}")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_port_forwarding_range(
+        &self,
+        fip_id: &str,
+        pf_id: &str,
+        internal_port_id: Option<&str>,
+        protocol: Option<&str>,
+        internal_ip: Option<&str>,
+        internal_port_start: Option<i32>,
+        internal_port_end: Option<i32>,
+        external_port_start: Option<i32>,
+        external_port_end: Option<i32>,
+    ) -> Result<Value, DbError> {
+        let cur = self.get_port_forwarding(fip_id, pf_id).await?;
+        let ip_id = internal_port_id.unwrap_or(cur["internal_port_id"].as_str().unwrap_or_default());
+        let proto = protocol.unwrap_or(cur["protocol"].as_str().unwrap_or("tcp"));
+        let iip = internal_ip.unwrap_or(cur["internal_ip_address"].as_str().unwrap_or_default());
+        let i_start = internal_port_start.unwrap_or(cur["internal_port_start"].as_i64().unwrap_or(0) as i32);
+        let i_end = internal_port_end.unwrap_or(
+            internal_port_start.unwrap_or(cur["internal_port_end"].as_i64().unwrap_or(i64::from(i_start)) as i32),
+        );
+        let e_start = external_port_start.unwrap_or(cur["external_port_start"].as_i64().unwrap_or(0) as i32);
+        let e_end = external_port_end.unwrap_or(
+            external_port_start.unwrap_or(cur["external_port_end"].as_i64().unwrap_or(i64::from(e_start)) as i32),
+        );
+        sqlx::query::<MySql>(
+            "UPDATE portforwardings
+             SET internal_neutron_port_id = ?, protocol = ?, internal_ip_address = ?,
+                 internal_port_start = ?, internal_port_end = ?, external_port_start = ?, external_port_end = ?
+             WHERE floatingip_id = ? AND id = ?",
+        )
+        .bind(ip_id)
+        .bind(proto)
+        .bind(iip)
+        .bind(i_start)
+        .bind(i_end)
+        .bind(e_start)
+        .bind(e_end)
+        .bind(fip_id)
+        .bind(pf_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_conflict)?;
+        self.get_port_forwarding(fip_id, pf_id).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -755,31 +876,18 @@ impl NeutronStore {
         internal_port: Option<i32>,
         external_port: Option<i32>,
     ) -> Result<Value, DbError> {
-        let cur = self.get_port_forwarding(fip_id, pf_id).await?;
-        let ip_id = internal_port_id.unwrap_or(cur["internal_port_id"].as_str().unwrap_or_default());
-        let proto = protocol.unwrap_or(cur["protocol"].as_str().unwrap_or("tcp"));
-        let iip = internal_ip.unwrap_or(cur["internal_ip_address"].as_str().unwrap_or_default());
-        let iport = internal_port.unwrap_or(cur["internal_port"].as_i64().unwrap_or(0) as i32);
-        let eport = external_port.unwrap_or(cur["external_port"].as_i64().unwrap_or(0) as i32);
-        sqlx::query::<MySql>(
-            "UPDATE portforwardings
-             SET internal_neutron_port_id = ?, protocol = ?, internal_ip_address = ?,
-                 internal_port_start = ?, internal_port_end = ?, external_port_start = ?, external_port_end = ?
-             WHERE floatingip_id = ? AND id = ?",
+        self.update_port_forwarding_range(
+            fip_id,
+            pf_id,
+            internal_port_id,
+            protocol,
+            internal_ip,
+            internal_port,
+            internal_port,
+            external_port,
+            external_port,
         )
-        .bind(ip_id)
-        .bind(proto)
-        .bind(iip)
-        .bind(iport)
-        .bind(iport)
-        .bind(eport)
-        .bind(eport)
-        .bind(fip_id)
-        .bind(pf_id)
-        .execute(&self.pool)
         .await
-        .map_err(map_conflict)?;
-        self.get_port_forwarding(fip_id, pf_id).await
     }
 
     pub async fn delete_port_forwarding(&self, fip_id: &str, pf_id: &str) -> Result<(), DbError> {

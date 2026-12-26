@@ -845,6 +845,80 @@ impl NeutronStore {
             .ok_or_else(|| DbError::NotFound(format!("Trunk {id}")))
     }
 
+    /// Returns all port IDs whose effective QoS policy is `policy_id`
+    /// (direct port bindings + ports on networks bound to `policy_id` without a port override).
+    pub async fn list_port_ids_using_qos_policy(
+        &self,
+        policy_id: &str,
+    ) -> Result<Vec<String>, DbError> {
+        let rows = sqlx::query(
+            "SELECT port_id FROM qos_port_policy_bindings WHERE policy_id = ?
+             UNION
+             SELECT p.id AS port_id
+             FROM ports p
+             JOIN qos_network_policy_bindings qnp ON qnp.network_id = p.network_id
+             LEFT JOIN qos_port_policy_bindings qpp ON qpp.port_id = p.id
+             WHERE qnp.policy_id = ? AND qpp.policy_id IS NULL",
+        )
+        .bind(policy_id)
+        .bind(policy_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(r.try_get("port_id")?);
+        }
+        Ok(out)
+    }
+
+    /// Returns `(subport_id, parent_port_id, segmentation_id)` for all trunk subports.
+    pub async fn list_all_subports_with_parent(
+        &self,
+    ) -> Result<Vec<(String, String, i32)>, DbError> {
+        let rows = sqlx::query(
+            "SELECT sp.port_id, t.port_id AS parent_port_id, sp.segmentation_id
+             FROM subports sp
+             JOIN trunks t ON t.id = sp.trunk_id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push((
+                r.try_get("port_id")?,
+                r.try_get("parent_port_id")?,
+                r.try_get("segmentation_id")?,
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Returns `(port_id, network_id, effective_qos_policy_id)` for all ports that
+    /// have either a port-level or network-level QoS policy bound.
+    pub async fn list_ports_with_effective_qos(
+        &self,
+    ) -> Result<Vec<(String, String, String)>, DbError> {
+        let rows = sqlx::query(
+            "SELECT p.id AS port_id, p.network_id,
+                    COALESCE(qpp.policy_id, qnp.policy_id) AS policy_id
+             FROM ports p
+             LEFT JOIN qos_port_policy_bindings qpp ON qpp.port_id = p.id
+             LEFT JOIN qos_network_policy_bindings qnp ON qnp.network_id = p.network_id
+             WHERE qpp.policy_id IS NOT NULL OR qnp.policy_id IS NOT NULL",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push((
+                r.try_get("port_id")?,
+                r.try_get("network_id")?,
+                r.try_get("policy_id")?,
+            ));
+        }
+        Ok(out)
+    }
+
     /// Returns `(parent_port_id, vlan_tag)` when `port_id` is registered as a trunk subport.
     pub async fn get_subport_parent(&self, port_id: &str) -> Result<Option<(String, i32)>, DbError> {
         let row = sqlx::query(
