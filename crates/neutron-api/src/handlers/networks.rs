@@ -44,7 +44,12 @@ pub async fn list_networks(
                 || Some(n.project_id.as_str()) == pid
                 || rbac_shared.contains(&n.id)
         })
-        .map(|n| network_json(&n, &st.cfg.default_availability_zones))
+        .map(|mut n| {
+            if !auth.is_admin && rbac_shared.contains(&n.id) {
+                n.shared = true;
+            }
+            network_json(&n, &st.cfg.default_availability_zones)
+        })
         .collect();
     let filtered = filter_json_list(nets, &params);
     Ok((
@@ -60,7 +65,7 @@ pub async fn get_network(
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let auth = authenticate_and_enforce(&st, &headers, "get_network", &PolicyTarget::default()).await?;
-    let n = st.db()?.get_network(&id).await?;
+    let mut n = st.db()?.get_network(&id).await?;
     let pid = auth.identity.project_id.as_deref();
     let rbac_allowed = if !auth.is_admin && !n.shared && !n.external && Some(n.project_id.as_str()) != pid
         && let Some(p) = pid
@@ -75,6 +80,9 @@ pub async fn get_network(
     };
     if !auth.is_admin && !n.shared && !n.external && Some(n.project_id.as_str()) != pid && !rbac_allowed {
         return Err(ApiError::not_found(format!("Network {id}")));
+    }
+    if !auth.is_admin && rbac_allowed {
+        n.shared = true;
     }
     Ok((
         StatusCode::OK,
