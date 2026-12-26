@@ -7,10 +7,17 @@ use neutron_workers::maintenance::{
 use neutron_workers::periodic::{PeriodicBackend, run_periodic_cycle};
 use serde_json::json;
 
+#[derive(Default)]
 struct FakeMaintBackend {
     snap: MaintenanceSnapshot,
     shm_calls: Mutex<Vec<(String, String)>>,
     port_calls: Mutex<Vec<(String, String)>>,
+    qos_calls: Mutex<Vec<String>>,
+    trunk_calls: Mutex<Vec<(String, String, i32)>>,
+    pf_calls: Mutex<Vec<String>>,
+    fail_qos: Option<String>,
+    fail_trunk: Option<String>,
+    fail_pf: Option<String>,
     stale_removed: u64,
 }
 
@@ -33,6 +40,39 @@ impl MaintenanceBackend for FakeMaintBackend {
             .lock()
             .unwrap()
             .push((port_id.to_string(), status.to_string()));
+        Ok(true)
+    }
+
+    async fn repair_port_qos(&self, port_id: &str) -> Result<bool, String> {
+        self.qos_calls.lock().unwrap().push(port_id.to_string());
+        if self.fail_qos.as_deref() == Some(port_id) {
+            return Err("simulated QoS repair failure".into());
+        }
+        Ok(true)
+    }
+
+    async fn repair_trunk_subport(
+        &self,
+        subport_id: &str,
+        parent_port_id: &str,
+        vlan_tag: i32,
+    ) -> Result<bool, String> {
+        self.trunk_calls.lock().unwrap().push((
+            subport_id.to_string(),
+            parent_port_id.to_string(),
+            vlan_tag,
+        ));
+        if self.fail_trunk.as_deref() == Some(subport_id) {
+            return Err("simulated trunk repair failure".into());
+        }
+        Ok(true)
+    }
+
+    async fn repair_port_forwarding(&self, pf_id: &str) -> Result<bool, String> {
+        self.pf_calls.lock().unwrap().push(pf_id.to_string());
+        if self.fail_pf.as_deref() == Some(pf_id) {
+            return Err("simulated PF repair failure".into());
+        }
         Ok(true)
     }
 
@@ -167,30 +207,77 @@ fn compute_maintenance_diff_detects_exact_drift() {
 async fn run_maintenance_cycle_respects_reconcile_flag() {
     let audit_backend = FakeMaintBackend {
         snap: sample_snapshot(),
-        shm_calls: Mutex::new(Vec::new()),
-        port_calls: Mutex::new(Vec::new()),
         stale_removed: 3,
+        ..Default::default()
     };
     let audit_rep = run_maintenance_cycle(&audit_backend, false, 90).await.unwrap();
     assert_eq!(audit_rep.segment_host_mappings_updated, 0);
     assert_eq!(audit_rep.port_statuses_updated, 0);
+    assert_eq!(audit_rep.qos_ports_repaired, 0);
+    assert_eq!(audit_rep.trunk_subports_repaired, 0);
+    assert_eq!(audit_rep.port_forwardings_repaired, 0);
     assert_eq!(audit_rep.stale_hash_ring_removed, 3);
     assert!(audit_backend.shm_calls.lock().unwrap().is_empty());
     assert!(audit_backend.port_calls.lock().unwrap().is_empty());
+    assert!(audit_backend.qos_calls.lock().unwrap().is_empty());
+    assert!(audit_backend.trunk_calls.lock().unwrap().is_empty());
+    assert!(audit_backend.pf_calls.lock().unwrap().is_empty());
 
     let fix_backend = FakeMaintBackend {
         snap: sample_snapshot(),
-        shm_calls: Mutex::new(Vec::new()),
-        port_calls: Mutex::new(Vec::new()),
         stale_removed: 2,
+        ..Default::default()
     };
     let fix_rep = run_maintenance_cycle(&fix_backend, true, 90).await.unwrap();
     assert_eq!(fix_rep.segment_host_mappings_updated, 1);
     assert_eq!(fix_rep.port_statuses_updated, 2);
+    assert_eq!(fix_rep.qos_ports_repaired, 1);
+    assert_eq!(fix_rep.trunk_subports_repaired, 2);
+    assert_eq!(fix_rep.port_forwardings_repaired, 1);
     assert_eq!(fix_rep.stale_hash_ring_removed, 2);
     assert_eq!(
         *fix_backend.shm_calls.lock().unwrap(),
         vec![("seg-1".into(), "node-b".into())]
+    );
+    assert_eq!(*fix_backend.qos_calls.lock().unwrap(), vec!["p-qos-missing"]);
+    assert_eq!(
+        *fix_backend.trunk_calls.lock().unwrap(),
+        vec![
+            ("sub-bad-tag".into(), "p-up-ok".into(), 200),
+            ("sub-missing".into(), "p-up-ok".into(), 300),
+        ]
+    );
+    assert_eq!(*fix_backend.pf_calls.lock().unwrap(), vec!["pf-missing"]);
+}
+
+#[tokio::test]
+async fn run_maintenance_cycle_continues_when_single_repair_fails() {
+    let mut snap = sample_snapshot();
+    snap.db_qos_ports.push(("p-qos-missing-2".into(), "net-ok".into()));
+    snap.db_port_forwardings
+        .push(("pf-missing-2".into(), "fip-3".into(), "tcp".into(), 9100, 9100));
+
+    let backend = FakeMaintBackend {
+        snap,
+        fail_qos: Some("p-qos-missing".into()),
+        fail_trunk: Some("sub-bad-tag".into()),
+        fail_pf: Some("pf-missing".into()),
+        stale_removed: 1,
+        ..Default::default()
+    };
+    let rep = run_maintenance_cycle(&backend, true, 90).await.unwrap();
+    assert_eq!(rep.qos_ports_repaired, 1);
+    assert_eq!(rep.trunk_subports_repaired, 1);
+    assert_eq!(rep.port_forwardings_repaired, 1);
+    assert_eq!(rep.stale_hash_ring_removed, 1);
+    assert_eq!(
+        *backend.qos_calls.lock().unwrap(),
+        vec!["p-qos-missing", "p-qos-missing-2"]
+    );
+    assert_eq!(backend.trunk_calls.lock().unwrap().len(), 2);
+    assert_eq!(
+        *backend.pf_calls.lock().unwrap(),
+        vec!["pf-missing", "pf-missing-2"]
     );
 }
 

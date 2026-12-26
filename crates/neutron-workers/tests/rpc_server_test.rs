@@ -225,8 +225,25 @@ fn rpc_helpers_filter_validate_and_classify() {
     assert!(is_valid_dhcp_device_id("dhcpn1", "n1", "h1"));
     assert!(!is_valid_dhcp_device_id("dhcp-eviln1", "n1", "h1"));
     assert!(!is_valid_dhcp_device_id("", "n1", "h1"));
+    assert!(!is_valid_dhcp_device_id("   ", "n1", "h1"));
+    assert!(!is_valid_dhcp_device_id("dhcp-n1", "", "h1"));
     assert!(!is_valid_dhcp_device_id("dhcp-n1", "n1", ""));
     assert!(!is_valid_dhcp_device_id("other-n1", "n1", "h1"));
+
+    // Verify StoreRpcBackend::update_dhcp_port enforces is_valid_dhcp_device_id
+    let rpc_src = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/rpc_server.rs"),
+    )
+    .unwrap();
+    let impl_start = rpc_src
+        .find("impl NeutronRpcBackend for StoreRpcBackend")
+        .expect("missing StoreRpcBackend impl");
+    let impl_src = &rpc_src[impl_start..];
+    let fn_start = impl_src.find("async fn update_dhcp_port(").unwrap();
+    let fn_slice = &impl_src[fn_start..fn_start + 1200];
+    let guard_pos = fn_slice.find("is_valid_dhcp_device_id(").expect("missing guard");
+    let update_pos = fn_slice.find("rpc_update_dhcp_port(").expect("missing update call");
+    assert!(guard_pos < update_pos, "DHCP device_id guard must run before rpc_update_dhcp_port");
 
     let parsed = parse_fip_statuses(&json!({ "f-2": "active", "f-1": "DOWN" })).unwrap();
     assert_eq!(parsed, vec![("f-1".into(), "DOWN".into()), ("f-2".into(), "ACTIVE".into())]);
