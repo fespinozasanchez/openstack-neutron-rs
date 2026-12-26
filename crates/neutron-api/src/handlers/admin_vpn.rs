@@ -1666,17 +1666,52 @@ pub async fn create_vpn_endpoint_group(
     let req = body
         .get("endpoint_group")
         .ok_or_else(|| ApiError::bad_request("Missing 'endpoint_group' body"))?;
+    let ep_type = req["type"].as_str().unwrap_or("cidr");
+    if !matches!(ep_type, "subnet" | "cidr" | "vlan" | "router" | "network") {
+        return Err(ApiError::bad_request(format!(
+            "Invalid endpoint group type '{ep_type}'"
+        )));
+    }
     let eps: Vec<String> = req["endpoints"]
         .as_array()
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
         .unwrap_or_default();
+    // Exact 1:1 with neutron_vpnaas/db/vpn/vpn_validator.py:328-356
+    if eps.is_empty() {
+        return Err(ApiError::bad_request(
+            "Endpoint group must contain at least one endpoint",
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for ep in &eps {
+        if !seen.insert(ep.as_str()) {
+            return Err(ApiError::bad_request(format!(
+                "Invalid endpoint '{ep}': endpoints have to be unique"
+            )));
+        }
+        if ep_type == "cidr" && ep.parse::<ipnet::IpNet>().is_err() {
+            return Err(ApiError::bad_request(format!(
+                "Invalid CIDR endpoint '{ep}' in endpoint group"
+            )));
+        }
+        if ep_type == "subnet" && st.db()?.get_subnet(ep).await.is_err() {
+            return Err(ApiError::bad_request(format!(
+                "Endpoint subnet '{ep}' does not exist"
+            )));
+        }
+    }
     let v = st
         .db()?
         .create_vpn_endpoint_group(
             auth.project_id()?,
             req["name"].as_str().unwrap_or(""),
             req["description"].as_str().unwrap_or(""),
-            req["type"].as_str().unwrap_or("cidr"),
+            ep_type,
             &eps,
         )
         .await?;

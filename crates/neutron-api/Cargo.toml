@@ -15,6 +15,7 @@ axum-server.workspace = true
 chrono.workspace = true
 clap.workspace = true
 http.workspace = true
+ipnet.workspace = true
 neutron-auth = { path = "../neutron-auth" }
 neutron-config = { path = "../neutron-config" }
 neutron-db = { path = "../neutron-db" }
