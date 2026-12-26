@@ -14,6 +14,8 @@ use tracing::debug;
 
 pub const Q_PLUGIN_TOPIC: &str = "q-plugin";
 pub const Q_REPORTS_TOPIC: &str = "q-reports-plugin";
+pub const Q_DHCP_PLUGIN_TOPIC: &str = "q-dhcp-plugin";
+pub const Q_L3_PLUGIN_TOPIC: &str = "q-l3-plugin";
 
 #[async_trait]
 pub trait NeutronRpcBackend: Send + Sync {
@@ -33,6 +35,35 @@ pub trait NeutronRpcBackend: Send + Sync {
     async fn report_agent_state(&self, agent_state: &Value) -> Result<bool, String>;
     async fn list_agents(&self) -> Result<Vec<Value>, String>;
     async fn delete_agent(&self, agent_id: &str) -> Result<bool, String>;
+    // q-dhcp-plugin
+    async fn get_active_networks(&self, host: Option<&str>) -> Result<Vec<Value>, String>;
+    async fn get_network_info(
+        &self,
+        network_id: &str,
+        enable_dhcp: Option<bool>,
+    ) -> Result<Option<Value>, String>;
+    async fn create_dhcp_port(
+        &self,
+        host: &str,
+        port_req: &Value,
+    ) -> Result<Option<Value>, String>;
+    async fn update_dhcp_port(
+        &self,
+        host: &str,
+        port_id: &str,
+        port_req: &Value,
+    ) -> Result<Option<Value>, String>;
+    async fn release_dhcp_port(&self, network_id: &str, device_id: &str) -> Result<u64, String>;
+    // q-l3-plugin
+    async fn get_router_ids(&self, host: Option<&str>) -> Result<Vec<String>, String>;
+    async fn sync_routers(&self, router_ids: Option<&[String]>) -> Result<Vec<Value>, String>;
+    async fn update_floatingip_statuses(
+        &self,
+        router_id: &str,
+        statuses: &[(String, String)],
+    ) -> Result<usize, String>;
+    async fn get_service_plugin_list(&self) -> Result<Vec<String>, String>;
+    async fn get_external_network_id(&self) -> Result<Option<String>, String>;
 }
 
 pub struct StoreRpcBackend {
@@ -149,47 +180,124 @@ impl NeutronRpcBackend for StoreRpcBackend {
             .await
             .map_err(|e| e.to_string())
     }
+
+    async fn get_active_networks(&self, host: Option<&str>) -> Result<Vec<Value>, String> {
+        self.store
+            .rpc_get_active_networks(host)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn get_network_info(
+        &self,
+        network_id: &str,
+        enable_dhcp: Option<bool>,
+    ) -> Result<Option<Value>, String> {
+        self.store
+            .rpc_get_network_info(network_id, enable_dhcp)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn create_dhcp_port(
+        &self,
+        host: &str,
+        port_req: &Value,
+    ) -> Result<Option<Value>, String> {
+        self.store
+            .rpc_create_dhcp_port(host, port_req)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn update_dhcp_port(
+        &self,
+        host: &str,
+        port_id: &str,
+        port_req: &Value,
+    ) -> Result<Option<Value>, String> {
+        self.store
+            .rpc_update_dhcp_port(host, port_id, port_req)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn release_dhcp_port(&self, network_id: &str, device_id: &str) -> Result<u64, String> {
+        self.store
+            .rpc_release_dhcp_port(network_id, device_id)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn get_router_ids(&self, host: Option<&str>) -> Result<Vec<String>, String> {
+        self.store
+            .rpc_get_router_ids(host)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn sync_routers(&self, router_ids: Option<&[String]>) -> Result<Vec<Value>, String> {
+        self.store
+            .rpc_sync_routers(router_ids)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn update_floatingip_statuses(
+        &self,
+        router_id: &str,
+        statuses: &[(String, String)],
+    ) -> Result<usize, String> {
+        self.store
+            .rpc_update_floatingip_statuses(router_id, statuses)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn get_service_plugin_list(&self) -> Result<Vec<String>, String> {
+        Ok(crate::rpc_helpers::build_service_plugin_list(true, true, true, true, true)
+            .into_iter()
+            .map(String::from)
+            .collect())
+    }
+
+    async fn get_external_network_id(&self) -> Result<Option<String>, String> {
+        self.store
+            .rpc_get_external_network_id()
+            .await
+            .map_err(|e| e.to_string())
+    }
 }
 
 pub fn build_neutron_rpc_bindings(exchange: &str, host: &str) -> Vec<QueueBinding> {
-    vec![
-        QueueBinding {
-            queue_name: Q_PLUGIN_TOPIC.to_string(),
+    let topics = [
+        Q_PLUGIN_TOPIC,
+        Q_REPORTS_TOPIC,
+        Q_DHCP_PLUGIN_TOPIC,
+        Q_L3_PLUGIN_TOPIC,
+    ];
+    let mut bindings = Vec::with_capacity(topics.len() * 3);
+    for topic in topics {
+        bindings.push(QueueBinding {
+            queue_name: topic.to_string(),
             exchange: exchange.to_string(),
-            routing_key: Q_PLUGIN_TOPIC.to_string(),
+            routing_key: topic.to_string(),
             is_fanout: false,
-        },
-        QueueBinding {
-            queue_name: format!("{Q_PLUGIN_TOPIC}.{host}"),
+        });
+        bindings.push(QueueBinding {
+            queue_name: format!("{topic}.{host}"),
             exchange: exchange.to_string(),
-            routing_key: format!("{Q_PLUGIN_TOPIC}.{host}"),
+            routing_key: format!("{topic}.{host}"),
             is_fanout: false,
-        },
-        QueueBinding {
-            queue_name: format!("{Q_PLUGIN_TOPIC}_fanout"),
-            exchange: format!("{Q_PLUGIN_TOPIC}_fanout"),
-            routing_key: Q_PLUGIN_TOPIC.to_string(),
+        });
+        bindings.push(QueueBinding {
+            queue_name: format!("{topic}_fanout"),
+            exchange: format!("{topic}_fanout"),
+            routing_key: topic.to_string(),
             is_fanout: true,
-        },
-        QueueBinding {
-            queue_name: Q_REPORTS_TOPIC.to_string(),
-            exchange: exchange.to_string(),
-            routing_key: Q_REPORTS_TOPIC.to_string(),
-            is_fanout: false,
-        },
-        QueueBinding {
-            queue_name: format!("{Q_REPORTS_TOPIC}.{host}"),
-            exchange: exchange.to_string(),
-            routing_key: format!("{Q_REPORTS_TOPIC}.{host}"),
-            is_fanout: false,
-        },
-        QueueBinding {
-            queue_name: format!("{Q_REPORTS_TOPIC}_fanout"),
-            exchange: format!("{Q_REPORTS_TOPIC}_fanout"),
-            routing_key: Q_REPORTS_TOPIC.to_string(),
-            is_fanout: true,
-        },
-    ]
+        });
+    }
+    bindings
 }
 
 pub struct Ml2RpcDispatcher {
@@ -428,6 +536,202 @@ impl Ml2RpcDispatcher {
                     .await
                     .map_err(RpcError::Handler)?;
                 Ok(details.unwrap_or(Value::Null))
+            }
+            // --- q-dhcp-plugin ---
+            "get_active_networks" => {
+                let host = args.get("host").and_then(Value::as_str);
+                let nets = self
+                    .backend
+                    .get_active_networks(host)
+                    .await
+                    .map_err(RpcError::Handler)?;
+                let ids: Vec<Value> = nets
+                    .into_iter()
+                    .filter_map(|n| n.get("id").cloned())
+                    .collect();
+                Ok(Value::Array(ids))
+            }
+            "get_active_networks_info" => {
+                let host = args.get("host").and_then(Value::as_str);
+                let enable_dhcp = if args
+                    .get("enable_dhcp_filter")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true)
+                {
+                    Some(true)
+                } else {
+                    None
+                };
+                let nets = self
+                    .backend
+                    .get_active_networks(host)
+                    .await
+                    .map_err(RpcError::Handler)?;
+                let mut out = Vec::with_capacity(nets.len());
+                for net in nets {
+                    if let Some(net_id) = net.get("id").and_then(Value::as_str) {
+                        if let Some(info) = self
+                            .backend
+                            .get_network_info(net_id, enable_dhcp)
+                            .await
+                            .map_err(RpcError::Handler)?
+                        {
+                            out.push(info);
+                        }
+                    }
+                }
+                Ok(Value::Array(out))
+            }
+            "get_network_info" => {
+                let net_id = args
+                    .get("network_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        RpcError::InvalidArgs("get_network_info requires network_id".into())
+                    })?;
+                let enable_dhcp = match args.get("enable_dhcp") {
+                    Some(Value::Null) => None,
+                    Some(Value::Bool(b)) => Some(*b),
+                    None => Some(true),
+                    Some(_) => {
+                        return Err(RpcError::InvalidArgs(
+                            "get_network_info enable_dhcp must be bool or null".into(),
+                        ));
+                    }
+                };
+                let info = self
+                    .backend
+                    .get_network_info(net_id, enable_dhcp)
+                    .await
+                    .map_err(RpcError::Handler)?;
+                Ok(info.unwrap_or(Value::Null))
+            }
+            "create_dhcp_port" => {
+                let host = args
+                    .get("host")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| RpcError::InvalidArgs("create_dhcp_port requires host".into()))?;
+                let port = args
+                    .get("port")
+                    .ok_or_else(|| RpcError::InvalidArgs("create_dhcp_port requires port".into()))?;
+                let created = self
+                    .backend
+                    .create_dhcp_port(host, port)
+                    .await
+                    .map_err(RpcError::Handler)?;
+                Ok(created.unwrap_or(Value::Null))
+            }
+            "update_dhcp_port" => {
+                let host = args
+                    .get("host")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| RpcError::InvalidArgs("update_dhcp_port requires host".into()))?;
+                let port_id = args
+                    .get("port_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        RpcError::InvalidArgs("update_dhcp_port requires port_id".into())
+                    })?;
+                let port = args
+                    .get("port")
+                    .ok_or_else(|| RpcError::InvalidArgs("update_dhcp_port requires port".into()))?;
+                let updated = self
+                    .backend
+                    .update_dhcp_port(host, port_id, port)
+                    .await
+                    .map_err(RpcError::Handler)?;
+                Ok(updated.unwrap_or(Value::Null))
+            }
+            "release_dhcp_port" => {
+                let network_id = args
+                    .get("network_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        RpcError::InvalidArgs("release_dhcp_port requires network_id".into())
+                    })?;
+                let device_id = args
+                    .get("device_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        RpcError::InvalidArgs("release_dhcp_port requires device_id".into())
+                    })?;
+                let _ = self
+                    .backend
+                    .release_dhcp_port(network_id, device_id)
+                    .await
+                    .map_err(RpcError::Handler)?;
+                Ok(json!(null))
+            }
+            // --- q-l3-plugin ---
+            "get_router_ids" => {
+                let host = args.get("host").and_then(Value::as_str);
+                let ids = self
+                    .backend
+                    .get_router_ids(host)
+                    .await
+                    .map_err(RpcError::Handler)?;
+                Ok(json!(ids))
+            }
+            "sync_routers" => {
+                let router_ids: Option<Vec<String>> = match args.get("router_ids") {
+                    Some(Value::Array(arr)) => Some(
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(String::from)
+                            .collect(),
+                    ),
+                    Some(Value::Null) | None => None,
+                    Some(_) => {
+                        return Err(RpcError::InvalidArgs(
+                            "sync_routers router_ids must be an array or null".into(),
+                        ));
+                    }
+                };
+                let routers = self
+                    .backend
+                    .sync_routers(router_ids.as_deref())
+                    .await
+                    .map_err(RpcError::Handler)?;
+                Ok(Value::Array(routers))
+            }
+            "update_floatingip_statuses" => {
+                let router_id = args
+                    .get("router_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        RpcError::InvalidArgs(
+                            "update_floatingip_statuses requires router_id".into(),
+                        )
+                    })?;
+                let fip_statuses_val = args.get("fip_statuses").ok_or_else(|| {
+                    RpcError::InvalidArgs(
+                        "update_floatingip_statuses requires fip_statuses".into(),
+                    )
+                })?;
+                let statuses = crate::rpc_helpers::parse_fip_statuses(fip_statuses_val)
+                    .map_err(RpcError::InvalidArgs)?;
+                let _ = self
+                    .backend
+                    .update_floatingip_statuses(router_id, &statuses)
+                    .await
+                    .map_err(RpcError::Handler)?;
+                Ok(json!(null))
+            }
+            "get_service_plugin_list" => {
+                let plugins = self
+                    .backend
+                    .get_service_plugin_list()
+                    .await
+                    .map_err(RpcError::Handler)?;
+                Ok(json!(plugins))
+            }
+            "get_external_network_id" => {
+                let ext_id = self
+                    .backend
+                    .get_external_network_id()
+                    .await
+                    .map_err(RpcError::Handler)?;
+                Ok(ext_id.map(Value::String).unwrap_or(Value::Null))
             }
             other => Err(RpcError::UnknownMethod(other.to_string())),
         }

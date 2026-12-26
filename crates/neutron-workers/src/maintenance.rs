@@ -22,6 +22,9 @@ pub struct MaintenanceReport {
     pub missing_routers: Vec<String>,
     pub status_mismatches: Vec<(String, String, String)>, // (port_id, db_status, target_status)
     pub chassis_missing_segment_mappings: Vec<(String, String)>, // (segment_id, host)
+    pub missing_qos_ports: Vec<String>,
+    pub missing_trunk_subports: Vec<(String, String, i32)>, // (subport_id, parent_port_id, vlan_tag)
+    pub missing_port_forwardings: Vec<String>, // pf_id missing expected OVN Load_Balancer
     pub segment_host_mappings_updated: usize,
     pub port_statuses_updated: usize,
     pub stale_hash_ring_removed: u64,
@@ -34,9 +37,14 @@ pub struct MaintenanceSnapshot {
     pub db_routers: Vec<(String, String)>,        // (id, status)
     pub db_segments: Vec<(String, String, Option<String>)>, // (segment_id, network_id, physnet)
     pub db_segment_host_mappings: Vec<(String, String)>, // (segment_id, host)
+    pub db_qos_ports: Vec<(String, String)>,      // (port_id, network_id)
+    pub db_subports: Vec<(String, String, i32)>,  // (subport_id, parent_port_id, vlan_tag)
+    pub db_port_forwardings: Vec<(String, String, String, i32, i32)>, // (pf_id, fip_id, proto, ext_start, ext_end)
     pub ovn_nb_switches: Vec<Value>,
     pub ovn_nb_ports: Vec<Value>,
     pub ovn_nb_routers: Vec<Value>,
+    pub ovn_nb_qos_rows: Vec<Value>,
+    pub ovn_nb_load_balancers: Vec<Value>,
     pub ovn_sb_chassis: Vec<Value>,
 }
 
@@ -137,6 +145,73 @@ pub fn compute_maintenance_diff(snap: &MaintenanceSnapshot) -> MaintenanceReport
         }
     }
 
+    // QoS reconciliation check: ensure ports with effective QoS policies have
+    // either an OVN QoS row (`external_ids["neutron:port_id"]`) or LSP `qos_*` options.
+    let mut ovn_qos_port_ids: HashSet<String> = snap
+        .ovn_nb_qos_rows
+        .iter()
+        .filter_map(|r| {
+            r.get("external_ids")
+                .and_then(|m| ovsdb_map_get(m, "neutron:port_id"))
+                .map(str::to_string)
+        })
+        .collect();
+    for p in &snap.ovn_nb_ports {
+        if let Some(name) = p.get("name").and_then(Value::as_str) {
+            if let Some(opts) = p.get("options") {
+                if ovsdb_map_get(opts, "qos_max_rate").is_some()
+                    || ovsdb_map_get(opts, "qos_min_rate").is_some()
+                {
+                    ovn_qos_port_ids.insert(name.to_string());
+                }
+            }
+        }
+    }
+    for (port_id, _net_id) in &snap.db_qos_ports {
+        if !ovn_qos_port_ids.contains(port_id) {
+            report.missing_qos_ports.push(port_id.clone());
+        }
+    }
+
+    // Trunk subport reconciliation check: ensure `parent_name` and `tag_request` match DB.
+    let mut nb_port_trunk: HashMap<String, (Option<String>, Option<i64>)> = HashMap::new();
+    for p in &snap.ovn_nb_ports {
+        if let Some(name) = p.get("name").and_then(Value::as_str) {
+            let parent = p.get("parent_name").and_then(Value::as_str).map(str::to_string);
+            let tag = p.get("tag_request").and_then(Value::as_i64);
+            nb_port_trunk.insert(name.to_string(), (parent, tag));
+        }
+    }
+    for (subport_id, parent_id, vlan_tag) in &snap.db_subports {
+        let ok = match nb_port_trunk.get(subport_id) {
+            Some((Some(p), Some(t))) => p == parent_id && *t == i64::from(*vlan_tag),
+            _ => false,
+        };
+        if !ok {
+            report
+                .missing_trunk_subports
+                .push((subport_id.clone(), parent_id.clone(), *vlan_tag));
+        }
+    }
+
+    // Port forwarding reconciliation check: ensure expected OVN Load_Balancer exists.
+    let lb_names: HashSet<String> = snap
+        .ovn_nb_load_balancers
+        .iter()
+        .filter_map(|lb| lb.get("name").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    for (pf_id, fip_id, proto, ext_start, ext_end) in &snap.db_port_forwardings {
+        let norm_proto = proto.trim().to_ascii_lowercase();
+        let expected_name = if ext_start == ext_end {
+            neutron_ovn::pf_lb_name(fip_id, &norm_proto, None)
+        } else {
+            neutron_ovn::pf_lb_name(fip_id, &norm_proto, Some(*ext_start))
+        };
+        if !lb_names.contains(&expected_name) {
+            report.missing_port_forwardings.push(pf_id.clone());
+        }
+    }
+
     report
 }
 
@@ -196,6 +271,35 @@ impl MaintenanceBackend for LiveMaintenanceBackend {
             .into_iter()
             .map(|m| (m.segment_id, m.host))
             .collect();
+        let db_qos_ports = self
+            .store
+            .list_ports_with_effective_qos()
+            .await
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|(port_id, net_id, _pol)| (port_id, net_id))
+            .collect();
+        let db_subports = self
+            .store
+            .list_all_subports_with_parent()
+            .await
+            .map_err(|e| e.to_string())?;
+        let db_port_forwardings = self
+            .store
+            .list_all_port_forwardings_with_fip()
+            .await
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter_map(|pf| {
+                Some((
+                    pf.get("id")?.as_str()?.to_string(),
+                    pf.get("floatingip_id")?.as_str()?.to_string(),
+                    pf.get("protocol")?.as_str()?.to_string(),
+                    pf.get("external_port_start")?.as_i64()? as i32,
+                    pf.get("external_port_end")?.as_i64()? as i32,
+                ))
+            })
+            .collect();
 
         let ovn_nb_switches = self
             .nb_client
@@ -204,12 +308,41 @@ impl MaintenanceBackend for LiveMaintenanceBackend {
             .map_err(|e| e.to_string())?;
         let ovn_nb_ports = self
             .nb_client
-            .list_logical_switch_ports(OVN_NB_DB)
+            .select(
+                OVN_NB_DB,
+                "Logical_Switch_Port",
+                vec![],
+                Some(vec![
+                    "_uuid",
+                    "name",
+                    "type",
+                    "up",
+                    "options",
+                    "parent_name",
+                    "tag_request",
+                    "external_ids",
+                ]),
+            )
             .await
             .map_err(|e| e.to_string())?;
         let ovn_nb_routers = self
             .nb_client
             .list_logical_routers(OVN_NB_DB)
+            .await
+            .map_err(|e| e.to_string())?;
+        let ovn_nb_qos_rows = self
+            .nb_client
+            .select(OVN_NB_DB, "QoS", vec![], Some(vec!["_uuid", "external_ids"]))
+            .await
+            .map_err(|e| e.to_string())?;
+        let ovn_nb_load_balancers = self
+            .nb_client
+            .select(
+                OVN_NB_DB,
+                "Load_Balancer",
+                vec![],
+                Some(vec!["_uuid", "name", "external_ids"]),
+            )
             .await
             .map_err(|e| e.to_string())?;
         let ovn_sb_chassis = self
@@ -224,9 +357,14 @@ impl MaintenanceBackend for LiveMaintenanceBackend {
             db_routers,
             db_segments,
             db_segment_host_mappings,
+            db_qos_ports,
+            db_subports,
+            db_port_forwardings,
             ovn_nb_switches,
             ovn_nb_ports,
             ovn_nb_routers,
+            ovn_nb_qos_rows,
+            ovn_nb_load_balancers,
             ovn_sb_chassis,
         })
     }
@@ -285,11 +423,17 @@ pub async fn run_maintenance_cycle(
     if !report.missing_switches.is_empty()
         || !report.missing_ports.is_empty()
         || !report.missing_routers.is_empty()
+        || !report.missing_qos_ports.is_empty()
+        || !report.missing_trunk_subports.is_empty()
+        || !report.missing_port_forwardings.is_empty()
     {
         warn!(
             missing_switches = report.missing_switches.len(),
             missing_ports = report.missing_ports.len(),
             missing_routers = report.missing_routers.len(),
+            missing_qos_ports = report.missing_qos_ports.len(),
+            missing_trunk_subports = report.missing_trunk_subports.len(),
+            missing_port_forwardings = report.missing_port_forwardings.len(),
             "Detected Neutron MariaDB vs OVN NB drift"
         );
     }
