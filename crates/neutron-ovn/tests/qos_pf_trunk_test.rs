@@ -1,12 +1,14 @@
 use neutron_ovn::ovsdb::{ovsdb_map, ovsdb_map_get};
 use neutron_ovn::{
-    OVN_QOS_DEFAULT_RULE_PRIORITY, OVN_QOS_FIP_RULE_PRIORITY, OvnPortQosSpec,
+    OVN_QOS_DEFAULT_RULE_PRIORITY, OVN_QOS_FIP_RULE_PRIORITY, OvnFipQosSpec, OvnPortQosSpec,
     OvnPortForwardingSpec, OvnQosBandwidthLimitRule, OvnQosDscpRule, OvnQosMinBandwidthRule,
-    OvnQosRuleSet, OvnSubPortSpec, PORT_FORWARDING_PLUGIN, TRUNK_SUBPORT_OWNER,
-    build_lsp_qos_options, build_port_forwarding_delete_ops, build_port_forwarding_upsert_ops,
-    build_port_qos_sync_ops, build_qos_row, build_qos_rule_match, build_trunk_subports_attach_ops,
-    build_trunk_subports_detach_ops, expand_port_forwarding_vips, format_endpoint,
-    merge_lsp_qos_options, normalize_pf_protocol, ovn_qos_direction, pf_lb_name,
+    OvnQosRuleSet, OvnRouterGwQosSpec, OvnSubPortSpec, PORT_FORWARDING_PLUGIN,
+    TRUNK_SUBPORT_OWNER, build_fip_qos_sync_ops, build_lsp_qos_options,
+    build_port_forwarding_delete_ops, build_port_forwarding_upsert_ops, build_port_qos_sync_ops,
+    build_qos_row, build_qos_row_with_match, build_qos_rule_match, build_router_gw_qos_sync_ops,
+    build_trunk_subports_attach_ops, build_trunk_subports_detach_ops,
+    expand_port_forwarding_vips, format_endpoint, merge_lsp_qos_options, normalize_pf_protocol,
+    ovn_qos_direction, pf_lb_name, pf_value_to_ovn_spec, qos_rules_from_policy_json,
     validate_dscp_mark, validate_subport_spec,
 };
 use serde_json::json;
@@ -552,5 +554,303 @@ fn trunk_subport_validation_attach_and_detach_ops() {
     assert_eq!(
         ovsdb_map_get(&detach[1]["mutations"][0][2], "neutron:device_owner"),
         Some("")
+    );
+}
+
+// ============================================================================
+// FIP QoS, Router GW QoS, and Shared Helper Tests
+// ============================================================================
+
+#[test]
+fn qos_row_with_match_and_shared_rule_helpers() {
+    let bw = OvnQosBandwidthLimitRule {
+        max_kbps: 2500,
+        max_burst_kbps: Some(250),
+        direction: "egress".into(),
+    };
+    let row = build_qos_row_with_match(
+        "egress",
+        "gw-port-1",
+        Some(&bw),
+        None,
+        Some("fip-1"),
+        Some("rtr-1"),
+        Some("198.51.100.10"),
+        Some("cr-lrp-gw-port-1"),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(row["priority"], OVN_QOS_FIP_RULE_PRIORITY);
+    assert_eq!(
+        row["match"],
+        "inport == \"gw-port-1\" && ip4.src == 198.51.100.10 && is_chassis_resident(\"cr-lrp-gw-port-1\")"
+    );
+    assert_eq!(ovsdb_map_get(&row["external_ids"], "neutron:fip_id"), Some("fip-1"));
+
+    let rules = vec![
+        json!({ "type": "bandwidth_limit", "max_kbps": 1000, "max_burst_kbps": 100, "direction": "ingress" }),
+        json!({ "type": "dscp_marking", "dscp_mark": 18 }),
+        json!({ "type": "minimum_bandwidth", "min_kbps": 300 }),
+        json!({ "type": "packet_rate_limit", "max_kpps": 50 }),
+    ];
+    let parsed = qos_rules_from_policy_json(&rules);
+    assert_eq!(parsed.bandwidth_limits.len(), 1);
+    assert_eq!(parsed.bandwidth_limits[0].direction, "ingress");
+    assert_eq!(parsed.dscp_marks.len(), 1);
+    assert_eq!(parsed.min_bandwidths.len(), 1);
+    assert_eq!(parsed.min_bandwidths[0].direction, "egress");
+
+    let pf_val = json!({
+        "id": "pf-9",
+        "internal_port_id": "p-int",
+        "internal_ip_address": "10.0.0.9",
+        "internal_port": 80,
+        "external_port": 8080,
+        "protocol": "udp"
+    });
+    let spec = pf_value_to_ovn_spec(&pf_val, "fip-9", "198.51.100.9", "rtr-9");
+    assert_eq!(spec.pf_id, "pf-9");
+    assert_eq!(spec.floatingip_id, "fip-9");
+    assert_eq!(spec.floating_ip_address, "198.51.100.9");
+    assert_eq!(spec.router_id, "rtr-9");
+    assert_eq!(spec.internal_port_start, 80);
+    assert_eq!(spec.internal_port_end, 80);
+    assert_eq!(spec.external_port_start, 8080);
+    assert_eq!(spec.external_port_end, 8080);
+    assert_eq!(spec.protocol, "udp");
+}
+
+#[test]
+fn fip_qos_sync_ops_handles_non_dvr_dvr_cleanup_and_validation() {
+    let existing = vec![
+        json!({
+            "_uuid": ["uuid", "q-fip-own"],
+            "external_ids": ["map", [["neutron:fip_id", "fip-1"]]]
+        }),
+        json!({
+            "_uuid": ["uuid", "q-fip-other"],
+            "external_ids": ["map", [["neutron:fip_id", "fip-other"]]]
+        }),
+    ];
+    let rules = OvnQosRuleSet {
+        bandwidth_limits: vec![
+            OvnQosBandwidthLimitRule {
+                max_kbps: 5000,
+                max_burst_kbps: Some(500),
+                direction: "egress".into(),
+            },
+            OvnQosBandwidthLimitRule {
+                max_kbps: 8000,
+                max_burst_kbps: None,
+                direction: "ingress".into(),
+            },
+        ],
+        dscp_marks: vec![OvnQosDscpRule { dscp_mark: 24 }],
+        min_bandwidths: vec![],
+    };
+
+    // Non-DVR uses cr-lrp-<gw_port_id>
+    let spec_central = OvnFipQosSpec {
+        fip_id: "fip-1".into(),
+        network_id: "ext-net".into(),
+        router_id: Some("rtr-1".into()),
+        gw_port_id: Some("gw-1".into()),
+        floating_ip_address: "203.0.113.20".into(),
+        fixed_port_id: Some("vm-port-1".into()),
+        is_distributed: false,
+        rules: rules.clone(),
+    };
+    let ops = build_fip_qos_sync_ops(&spec_central, &existing).unwrap();
+    assert!(ops.iter().any(|op| op["op"] == "delete" && op["where"] == json!([["_uuid", "==", ["uuid", "q-fip-own"]]])));
+    assert!(!ops.iter().any(|op| op["where"] == json!([["_uuid", "==", ["uuid", "q-fip-other"]]])));
+    let inserts: Vec<_> = ops.iter().filter(|op| op["op"] == "insert" && op["table"] == "QoS").collect();
+    assert_eq!(inserts.len(), 2);
+    assert_eq!(inserts[0]["row"]["priority"], OVN_QOS_FIP_RULE_PRIORITY);
+    assert_eq!(
+        inserts[0]["row"]["match"],
+        "inport == \"gw-1\" && ip4.src == 203.0.113.20 && is_chassis_resident(\"cr-lrp-gw-1\")"
+    );
+    assert_eq!(inserts[0]["row"]["action"], json!(["map", [["dscp", 24]]]));
+    assert_eq!(
+        inserts[1]["row"]["match"],
+        "outport == \"gw-1\" && ip4.dst == 203.0.113.20 && is_chassis_resident(\"cr-lrp-gw-1\")"
+    );
+    assert_eq!(inserts[1]["row"]["action"], json!(["map", []]));
+
+    // DVR uses fixed_port_id as resident port
+    let spec_dvr = OvnFipQosSpec {
+        is_distributed: true,
+        ..spec_central.clone()
+    };
+    let dvr_ops = build_fip_qos_sync_ops(&spec_dvr, &[]).unwrap();
+    let dvr_egress = dvr_ops.iter().find(|op| op["op"] == "insert" && op["row"]["direction"] == "from-lport").unwrap();
+    assert_eq!(
+        dvr_egress["row"]["match"],
+        "inport == \"gw-1\" && ip4.src == 203.0.113.20 && is_chassis_resident(\"vm-port-1\")"
+    );
+
+    // Clear-only (empty rules or missing router_id/gw_port_id) deletes old row without inserting
+    let clear_ops = build_fip_qos_sync_ops(
+        &OvnFipQosSpec {
+            rules: OvnQosRuleSet::default(),
+            ..spec_central.clone()
+        },
+        &existing,
+    )
+    .unwrap();
+    assert_eq!(clear_ops.len(), 2);
+    assert_eq!(clear_ops[1]["op"], "delete");
+
+    let no_router_ops = build_fip_qos_sync_ops(
+        &OvnFipQosSpec {
+            router_id: None,
+            ..spec_central.clone()
+        },
+        &existing,
+    )
+    .unwrap();
+    assert_eq!(no_router_ops.len(), 2);
+
+    // Empty identifiers produce no ops
+    assert!(
+        build_fip_qos_sync_ops(
+            &OvnFipQosSpec {
+                fip_id: " ".into(),
+                ..spec_central.clone()
+            },
+            &existing,
+        )
+        .unwrap()
+        .is_empty()
+    );
+    assert!(
+        build_fip_qos_sync_ops(
+            &OvnFipQosSpec {
+                network_id: "".into(),
+                ..spec_central.clone()
+            },
+            &existing,
+        )
+        .unwrap()
+        .is_empty()
+    );
+
+    // Invalid direction fails loudly
+    assert!(
+        build_fip_qos_sync_ops(
+            &OvnFipQosSpec {
+                rules: OvnQosRuleSet {
+                    bandwidth_limits: vec![OvnQosBandwidthLimitRule {
+                        max_kbps: 100,
+                        max_burst_kbps: None,
+                        direction: "diagonal".into(),
+                    }],
+                    ..Default::default()
+                },
+                ..spec_central
+            },
+            &[],
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn router_gw_qos_sync_ops_handles_upsert_clear_and_validation() {
+    let existing = vec![
+        json!({
+            "_uuid": ["uuid", "q-rtr-own"],
+            "external_ids": ["map", [["neutron:router_id", "rtr-1"]]]
+        }),
+        json!({
+            "_uuid": ["uuid", "q-rtr-other"],
+            "external_ids": ["map", [["neutron:router_id", "rtr-other"]]]
+        }),
+    ];
+    let spec = OvnRouterGwQosSpec {
+        router_id: "rtr-1".into(),
+        gw_port_id: Some("gw-port-1".into()),
+        gw_network_id: Some("ext-net".into()),
+        rules: OvnQosRuleSet {
+            bandwidth_limits: vec![
+                OvnQosBandwidthLimitRule {
+                    max_kbps: 10000,
+                    max_burst_kbps: Some(1000),
+                    direction: "egress".into(),
+                },
+                OvnQosBandwidthLimitRule {
+                    max_kbps: 20000,
+                    max_burst_kbps: None,
+                    direction: "ingress".into(),
+                },
+            ],
+            dscp_marks: vec![OvnQosDscpRule { dscp_mark: 46 }],
+            min_bandwidths: vec![],
+        },
+    };
+    let ops = build_router_gw_qos_sync_ops(&spec, &existing).unwrap();
+    assert!(ops.iter().any(|op| op["op"] == "delete" && op["where"] == json!([["_uuid", "==", ["uuid", "q-rtr-own"]]])));
+    assert!(!ops.iter().any(|op| op["where"] == json!([["_uuid", "==", ["uuid", "q-rtr-other"]]])));
+    let inserts: Vec<_> = ops.iter().filter(|op| op["op"] == "insert" && op["table"] == "QoS").collect();
+    assert_eq!(inserts.len(), 2);
+    assert_eq!(inserts[0]["row"]["priority"], OVN_QOS_DEFAULT_RULE_PRIORITY);
+    assert_eq!(inserts[0]["row"]["match"], "inport == \"gw-port-1\"");
+    assert_eq!(inserts[0]["row"]["action"], json!(["map", [["dscp", 46]]]));
+    assert_eq!(ovsdb_map_get(&inserts[0]["row"]["external_ids"], "neutron:router_id"), Some("rtr-1"));
+    assert_eq!(inserts[1]["row"]["match"], "outport == \"gw-port-1\"");
+    assert_eq!(inserts[1]["row"]["action"], json!(["map", []]));
+
+    // Clear when gw_port_id missing or rules empty
+    let clear_ops = build_router_gw_qos_sync_ops(
+        &OvnRouterGwQosSpec {
+            gw_port_id: None,
+            ..spec.clone()
+        },
+        &existing,
+    )
+    .unwrap();
+    assert_eq!(clear_ops.len(), 2);
+    assert_eq!(clear_ops[1]["op"], "delete");
+
+    // Empty when gw_network_id missing or router_id blank
+    assert!(
+        build_router_gw_qos_sync_ops(
+            &OvnRouterGwQosSpec {
+                gw_network_id: None,
+                ..spec.clone()
+            },
+            &existing,
+        )
+        .unwrap()
+        .is_empty()
+    );
+    assert!(
+        build_router_gw_qos_sync_ops(
+            &OvnRouterGwQosSpec {
+                router_id: " ".into(),
+                ..spec.clone()
+            },
+            &existing,
+        )
+        .unwrap()
+        .is_empty()
+    );
+
+    // Invalid direction rejected
+    assert!(
+        build_router_gw_qos_sync_ops(
+            &OvnRouterGwQosSpec {
+                rules: OvnQosRuleSet {
+                    min_bandwidths: vec![OvnQosMinBandwidthRule {
+                        min_kbps: 100,
+                        direction: "invalid".into(),
+                    }],
+                    ..Default::default()
+                },
+                ..spec
+            },
+            &[],
+        )
+        .is_err()
     );
 }
