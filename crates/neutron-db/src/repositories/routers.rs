@@ -16,11 +16,13 @@ impl NeutronStore {
                     sa.revision_number, sa.description, sa.created_at, sa.updated_at,
                     rea.distributed, rea.ha, rea.availability_zone_hints,
                     rea.enable_default_route_ecmp, rea.enable_default_route_bfd,
-                    p.network_id AS gw_network_id
+                    p.network_id AS gw_network_id,
+                    qrg.policy_id AS gw_qos_policy_id
              FROM routers r
              JOIN standardattributes sa ON sa.id = r.standard_attr_id
              LEFT JOIN router_extra_attributes rea ON rea.router_id = r.id
              LEFT JOIN ports p ON p.id = r.gw_port_id
+             LEFT JOIN qos_router_gw_policy_bindings qrg ON qrg.router_id = r.id
              ORDER BY sa.created_at DESC, r.id",
         )
         .fetch_all(&self.pool)
@@ -60,13 +62,20 @@ impl NeutronStore {
             let std_id: i64 = r.try_get("standard_attr_id")?;
             let gw_port_id: Option<String> = r.try_get("gw_port_id")?;
             let gw_net_id: Option<String> = r.try_get("gw_network_id")?;
+            let gw_qos_policy_id: Option<String> = r.try_get("gw_qos_policy_id")?;
             let enable_snat = r.try_get::<Option<i8>, _>("enable_snat")?.unwrap_or(1) != 0;
             let external_gateway_info = match (&gw_port_id, &gw_net_id) {
-                (Some(gpid), Some(gnid)) => Some(json!({
-                    "network_id": gnid,
-                    "enable_snat": enable_snat,
-                    "external_fixed_ips": ips_by_port.get(gpid).cloned().unwrap_or_default()
-                })),
+                (Some(gpid), Some(gnid)) => {
+                    let mut gw_obj = json!({
+                        "network_id": gnid,
+                        "enable_snat": enable_snat,
+                        "external_fixed_ips": ips_by_port.get(gpid).cloned().unwrap_or_default()
+                    });
+                    if let Some(ref qid) = gw_qos_policy_id {
+                        gw_obj["qos_policy_id"] = json!(qid);
+                    }
+                    Some(gw_obj)
+                }
                 _ => None,
             };
             let az_raw: Option<String> = r.try_get("availability_zone_hints")?;
@@ -183,6 +192,14 @@ impl NeutronStore {
             .bind(gpid)
             .execute(&self.pool)
             .await;
+            if let Some(qid) = external_gateway_info
+                .and_then(|gw| gw.get("qos_policy_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                self.set_router_gw_qos_policy(&id, Some(qid)).await?;
+            }
         }
 
         self.get_router(&id).await
@@ -251,7 +268,15 @@ impl NeutronStore {
                     .execute(&self.pool)
                     .await;
                     new_gw_port_id = Some(gw_port.id);
+                    let qos_opt = gw
+                        .get("qos_policy_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    self.set_router_gw_qos_policy(id, qos_opt).await?;
                 }
+            } else {
+                self.set_router_gw_qos_policy(id, None).await?;
             }
         }
 
@@ -455,6 +480,10 @@ impl NeutronStore {
             .bind(id)
             .execute(&self.pool)
             .await?;
+        sqlx::query::<MySql>("DELETE FROM qos_router_gw_policy_bindings WHERE router_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
         sqlx::query::<MySql>("DELETE FROM routers WHERE id = ?")
             .bind(id)
             .execute(&self.pool)
@@ -655,12 +684,62 @@ impl NeutronStore {
         self.get_floatingip(id).await
     }
 
+    pub async fn set_router_gw_qos_policy(
+        &self,
+        router_id: &str,
+        qos_policy_id: Option<&str>,
+    ) -> Result<(), DbError> {
+        sqlx::query::<MySql>("DELETE FROM qos_router_gw_policy_bindings WHERE router_id = ?")
+            .bind(router_id)
+            .execute(&self.pool)
+            .await?;
+        if let Some(pid) = qos_policy_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let _ = self.get_qos_policy(pid).await?;
+            sqlx::query::<MySql>(
+                "INSERT INTO qos_router_gw_policy_bindings (policy_id, router_id) VALUES (?, ?)",
+            )
+            .bind(pid)
+            .bind(router_id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_conflict)?;
+        }
+        Ok(())
+    }
+
+    pub async fn set_floatingip_qos_policy(
+        &self,
+        fip_id: &str,
+        qos_policy_id: Option<&str>,
+    ) -> Result<(), DbError> {
+        sqlx::query::<MySql>("DELETE FROM qos_fip_policy_bindings WHERE fip_id = ?")
+            .bind(fip_id)
+            .execute(&self.pool)
+            .await?;
+        if let Some(pid) = qos_policy_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let _ = self.get_qos_policy(pid).await?;
+            sqlx::query::<MySql>(
+                "INSERT INTO qos_fip_policy_bindings (policy_id, fip_id) VALUES (?, ?)",
+            )
+            .bind(pid)
+            .bind(fip_id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_conflict)?;
+        }
+        Ok(())
+    }
+
     pub async fn delete_floatingip(&self, id: &str) -> Result<FloatingIpRecord, DbError> {
         let cur = self.get_floatingip(id).await?;
         let _ = sqlx::query::<MySql>("DELETE FROM portforwardings WHERE floatingip_id = ?")
             .bind(id)
             .execute(&self.pool)
             .await;
+        sqlx::query::<MySql>("DELETE FROM qos_fip_policy_bindings WHERE fip_id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
         sqlx::query::<MySql>("DELETE FROM floatingips WHERE id = ?")
             .bind(id)
             .execute(&self.pool)

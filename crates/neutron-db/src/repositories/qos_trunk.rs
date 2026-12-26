@@ -240,6 +240,7 @@ impl NeutronStore {
             ("qos_network_policy_bindings", "network"),
             ("qos_port_policy_bindings", "port"),
             ("qos_fip_policy_bindings", "floatingip"),
+            ("qos_router_gw_policy_bindings", "router"),
         ] {
             let cnt: i64 =
                 sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {tbl} WHERE policy_id = ?"))
