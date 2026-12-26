@@ -246,9 +246,71 @@ fn ovsdb_tls_config_from_opts_and_client_metadata() {
     assert!(ssl_dbg.contains("Ssl"));
 
     // Empty scheme values are dropped cleanly
-    let empty_ssl = OvsdbClient::new(vec!["ssl:".into(), "tcp:".into(), "   ".into()]);
+    let empty_ssl = OvsdbClient::new(vec!["ssl:".into(), "tcp:".into(), "unix:".into(), "   ".into()]);
     assert!(!empty_ssl.is_configured());
     assert!(!empty_ssl.has_tls_endpoints());
+
+    // Unrecognized schemes and URL-style `://` endpoints are rejected instead of defaulting to TCP
+    for bad in [
+        "udp://127.0.0.1:6641",
+        "udp:127.0.0.1:6641",
+        "udp:6641",
+        "http://127.0.0.1:6641",
+        "http:127.0.0.1:6641",
+        "https://127.0.0.1:6641",
+        "tcp://127.0.0.1:6641",
+        "ssl://127.0.0.1:6642",
+        "ptcp:6641",
+        "pssl:6642",
+        "punix:/tmp/ovsdb.sock",
+        "foo:bar",
+        "bare-host-no-port",
+        "[::1]:notaport",
+        ":6641",
+    ] {
+        let c = OvsdbClient::new(vec![bad.into()]);
+        assert!(!c.is_configured(), "endpoint {bad:?} must be rejected");
+    }
+
+    // Supported explicit schemes and bare host:port endpoints are accepted
+    for good in [
+        "tcp:127.0.0.1:6641",
+        "ssl:127.0.0.1:6642",
+        "unix:/run/ovn/ovnnb_db.sock",
+        "127.0.0.1:6641",
+        "[::1]:6641",
+    ] {
+        let c = OvsdbClient::new(vec![good.into()]);
+        assert!(c.is_configured(), "endpoint {good:?} must be accepted");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_endpoint_roundtrips_jsonrpc_over_domain_socket() {
+    use tokio::net::UnixListener;
+
+    let sock_path = std::env::temp_dir().join(format!("neutron_ovsdb_unix_{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&sock_path);
+    let listener = UnixListener::bind(&sock_path).unwrap();
+
+    tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            if n > 0 {
+                let resp = json!({"id": 1, "error": null, "result": [{"rows": [{"name": "neutron-net-unix"}]}]});
+                let _ = stream.write_all(&serde_json::to_vec(&resp).unwrap()).await;
+            }
+        }
+    });
+
+    let client = OvsdbClient::new(vec![format!("unix:{}", sock_path.display())]);
+    assert!(client.is_configured());
+    assert!(!client.has_tls_endpoints());
+    let rows = client.list_logical_switches("OVN_Northbound").await.unwrap();
+    let _ = std::fs::remove_file(&sock_path);
+    assert_eq!(rows, vec![json!({"name": "neutron-net-unix"})]);
 }
 
 #[tokio::test]

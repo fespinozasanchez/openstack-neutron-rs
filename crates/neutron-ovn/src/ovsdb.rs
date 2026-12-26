@@ -53,34 +53,63 @@ impl OvsdbTlsConfig {
 enum OvsdbEndpoint {
     Tcp(String),
     Ssl(String),
+    Unix(String),
 }
 
 impl OvsdbEndpoint {
     fn parse(raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || trimmed.contains("://") {
             return None;
         }
         if let Some(addr) = trimmed.strip_prefix("ssl:") {
+            let addr = addr.trim();
             if addr.is_empty() {
                 None
             } else {
                 Some(Self::Ssl(addr.to_string()))
             }
         } else if let Some(addr) = trimmed.strip_prefix("tcp:") {
+            let addr = addr.trim();
             if addr.is_empty() {
                 None
             } else {
                 Some(Self::Tcp(addr.to_string()))
             }
+        } else if let Some(path) = trimmed.strip_prefix("unix:") {
+            let path = path.trim();
+            if path.is_empty() {
+                None
+            } else {
+                Some(Self::Unix(path.to_string()))
+            }
+        } else if let Some(rest) = trimmed.strip_prefix('[') {
+            let (_host, after_bracket) = rest.split_once(']')?;
+            let port = after_bracket.strip_prefix(':')?;
+            if port.parse::<u16>().is_ok() {
+                Some(Self::Tcp(trimmed.to_string()))
+            } else {
+                None
+            }
+        } else if let Some((host, port)) = trimmed.split_once(':') {
+            let host_lower = host.to_ascii_lowercase();
+            let is_non_tcp_scheme = matches!(
+                host_lower.as_str(),
+                "udp" | "http" | "https" | "ws" | "wss" | "ftp" | "file" | "ptcp" | "pssl" | "punix"
+            );
+            if !host.is_empty() && !is_non_tcp_scheme && port.parse::<u16>().is_ok() {
+                Some(Self::Tcp(trimmed.to_string()))
+            } else {
+                None
+            }
         } else {
-            Some(Self::Tcp(trimmed.to_string()))
+            None
         }
     }
 
     fn addr(&self) -> &str {
         match self {
-            Self::Tcp(a) | Self::Ssl(a) => a.as_str(),
+            Self::Tcp(a) | Self::Ssl(a) | Self::Unix(a) => a.as_str(),
         }
     }
 
@@ -92,6 +121,7 @@ impl OvsdbEndpoint {
         match self {
             Self::Tcp(a) => format!("tcp:{a}"),
             Self::Ssl(a) => format!("ssl:{a}"),
+            Self::Unix(p) => format!("unix:{p}"),
         }
     }
 }
@@ -334,6 +364,24 @@ impl OvsdbClient {
                             OvnError::Connect(format!("TLS handshake failed for {label}: {e}"))
                         })?;
                 self.exchange_json(tls_stream, &label, &payload).await
+            }
+            OvsdbEndpoint::Unix(path) => {
+                #[cfg(unix)]
+                {
+                    let unix =
+                        tokio::time::timeout(self.timeout, tokio::net::UnixStream::connect(path))
+                            .await
+                            .map_err(|_| OvnError::Connect(format!("Timeout connecting to {label}")))?
+                            .map_err(|e| OvnError::Connect(format!("Connect {label} failed: {e}")))?;
+                    self.exchange_json(unix, &label, &payload).await
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = path;
+                    Err(OvnError::Connect(format!(
+                        "Unix sockets are not supported on this platform: {label}"
+                    )))
+                }
             }
         }
     }
