@@ -97,8 +97,8 @@ pub fn compute_maintenance_diff(snap: &MaintenanceSnapshot) -> MaintenanceReport
     }
 
     // Chassis <-> SegmentHostMapping parity (`ovn-bridge-mappings` -> physnet).
-    // Match upstream `ovsdb_monitor.py:176-177`: prefer `other_config`, falling back
-    // to legacy `external_ids` only when absent from `other_config`.
+    // Match upstream `ovsdb_monitor.py` semantics: prefer non-empty `other_config`,
+    // falling back to legacy `external_ids` only when `other_config` is absent or empty.
     let existing_shm: HashSet<(String, String)> = snap
         .db_segment_host_mappings
         .iter()
@@ -111,9 +111,11 @@ pub fn compute_maintenance_diff(snap: &MaintenanceSnapshot) -> MaintenanceReport
         let Some(mappings_str) = ch
             .get("other_config")
             .and_then(|oc| ovsdb_map_get(oc, "ovn-bridge-mappings"))
+            .filter(|s| !s.trim().is_empty())
             .or_else(|| {
                 ch.get("external_ids")
                     .and_then(|ext| ovsdb_map_get(ext, "ovn-bridge-mappings"))
+                    .filter(|s| !s.trim().is_empty())
             })
         else {
             continue;

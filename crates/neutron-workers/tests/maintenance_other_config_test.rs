@@ -47,11 +47,23 @@ fn maintenance_handles_multi_malformed_empty_and_absent_bridge_mappings() {
                 "hostname": "",
                 "other_config": ["map", [["ovn-bridge-mappings", "phys-a:br-a"]]]
             }),
-            // Empty string in other_config shadows legacy external_ids
+            // Empty string in other_config falls back to non-empty legacy external_ids
             json!({
                 "hostname": "hv-empty-oc",
                 "other_config": ["map", [["ovn-bridge-mappings", ""]]],
                 "external_ids": ["map", [["ovn-bridge-mappings", "phys-a:br-old"]]]
+            }),
+            // Whitespace-only other_config falls back to non-empty legacy external_ids
+            json!({
+                "hostname": "hv-ws-oc",
+                "other_config": ["map", [["ovn-bridge-mappings", "   "]]],
+                "external_ids": ["map", [["ovn-bridge-mappings", "phys-b:br-old"]]]
+            }),
+            // Empty string in both maps yields no mapping
+            json!({
+                "hostname": "hv-both-empty",
+                "other_config": ["map", [["ovn-bridge-mappings", ""]]],
+                "external_ids": ["map", [["ovn-bridge-mappings", ""]]]
             }),
             // Absent from both maps
             json!({
@@ -77,6 +89,8 @@ fn maintenance_handles_multi_malformed_empty_and_absent_bridge_mappings() {
     assert_eq!(
         report.chassis_missing_segment_mappings,
         vec![
+            ("seg-1".into(), "hv-empty-oc".into()),
+            ("seg-2".into(), "hv-ws-oc".into()),
             ("seg-1".into(), "hv-multi".into()),
             ("seg-2".into(), "hv-multi".into()),
             ("seg-2".into(), "hv-existing".into()),
