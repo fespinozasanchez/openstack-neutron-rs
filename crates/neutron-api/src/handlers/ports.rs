@@ -191,7 +191,7 @@ pub async fn create_port(
         })
         .unwrap_or_default();
 
-    let p = st
+    let mut p = st
         .db()?
         .create_port(
             pid,
@@ -212,6 +212,15 @@ pub async fn create_port(
         )
         .await?;
 
+    if let Some(qos_val) = req.get("qos_policy_id") {
+        let qos_id = if qos_val.is_null() { None } else { qos_val.as_str() };
+        if let Err(e) = st.db()?.set_port_qos_policy(&p.id, qos_id).await {
+            let _ = st.db()?.delete_port(&p.id).await;
+            return Err(ApiError::from(e));
+        }
+        p = st.db()?.get_port(&p.id).await?;
+    }
+
     if st.ml2.is_ovn_enabled() {
         let spec = build_ovn_port_spec(&st, &p).await;
         if let Err(e) = st.ovn.sync_port_create(&spec).await {
@@ -220,6 +229,12 @@ pub async fn create_port(
                 error!(port_id = %p.id, error = %rb_err, "Rollback delete_port failed");
             }
             return Err(ApiError::from(e));
+        }
+        if let Err(e) = crate::handlers::qos_trunk::sync_port_qos_to_ovn(&st, &p).await {
+            error!(port_id = %p.id, error = ?e, "OVN sync_port_qos failed; rolling back port");
+            let _ = st.ovn.sync_port_delete(&p.id, &p.network_id).await;
+            let _ = st.db()?.delete_port(&p.id).await;
+            return Err(e);
         }
         st.metrics.inc_ovn();
     }
@@ -282,7 +297,7 @@ pub async fn update_port(
                 .collect()
         });
 
-    let p = st
+    let mut p = st
         .db()?
         .update_port(
             &id,
@@ -299,11 +314,23 @@ pub async fn update_port(
         )
         .await?;
 
+    let qos_changed = if let Some(qos_val) = req.get("qos_policy_id") {
+        let qos_id = if qos_val.is_null() { None } else { qos_val.as_str() };
+        st.db()?.set_port_qos_policy(&p.id, qos_id).await?;
+        p = st.db()?.get_port(&p.id).await?;
+        true
+    } else {
+        false
+    };
+
     if st.ml2.is_ovn_enabled() {
         let spec = build_ovn_port_spec(&st, &p).await;
         if let Err(e) = st.ovn.sync_port_update(&spec).await {
             error!(port_id = %p.id, error = %e, "OVN sync_port_update failed");
             return Err(ApiError::from(e));
+        }
+        if qos_changed {
+            crate::handlers::qos_trunk::sync_port_qos_to_ovn(&st, &p).await?;
         }
         st.metrics.inc_ovn();
     }

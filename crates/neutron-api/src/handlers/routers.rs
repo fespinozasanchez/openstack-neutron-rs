@@ -890,6 +890,77 @@ pub async fn delete_floatingip(
 
 // --- Floating IP Port Forwardings ---
 
+/// Parses either an explicit integer port or a `"start:end"` (or `"port"`) range string.
+pub fn parse_port_range(
+    single: Option<i64>,
+    range_str: Option<&str>,
+    label: &str,
+) -> Result<Option<(i32, i32)>, ApiError> {
+    if let Some(raw) = range_str.map(str::trim).filter(|s| !s.is_empty()) {
+        let (start_s, end_s) = raw.split_once(':').unwrap_or((raw, raw));
+        let start = start_s
+            .trim()
+            .parse::<i32>()
+            .map_err(|_| ApiError::bad_request(format!("Invalid {label} range '{raw}'")))?;
+        let end = end_s
+            .trim()
+            .parse::<i32>()
+            .map_err(|_| ApiError::bad_request(format!("Invalid {label} range '{raw}'")))?;
+        if !(1..=65535).contains(&start) || !(1..=65535).contains(&end) || start > end {
+            return Err(ApiError::bad_request(format!(
+                "Invalid {label} range '{raw}' (must be 1..=65535 with start <= end)"
+            )));
+        }
+        return Ok(Some((start, end)));
+    }
+    if let Some(port) = single {
+        if !(1..=65535).contains(&port) {
+            return Err(ApiError::bad_request(format!(
+                "Invalid {label} {port} (must be 1..=65535)"
+            )));
+        }
+        return Ok(Some((port as i32, port as i32)));
+    }
+    Ok(None)
+}
+
+fn pf_json_to_ovn_spec(
+    pf: &Value,
+    fip_id: &str,
+    floating_ip_address: &str,
+    router_id: &str,
+) -> neutron_ovn::OvnPortForwardingSpec {
+    let i_start = pf["internal_port_start"]
+        .as_i64()
+        .or_else(|| pf["internal_port"].as_i64())
+        .unwrap_or(0) as i32;
+    let i_end = pf["internal_port_end"].as_i64().unwrap_or(i64::from(i_start)) as i32;
+    let e_start = pf["external_port_start"]
+        .as_i64()
+        .or_else(|| pf["external_port"].as_i64())
+        .unwrap_or(0) as i32;
+    let e_end = pf["external_port_end"].as_i64().unwrap_or(i64::from(e_start)) as i32;
+    neutron_ovn::OvnPortForwardingSpec {
+        pf_id: pf["id"].as_str().unwrap_or_default().to_string(),
+        floatingip_id: fip_id.to_string(),
+        floating_ip_address: floating_ip_address.to_string(),
+        router_id: router_id.to_string(),
+        internal_port_id: pf["internal_port_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        internal_ip_address: pf["internal_ip_address"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        internal_port_start: i_start,
+        internal_port_end: i_end,
+        external_port_start: e_start,
+        external_port_end: e_end,
+        protocol: pf["protocol"].as_str().unwrap_or("tcp").to_string(),
+    }
+}
+
 pub async fn list_port_forwardings(
     State(st): State<SharedState>,
     headers: HeaderMap,
@@ -941,17 +1012,47 @@ pub async fn create_port_forwarding(
     let req = body
         .get("port_forwarding")
         .ok_or_else(|| ApiError::bad_request("Missing 'port_forwarding' body"))?;
+    let proto = req["protocol"].as_str().unwrap_or("tcp");
+    let _ = neutron_ovn::normalize_pf_protocol(proto)
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let (i_start, i_end) = parse_port_range(
+        req["internal_port"].as_i64(),
+        req["internal_port_range"].as_str(),
+        "internal_port",
+    )?
+    .ok_or_else(|| ApiError::bad_request("Missing internal_port or internal_port_range"))?;
+    let (e_start, e_end) = parse_port_range(
+        req["external_port"].as_i64(),
+        req["external_port_range"].as_str(),
+        "external_port",
+    )?
+    .ok_or_else(|| ApiError::bad_request("Missing external_port or external_port_range"))?;
     let pf = st
         .db()?
-        .create_port_forwarding(
+        .create_port_forwarding_range(
             &fip_id,
             req["internal_port_id"].as_str().unwrap_or_default(),
-            req["protocol"].as_str().unwrap_or("tcp"),
+            proto,
             req["internal_ip_address"].as_str().unwrap_or_default(),
-            req["internal_port"].as_i64().unwrap_or(0) as i32,
-            req["external_port"].as_i64().unwrap_or(0) as i32,
+            i_start,
+            i_end,
+            e_start,
+            e_end,
         )
         .await?;
+    if st.ml2.is_ovn_enabled() {
+        if let Some(ref router_id) = fip.router_id {
+            let spec = pf_json_to_ovn_spec(&pf, &fip.id, &fip.floating_ip_address, router_id);
+            if let Err(e) = st.ovn.sync_port_forwarding_upsert(&spec).await {
+                error!(fip_id = %fip.id, pf_id = ?pf["id"], error = %e, "OVN sync_port_forwarding_upsert failed; rolling back");
+                if let Some(pf_id) = pf["id"].as_str() {
+                    let _ = st.db()?.delete_port_forwarding(&fip_id, pf_id).await;
+                }
+                return Err(ApiError::from(e));
+            }
+            st.metrics.inc_ovn();
+        }
+    }
     Ok((
         StatusCode::CREATED,
         standard_headers(),
@@ -970,21 +1071,54 @@ pub async fn update_port_forwarding(
     if !auth.is_owner(&fip.project_id) {
         return Err(ApiError::forbidden("Not allowed to update port forwarding on this floating IP"));
     }
+    let old_pf = st.db()?.get_port_forwarding(&fip_id, &pf_id).await?;
     let req = body
         .get("port_forwarding")
         .ok_or_else(|| ApiError::bad_request("Missing 'port_forwarding' body"))?;
+    if let Some(proto) = req["protocol"].as_str() {
+        let _ = neutron_ovn::normalize_pf_protocol(proto)
+            .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    }
+    let int_range = parse_port_range(
+        req["internal_port"].as_i64(),
+        req["internal_port_range"].as_str(),
+        "internal_port",
+    )?;
+    let ext_range = parse_port_range(
+        req["external_port"].as_i64(),
+        req["external_port_range"].as_str(),
+        "external_port",
+    )?;
     let pf = st
         .db()?
-        .update_port_forwarding(
+        .update_port_forwarding_range(
             &fip_id,
             &pf_id,
             req["internal_port_id"].as_str(),
             req["protocol"].as_str(),
             req["internal_ip_address"].as_str(),
-            req["internal_port"].as_i64().map(|v| v as i32),
-            req["external_port"].as_i64().map(|v| v as i32),
+            int_range.map(|(s, _)| s),
+            int_range.map(|(_, e)| e),
+            ext_range.map(|(s, _)| s),
+            ext_range.map(|(_, e)| e),
         )
         .await?;
+    if st.ml2.is_ovn_enabled() {
+        if let Some(ref router_id) = fip.router_id {
+            let old_spec =
+                pf_json_to_ovn_spec(&old_pf, &fip.id, &fip.floating_ip_address, router_id);
+            let new_spec = pf_json_to_ovn_spec(&pf, &fip.id, &fip.floating_ip_address, router_id);
+            if let Err(e) = st.ovn.sync_port_forwarding_delete(&old_spec).await {
+                error!(fip_id = %fip.id, pf_id = %pf_id, error = %e, "OVN sync_port_forwarding_delete failed during update");
+                return Err(ApiError::from(e));
+            }
+            if let Err(e) = st.ovn.sync_port_forwarding_upsert(&new_spec).await {
+                error!(fip_id = %fip.id, pf_id = %pf_id, error = %e, "OVN sync_port_forwarding_upsert failed during update");
+                return Err(ApiError::from(e));
+            }
+            st.metrics.inc_ovn();
+        }
+    }
     Ok((
         StatusCode::OK,
         standard_headers(),
@@ -1001,6 +1135,18 @@ pub async fn delete_port_forwarding(
     let fip = st.db()?.get_floatingip(&fip_id).await?;
     if !auth.is_owner(&fip.project_id) {
         return Err(ApiError::forbidden("Not allowed to delete port forwarding on this floating IP"));
+    }
+    let existing_pf = st.db()?.get_port_forwarding(&fip_id, &pf_id).await?;
+    if st.ml2.is_ovn_enabled() {
+        if let Some(ref router_id) = fip.router_id {
+            let spec =
+                pf_json_to_ovn_spec(&existing_pf, &fip.id, &fip.floating_ip_address, router_id);
+            if let Err(e) = st.ovn.sync_port_forwarding_delete(&spec).await {
+                error!(fip_id = %fip.id, pf_id = %pf_id, error = %e, "OVN sync_port_forwarding_delete failed");
+                return Err(ApiError::from(e));
+            }
+            st.metrics.inc_ovn();
+        }
     }
     st.db()?.delete_port_forwarding(&fip_id, &pf_id).await?;
     Ok((StatusCode::NO_CONTENT, standard_headers()))

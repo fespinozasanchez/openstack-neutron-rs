@@ -10,9 +10,127 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
 };
-use neutron_db::SubPortRecord;
+use neutron_db::{PortRecord, SubPortRecord};
+use neutron_ovn::{
+    OvnPortQosSpec, OvnQosBandwidthLimitRule, OvnQosDscpRule, OvnQosMinBandwidthRule,
+    OvnQosRuleSet, OvnSubPortSpec,
+};
 use neutron_policy::PolicyTarget;
 use serde_json::{Value, json};
+use tracing::error;
+
+pub fn qos_rules_from_policy_json(rules: &[Value]) -> OvnQosRuleSet {
+    let mut set = OvnQosRuleSet::default();
+    for r in rules {
+        match r.get("type").and_then(Value::as_str) {
+            Some("bandwidth_limit") => {
+                if let Some(max_kbps) = r.get("max_kbps").and_then(Value::as_i64) {
+                    set.bandwidth_limits.push(OvnQosBandwidthLimitRule {
+                        max_kbps: max_kbps as i32,
+                        max_burst_kbps: r
+                            .get("max_burst_kbps")
+                            .and_then(Value::as_i64)
+                            .map(|v| v as i32),
+                        direction: r
+                            .get("direction")
+                            .and_then(Value::as_str)
+                            .unwrap_or("egress")
+                            .to_string(),
+                    });
+                }
+            }
+            Some("dscp_marking") => {
+                if let Some(dscp_mark) = r.get("dscp_mark").and_then(Value::as_i64) {
+                    set.dscp_marks.push(OvnQosDscpRule {
+                        dscp_mark: dscp_mark as i32,
+                    });
+                }
+            }
+            Some("minimum_bandwidth") => {
+                if let Some(min_kbps) = r.get("min_kbps").and_then(Value::as_i64) {
+                    set.min_bandwidths.push(OvnQosMinBandwidthRule {
+                        min_kbps: min_kbps as i32,
+                        direction: r
+                            .get("direction")
+                            .and_then(Value::as_str)
+                            .unwrap_or("egress")
+                            .to_string(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    set
+}
+
+pub(crate) async fn sync_port_qos_to_ovn(
+    st: &SharedState,
+    port: &PortRecord,
+) -> Result<(), ApiError> {
+    if !st.ml2.is_ovn_enabled() {
+        return Ok(());
+    }
+    // Skip network device ports and external SR-IOV ports (matching upstream OVNClientQosExtension).
+    if port.device_owner.starts_with("network:") || port.binding_vnic_type == "direct" {
+        return Ok(());
+    }
+    let db = st.db()?;
+    let is_physical_network = match db.get_network(&port.network_id).await {
+        Ok(net) => net
+            .segments
+            .iter()
+            .any(|s| matches!(s.network_type.as_str(), "flat" | "vlan")),
+        Err(_) => false,
+    };
+    let effective_policy_id = port
+        .qos_policy_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            port.qos_network_policy_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+        });
+    let rules = match effective_policy_id {
+        Some(pid) => {
+            let pol = db.get_qos_policy(pid).await?;
+            qos_rules_from_policy_json(&pol.rules)
+        }
+        None => OvnQosRuleSet::default(),
+    };
+    let spec = OvnPortQosSpec {
+        port_id: port.id.clone(),
+        network_id: port.network_id.clone(),
+        is_physical_network,
+        rules,
+    };
+    if let Err(e) = st.ovn.sync_port_qos(&spec).await {
+        error!(port_id = %port.id, error = %e, "OVN sync_port_qos failed");
+        return Err(ApiError::from(e));
+    }
+    st.metrics.inc_ovn();
+    Ok(())
+}
+
+pub(crate) async fn sync_qos_policy_ports_to_ovn(
+    st: &SharedState,
+    policy_id: &str,
+) -> Result<(), ApiError> {
+    if !st.ml2.is_ovn_enabled() {
+        return Ok(());
+    }
+    let db = st.db()?;
+    let port_ids = db.list_port_ids_using_qos_policy(policy_id).await?;
+    for port_id in port_ids {
+        let port = match db.get_port(&port_id).await {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        sync_port_qos_to_ovn(st, &port).await?;
+    }
+    Ok(())
+}
 
 fn all_qos_rule_types() -> Vec<Value> {
     vec![
@@ -222,6 +340,12 @@ pub async fn create_qos_bandwidth_rule(
             req["direction"].as_str().unwrap_or("egress"),
         )
         .await?;
+    if let Err(e) = sync_qos_policy_ports_to_ovn(&st, &policy_id).await {
+        if let Some(rid) = r["id"].as_str() {
+            let _ = st.db()?.delete_qos_rule("bandwidth_limit_rules", &policy_id, rid).await;
+        }
+        return Err(e);
+    }
     Ok((
         StatusCode::CREATED,
         standard_headers(),
@@ -253,6 +377,7 @@ pub async fn update_qos_bandwidth_rule(
             req["direction"].as_str(),
         )
         .await?;
+    sync_qos_policy_ports_to_ovn(&st, &policy_id).await?;
     Ok((
         StatusCode::OK,
         standard_headers(),
@@ -271,6 +396,7 @@ pub async fn delete_qos_bandwidth_rule(
         return Err(ApiError::forbidden("Not allowed to modify QoS policy"));
     }
     st.db()?.delete_qos_rule("bandwidth_limit_rules", &policy_id, &rule_id).await?;
+    sync_qos_policy_ports_to_ovn(&st, &policy_id).await?;
     Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
 
@@ -329,6 +455,12 @@ pub async fn create_qos_dscp_rule(
         .db()?
         .create_qos_dscp_rule(&policy_id, req["dscp_mark"].as_i64().unwrap_or(0) as i32)
         .await?;
+    if let Err(e) = sync_qos_policy_ports_to_ovn(&st, &policy_id).await {
+        if let Some(rid) = r["id"].as_str() {
+            let _ = st.db()?.delete_qos_rule("dscp_marking_rules", &policy_id, rid).await;
+        }
+        return Err(e);
+    }
     Ok((
         StatusCode::CREATED,
         standard_headers(),
@@ -354,6 +486,7 @@ pub async fn update_qos_dscp_rule(
         .db()?
         .update_qos_dscp_rule(&policy_id, &rule_id, req["dscp_mark"].as_i64().map(|v| v as i32))
         .await?;
+    sync_qos_policy_ports_to_ovn(&st, &policy_id).await?;
     Ok((
         StatusCode::OK,
         standard_headers(),
@@ -372,6 +505,7 @@ pub async fn delete_qos_dscp_rule(
         return Err(ApiError::forbidden("Not allowed to modify QoS policy"));
     }
     st.db()?.delete_qos_rule("dscp_marking_rules", &policy_id, &rule_id).await?;
+    sync_qos_policy_ports_to_ovn(&st, &policy_id).await?;
     Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
 
@@ -436,6 +570,12 @@ pub async fn create_qos_minimum_bandwidth_rule(
             req["direction"].as_str().unwrap_or("egress"),
         )
         .await?;
+    if let Err(e) = sync_qos_policy_ports_to_ovn(&st, &policy_id).await {
+        if let Some(rid) = r["id"].as_str() {
+            let _ = st.db()?.delete_qos_rule("minimum_bandwidth_rules", &policy_id, rid).await;
+        }
+        return Err(e);
+    }
     Ok((
         StatusCode::CREATED,
         standard_headers(),
@@ -466,6 +606,7 @@ pub async fn update_qos_minimum_bandwidth_rule(
             req["direction"].as_str(),
         )
         .await?;
+    sync_qos_policy_ports_to_ovn(&st, &policy_id).await?;
     Ok((
         StatusCode::OK,
         standard_headers(),
@@ -484,6 +625,7 @@ pub async fn delete_qos_minimum_bandwidth_rule(
         return Err(ApiError::forbidden("Not allowed to modify QoS policy"));
     }
     st.db()?.delete_qos_rule("minimum_bandwidth_rules", &policy_id, &rule_id).await?;
+    sync_qos_policy_ports_to_ovn(&st, &policy_id).await?;
     Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
 
@@ -760,6 +902,7 @@ pub async fn update_qos_alias_bandwidth_rule(
             req["direction"].as_str(),
         )
         .await?;
+    sync_qos_policy_ports_to_ovn(&st, &policy_id).await?;
     Ok((
         StatusCode::OK,
         standard_headers(),
@@ -779,6 +922,7 @@ pub async fn delete_qos_alias_bandwidth_rule(
         return Err(ApiError::forbidden("Not allowed to modify QoS policy"));
     }
     st.db()?.delete_qos_rule("bandwidth_limit_rules", &policy_id, &rule_id).await?;
+    sync_qos_policy_ports_to_ovn(&st, &policy_id).await?;
     Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
 
@@ -821,6 +965,7 @@ pub async fn update_qos_alias_dscp_rule(
         .db()?
         .update_qos_dscp_rule(&policy_id, &rule_id, req["dscp_mark"].as_i64().map(|v| v as i32))
         .await?;
+    sync_qos_policy_ports_to_ovn(&st, &policy_id).await?;
     Ok((
         StatusCode::OK,
         standard_headers(),
@@ -840,6 +985,7 @@ pub async fn delete_qos_alias_dscp_rule(
         return Err(ApiError::forbidden("Not allowed to modify QoS policy"));
     }
     st.db()?.delete_qos_rule("dscp_marking_rules", &policy_id, &rule_id).await?;
+    sync_qos_policy_ports_to_ovn(&st, &policy_id).await?;
     Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
 
@@ -887,6 +1033,7 @@ pub async fn update_qos_alias_minimum_bandwidth_rule(
             req["direction"].as_str(),
         )
         .await?;
+    sync_qos_policy_ports_to_ovn(&st, &policy_id).await?;
     Ok((
         StatusCode::OK,
         standard_headers(),
@@ -906,6 +1053,7 @@ pub async fn delete_qos_alias_minimum_bandwidth_rule(
         return Err(ApiError::forbidden("Not allowed to modify QoS policy"));
     }
     st.db()?.delete_qos_rule("minimum_bandwidth_rules", &policy_id, &rule_id).await?;
+    sync_qos_policy_ports_to_ovn(&st, &policy_id).await?;
     Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
 
@@ -1134,6 +1282,15 @@ pub async fn create_trunk(
             &sub_ports,
         )
         .await?;
+    if st.ml2.is_ovn_enabled() && !t.sub_ports.is_empty() {
+        let specs = to_ovn_subport_specs(&t.sub_ports);
+        if let Err(e) = st.ovn.sync_trunk_subports_attach(&t.port_id, &specs).await {
+            error!(trunk_id = %t.id, error = %e, "OVN sync_trunk_subports_attach failed; rolling back trunk");
+            let _ = st.db()?.delete_trunk(&t.id).await;
+            return Err(ApiError::from(e));
+        }
+        st.metrics.inc_ovn();
+    }
     Ok((
         StatusCode::CREATED,
         standard_headers(),
@@ -1184,6 +1341,15 @@ pub async fn add_subports(
     }
     let sps = parse_subports(body.get("sub_ports"));
     let t = st.db()?.mutate_trunk_subports(&id, &sps, true).await?;
+    if st.ml2.is_ovn_enabled() && !sps.is_empty() {
+        let specs = to_ovn_subport_specs(&sps);
+        if let Err(e) = st.ovn.sync_trunk_subports_attach(&t.port_id, &specs).await {
+            error!(trunk_id = %id, error = %e, "OVN sync_trunk_subports_attach failed; rolling back subports");
+            let _ = st.db()?.mutate_trunk_subports(&id, &sps, false).await;
+            return Err(ApiError::from(e));
+        }
+        st.metrics.inc_ovn();
+    }
     Ok((
         StatusCode::OK,
         standard_headers(),
@@ -1204,6 +1370,14 @@ pub async fn remove_subports(
     }
     let sps = parse_subports(body.get("sub_ports"));
     let t = st.db()?.mutate_trunk_subports(&id, &sps, false).await?;
+    if st.ml2.is_ovn_enabled() && !sps.is_empty() {
+        let specs = to_ovn_subport_specs(&sps);
+        if let Err(e) = st.ovn.sync_trunk_subports_detach(&specs).await {
+            error!(trunk_id = %id, error = %e, "OVN sync_trunk_subports_detach failed");
+            return Err(ApiError::from(e));
+        }
+        st.metrics.inc_ovn();
+    }
     Ok((
         StatusCode::OK,
         standard_headers(),
@@ -1238,8 +1412,27 @@ pub async fn delete_trunk(
     if !auth.is_owner(&existing.project_id) {
         return Err(ApiError::forbidden("Not allowed to delete trunk"));
     }
+    if st.ml2.is_ovn_enabled() && !existing.sub_ports.is_empty() {
+        let specs = to_ovn_subport_specs(&existing.sub_ports);
+        if let Err(e) = st.ovn.sync_trunk_subports_detach(&specs).await {
+            error!(trunk_id = %id, error = %e, "OVN sync_trunk_subports_detach failed during trunk delete");
+            return Err(ApiError::from(e));
+        }
+        st.metrics.inc_ovn();
+    }
     st.db()?.delete_trunk(&id).await?;
     Ok((StatusCode::NO_CONTENT, standard_headers()))
+}
+
+fn to_ovn_subport_specs(sub_ports: &[SubPortRecord]) -> Vec<OvnSubPortSpec> {
+    sub_ports
+        .iter()
+        .map(|sp| OvnSubPortSpec {
+            port_id: sp.port_id.clone(),
+            segmentation_type: sp.segmentation_type.clone(),
+            segmentation_id: sp.segmentation_id,
+        })
+        .collect()
 }
 
 fn parse_subports(val: Option<&Value>) -> Vec<SubPortRecord> {

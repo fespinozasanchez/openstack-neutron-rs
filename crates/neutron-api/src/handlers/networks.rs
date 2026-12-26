@@ -248,6 +248,18 @@ pub async fn update_network(
             error!(network_id = %n.id, error = %e, "OVN sync_network_update failed");
             return Err(ApiError::from(e));
         }
+        if qos_policy_id.is_some() && existing.qos_policy_id != n.qos_policy_id {
+            let db = st.db()?;
+            let net_ports: Vec<_> = db
+                .list_ports()
+                .await?
+                .into_iter()
+                .filter(|p| p.network_id == n.id && p.qos_policy_id.is_none())
+                .collect();
+            for port in &net_ports {
+                crate::handlers::qos_trunk::sync_port_qos_to_ovn(&st, port).await?;
+            }
+        }
         st.metrics.inc_ovn();
     }
     Ok((
