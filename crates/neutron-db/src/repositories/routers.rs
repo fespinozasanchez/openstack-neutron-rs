@@ -543,6 +543,61 @@ impl NeutronStore {
             .ok_or_else(|| DbError::NotFound(format!("FloatingIP {id}")))
     }
 
+    /// Exact 1:1 with `neutron/db/l3_db.py:_get_router_for_floatingip`:
+    /// resolves the router that both (a) has an external gateway on `floating_network_id`
+    /// and (b) has an internal router interface on the target fixed IP's subnet.
+    /// Never falls back to an unrelated tenant's router.
+    async fn resolve_router_for_floatingip(
+        &self,
+        floating_network_id: &str,
+        port: &crate::models::PortRecord,
+        fixed_ip_target: Option<&str>,
+    ) -> Result<String, DbError> {
+        let target_fip = fixed_ip_target
+            .and_then(|ip| port.fixed_ips.iter().find(|f| f.ip_address == ip))
+            .or_else(|| port.fixed_ips.first())
+            .ok_or_else(|| {
+                DbError::BadRequest(format!(
+                    "Port {} has no fixed IP matching {:?}",
+                    port.id, fixed_ip_target
+                ))
+            })?;
+        let target_subnet_id = target_fip.subnet_id.as_str();
+
+        // Find all routers connected to `target_subnet_id`.
+        let rows = sqlx::query(
+            "SELECT DISTINCT rp.router_id
+             FROM routerports rp
+             JOIN ipallocations ia ON ia.port_id = rp.port_id
+             WHERE ia.subnet_id = ?
+               AND rp.port_type != 'network:router_gateway'",
+        )
+        .bind(target_subnet_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let connected_routers: std::collections::HashSet<String> = rows
+            .into_iter()
+            .filter_map(|r| r.try_get::<String, _>("router_id").ok())
+            .collect();
+
+        let routers = self.list_routers().await?;
+        routers
+            .into_iter()
+            .find(|r| {
+                connected_routers.contains(&r.id)
+                    && r.external_gateway_info
+                        .as_ref()
+                        .and_then(|g| g["network_id"].as_str())
+                        == Some(floating_network_id)
+            })
+            .map(|r| r.id)
+            .ok_or_else(|| {
+                DbError::NotFound(format!(
+                    "External network {floating_network_id} is not reachable from subnet {target_subnet_id}"
+                ))
+            })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn create_floatingip(
         &self,
@@ -597,16 +652,16 @@ impl NeutronStore {
             let fip_target = fixed_ip_address
                 .map(String::from)
                 .or_else(|| p.fixed_ips.first().map(|x| x.ip_address.clone()));
-            let routers = self.list_routers().await?;
-            let rid = routers
-                .into_iter()
-                .find(|r| {
-                    r.external_gateway_info
-                        .as_ref()
-                        .and_then(|g| g["network_id"].as_str())
-                        == Some(floating_network_id)
-                })
-                .map(|r| r.id);
+            let rid = match self
+                .resolve_router_for_floatingip(floating_network_id, &p, fip_target.as_deref())
+                .await
+            {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    let _ = self.delete_port(&fip_port.id).await;
+                    return Err(e);
+                }
+            };
             (fip_target, rid, "ACTIVE")
         } else {
             (None, None, "DOWN")
@@ -651,17 +706,14 @@ impl NeutronStore {
                 let fip_target = fixed_ip_address
                     .map(String::from)
                     .or_else(|| p.fixed_ips.first().map(|x| x.ip_address.clone()));
-                let routers = self.list_routers().await?;
-                let rid = routers
-                    .into_iter()
-                    .find(|r| {
-                        r.external_gateway_info
-                            .as_ref()
-                            .and_then(|g| g["network_id"].as_str())
-                            == Some(cur.floating_network_id.as_str())
-                    })
-                    .map(|r| r.id);
-                (Some(pid.to_string()), fip_target, rid, "ACTIVE".to_string())
+                let rid = self
+                    .resolve_router_for_floatingip(
+                        &cur.floating_network_id,
+                        &p,
+                        fip_target.as_deref(),
+                    )
+                    .await?;
+                (Some(pid.to_string()), fip_target, Some(rid), "ACTIVE".to_string())
             }
             None => (
                 cur.fixed_port_id.clone(),

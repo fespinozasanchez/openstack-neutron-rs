@@ -150,9 +150,42 @@ impl NeutronStore {
         .fetch_all(&self.pool)
         .await
         .unwrap_or_default();
+        // Resolve real dedicated VPN gateway IPs from `vpn_ext_gws.gw_port_id`
+        // (1:1 with `BaseOvnIPsecVPNDriver._get_gateway_ips`).
+        let gw_rows = sqlx::query(
+            "SELECT g.router_id, ia.ip_address
+             FROM vpn_ext_gws g
+             JOIN ipallocations ia ON ia.port_id = g.gw_port_id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+        let mut gw_v4: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        let mut gw_v6: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        for gr in gw_rows {
+            if let (Ok(rid), Ok(ip)) = (
+                gr.try_get::<String, _>("router_id"),
+                gr.try_get::<String, _>("ip_address"),
+            ) {
+                if ip.contains(':') {
+                    gw_v6.entry(rid).or_insert(ip);
+                } else {
+                    gw_v4.entry(rid).or_insert(ip);
+                }
+            }
+        }
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
             let pid: String = r.try_get::<Option<String>, _>("project_id")?.unwrap_or_default();
+            let rid: String = r.try_get("router_id")?;
+            let ext_v4 = r
+                .try_get::<Option<String>, _>("external_v4_ip")?
+                .filter(|s| !s.is_empty())
+                .or_else(|| gw_v4.get(&rid).cloned());
+            let ext_v6 = r
+                .try_get::<Option<String>, _>("external_v6_ip")?
+                .filter(|s| !s.is_empty())
+                .or_else(|| gw_v6.get(&rid).cloned());
             out.push(json!({
                 "id": r.try_get::<String, _>("id")?,
                 "tenant_id": pid,
@@ -162,9 +195,9 @@ impl NeutronStore {
                 "status": r.try_get::<String, _>("status")?,
                 "admin_state_up": r.try_get::<Option<i8>, _>("admin_state_up")?.unwrap_or(1) != 0,
                 "subnet_id": r.try_get::<Option<String>, _>("subnet_id")?,
-                "router_id": r.try_get::<String, _>("router_id")?,
-                "external_v4_ip": r.try_get::<Option<String>, _>("external_v4_ip")?,
-                "external_v6_ip": r.try_get::<Option<String>, _>("external_v6_ip")?,
+                "router_id": rid,
+                "external_v4_ip": ext_v4,
+                "external_v6_ip": ext_v6,
                 "flavor_id": r.try_get::<Option<String>, _>("flavor_id")?
             }));
         }

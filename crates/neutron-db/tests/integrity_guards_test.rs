@@ -178,3 +178,22 @@ fn vpnaas_bgp_fwaas_and_flavor_deletes_check_conflicts() {
     assert!(flav.contains("FROM routers WHERE flavor_id = ?"));
     assert!(!flav.contains("let _ ="));
 }
+
+#[test]
+fn floatingip_resolves_router_by_target_subnet_without_cross_tenant_leak() {
+    let routers_src = repo_file("src/repositories/routers.rs");
+    let resolver = fn_body(&routers_src, "async fn resolve_router_for_floatingip(");
+    assert!(resolver.contains("FROM routerports rp"));
+    assert!(resolver.contains("JOIN ipallocations ia ON ia.port_id = rp.port_id"));
+    assert!(resolver.contains("WHERE ia.subnet_id = ?"));
+    assert!(resolver.contains("rp.port_type != 'network:router_gateway'"));
+    assert!(resolver.contains("connected_routers.contains(&r.id)"));
+    assert!(resolver.contains("is not reachable from subnet"));
+
+    let create_fip = fn_body(&routers_src, "pub async fn create_floatingip(");
+    assert!(create_fip.contains("resolve_router_for_floatingip("));
+    assert!(create_fip.contains("delete_port(&fip_port.id)"));
+
+    let update_fip = fn_body(&routers_src, "pub async fn update_floatingip(");
+    assert!(update_fip.contains("resolve_router_for_floatingip("));
+}
