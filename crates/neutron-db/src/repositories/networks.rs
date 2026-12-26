@@ -229,6 +229,26 @@ pub fn validate_segment_request(
 }
 
 impl NeutronStore {
+    pub async fn list_rbac_shared_network_ids_for_project(
+        &self,
+        project_id: &str,
+    ) -> Result<HashSet<String>, DbError> {
+        let rows = sqlx::query(
+            "SELECT DISTINCT object_id FROM networkrbacs WHERE action = 'access_as_shared' AND (target_project = '*' OR target_project = ?)",
+        )
+        .bind(project_id)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+        let mut set = HashSet::new();
+        for r in rows {
+            if let Ok(id) = r.try_get::<String, _>("object_id") {
+                set.insert(id);
+            }
+        }
+        Ok(set)
+    }
+
     pub async fn list_networks(&self) -> Result<Vec<NetworkRecord>, DbError> {
         let rows = sqlx::query(
             "SELECT n.id, n.project_id, n.name, n.status, n.admin_state_up, n.vlan_transparent,

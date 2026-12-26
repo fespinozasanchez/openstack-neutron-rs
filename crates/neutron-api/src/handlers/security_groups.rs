@@ -85,6 +85,27 @@ pub async fn create_security_group(
             }
             return Err(ApiError::from(e));
         }
+        // Sync default egress rules created in MariaDB to OVN NB (1:1 with ML2/OVN `create_security_group`).
+        for r in &g.rules {
+            if let Err(e) = st
+                .ovn
+                .sync_sg_rule_create(&neutron_ovn::OvnSgRuleSpec {
+                    rule_id: r.id.clone(),
+                    sg_id: r.security_group_id.clone(),
+                    direction: r.direction.clone(),
+                    ethertype: r.ethertype.clone(),
+                    protocol: r.protocol.clone(),
+                    port_range_min: r.port_range_min,
+                    port_range_max: r.port_range_max,
+                    remote_ip_prefix: r.remote_ip_prefix.clone(),
+                    remote_group_id: r.remote_group_id.clone(),
+                    remote_address_group_id: r.remote_address_group_id.clone(),
+                })
+                .await
+            {
+                error!(sg_id = %g.id, rule_id = %r.id, error = %e, "OVN sync_sg_rule_create for default rule failed");
+            }
+        }
         st.metrics.inc_ovn();
     }
     Ok((

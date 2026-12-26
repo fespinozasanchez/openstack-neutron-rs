@@ -22,12 +22,28 @@ pub async fn list_networks(
 ) -> Result<impl IntoResponse, ApiError> {
     let auth = authenticate_and_enforce(&st, &headers, "get_network", &PolicyTarget::default()).await?;
     let pid = auth.identity.project_id.as_deref();
+    let rbac_shared = if !auth.is_admin
+        && let Some(p) = pid
+    {
+        st.db()?
+            .list_rbac_shared_network_ids_for_project(p)
+            .await
+            .unwrap_or_default()
+    } else {
+        std::collections::HashSet::new()
+    };
     let nets: Vec<Value> = st
         .db()?
         .list_networks()
         .await?
         .into_iter()
-        .filter(|n| auth.is_admin || n.shared || n.external || Some(n.project_id.as_str()) == pid)
+        .filter(|n| {
+            auth.is_admin
+                || n.shared
+                || n.external
+                || Some(n.project_id.as_str()) == pid
+                || rbac_shared.contains(&n.id)
+        })
         .map(|n| network_json(&n, &st.cfg.default_availability_zones))
         .collect();
     let filtered = filter_json_list(nets, &params);
@@ -45,11 +61,19 @@ pub async fn get_network(
 ) -> Result<impl IntoResponse, ApiError> {
     let auth = authenticate_and_enforce(&st, &headers, "get_network", &PolicyTarget::default()).await?;
     let n = st.db()?.get_network(&id).await?;
-    if !auth.is_admin
-        && !n.shared
-        && !n.external
-        && Some(n.project_id.as_str()) != auth.identity.project_id.as_deref()
+    let pid = auth.identity.project_id.as_deref();
+    let rbac_allowed = if !auth.is_admin && !n.shared && !n.external && Some(n.project_id.as_str()) != pid
+        && let Some(p) = pid
     {
+        st.db()?
+            .list_rbac_shared_network_ids_for_project(p)
+            .await
+            .map(|s| s.contains(&n.id))
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    if !auth.is_admin && !n.shared && !n.external && Some(n.project_id.as_str()) != pid && !rbac_allowed {
         return Err(ApiError::not_found(format!("Network {id}")));
     }
     Ok((
