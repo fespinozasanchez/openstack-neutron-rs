@@ -6,7 +6,139 @@ use serde_json::{Value, json};
 use sqlx::{MySql, Row};
 use uuid::Uuid;
 
+#[derive(Debug, Clone)]
+pub struct VpnExtGwRecord {
+    pub id: String,
+    pub project_id: String,
+    pub router_id: String,
+    pub status: String,
+    pub gw_port_id: Option<String>,
+    pub transit_port_id: Option<String>,
+    pub transit_network_id: Option<String>,
+    pub transit_subnet_id: Option<String>,
+}
+
 impl NeutronStore {
+    // --- VPNaaS: VPN Ext Gateways (`vpn_ext_gws`) ---
+
+    pub async fn get_vpn_ext_gw_by_router_id(
+        &self,
+        router_id: &str,
+    ) -> Result<Option<VpnExtGwRecord>, DbError> {
+        let row = sqlx::query(
+            "SELECT id, project_id, router_id, status, gw_port_id, transit_port_id,
+                    transit_network_id, transit_subnet_id
+             FROM vpn_ext_gws WHERE router_id = ? LIMIT 1",
+        )
+        .bind(router_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(r) = row else { return Ok(None) };
+        Ok(Some(VpnExtGwRecord {
+            id: r.try_get("id")?,
+            project_id: r.try_get::<Option<String>, _>("project_id")?.unwrap_or_default(),
+            router_id: r.try_get("router_id")?,
+            status: r.try_get("status")?,
+            gw_port_id: r.try_get("gw_port_id")?,
+            transit_port_id: r.try_get("transit_port_id")?,
+            transit_network_id: r.try_get("transit_network_id")?,
+            transit_subnet_id: r.try_get("transit_subnet_id")?,
+        }))
+    }
+
+    pub async fn create_vpn_ext_gw(
+        &self,
+        project_id: &str,
+        router_id: &str,
+        status: &str,
+    ) -> Result<VpnExtGwRecord, DbError> {
+        let id = Uuid::new_v4().to_string();
+        sqlx::query::<MySql>(
+            "INSERT INTO vpn_ext_gws (id, project_id, router_id, status)
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(project_id)
+        .bind(router_id)
+        .bind(status)
+        .execute(&self.pool)
+        .await
+        .map_err(map_conflict)?;
+        self.get_vpn_ext_gw_by_router_id(router_id)
+            .await?
+            .ok_or_else(|| DbError::NotFound(format!("VpnExtGw for router {router_id}")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_vpn_ext_gw(
+        &self,
+        router_id: &str,
+        status: &str,
+        gw_port_id: Option<&str>,
+        transit_port_id: Option<&str>,
+        transit_network_id: Option<&str>,
+        transit_subnet_id: Option<&str>,
+    ) -> Result<(), DbError> {
+        sqlx::query::<MySql>(
+            "UPDATE vpn_ext_gws
+             SET status = ?,
+                 gw_port_id = COALESCE(?, gw_port_id),
+                 transit_port_id = COALESCE(?, transit_port_id),
+                 transit_network_id = COALESCE(?, transit_network_id),
+                 transit_subnet_id = COALESCE(?, transit_subnet_id)
+             WHERE router_id = ?",
+        )
+        .bind(status)
+        .bind(gw_port_id)
+        .bind(transit_port_id)
+        .bind(transit_network_id)
+        .bind(transit_subnet_id)
+        .bind(router_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn delete_vpn_ext_gw(&self, router_id: &str) -> Result<(), DbError> {
+        sqlx::query::<MySql>("DELETE FROM vpn_ext_gws WHERE router_id = ?")
+            .bind(router_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn count_vpnservices_for_router(&self, router_id: &str) -> Result<i64, DbError> {
+        let cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vpnservices WHERE router_id = ?")
+            .bind(router_id)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(cnt)
+    }
+
+    pub async fn list_peer_cidrs_for_router(&self, router_id: &str) -> Result<Vec<String>, DbError> {
+        let rows = sqlx::query(
+            "SELECT ep.endpoint
+             FROM ipsec_site_connections c
+             JOIN vpnservices v ON v.id = c.vpnservice_id
+             JOIN vpn_endpoints ep ON ep.endpoint_group_id = c.peer_ep_group_id
+             WHERE v.router_id = ?",
+        )
+        .bind(router_id)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+        let mut out = Vec::new();
+        for r in rows {
+            if let Ok(cidr) = r.try_get::<String, _>("endpoint")
+                && !cidr.is_empty()
+                && !out.contains(&cidr)
+            {
+                out.push(cidr);
+            }
+        }
+        Ok(out)
+    }
+
     // --- VPNaaS: VPN Services, IKE Policies, IPSec Policies, Connections, Endpoint Groups ---
 
     pub async fn list_vpnservices(&self) -> Result<Vec<Value>, DbError> {
@@ -79,10 +211,39 @@ impl NeutronStore {
     }
 
     /// Returns full `make_vpnservice_dict` payloads for `neutron_ovn_vpn_agent`'s
-    /// `ipsec_driver` RPC `get_vpn_services_on_host(host)` (1:1 with `base_ipsec.py`).
-    pub async fn rpc_get_vpn_services_on_host(&self, _host: &str) -> Result<Vec<Value>, DbError> {
+    /// `ipsec_driver` RPC `get_vpn_services_on_host(host)` (1:1 with `base_ipsec.py` + `ovn_ipsec.py`).
+    pub async fn rpc_get_vpn_services_on_host(&self, host: &str) -> Result<Vec<Value>, DbError> {
         let services = self.list_vpnservices().await?;
         if services.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Only return routers that have an ACTIVE `vpn_ext_gws` entry with both
+        // `gw_port_id` and `transit_port_id` bound to `host` (if host is bound).
+        let gw_ext_rows = sqlx::query(
+            "SELECT g.router_id, g.gw_port_id, g.transit_port_id, g.status, pb.host AS transit_host
+             FROM vpn_ext_gws g
+             LEFT JOIN ml2_port_bindings pb ON pb.port_id = g.transit_port_id
+             WHERE g.status = 'ACTIVE' AND g.gw_port_id IS NOT NULL AND g.transit_port_id IS NOT NULL",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+        let mut eligible_routers: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for gr in gw_ext_rows {
+            let Ok(rid) = gr.try_get::<String, _>("router_id") else {
+                continue;
+            };
+            let thost = gr
+                .try_get::<Option<String>, _>("transit_host")
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            if !host.is_empty() && !thost.is_empty() && thost != host {
+                continue;
+            }
+            eligible_routers.insert(rid);
+        }
+        if eligible_routers.is_empty() {
             return Ok(Vec::new());
         }
         let conns = sqlx::query(
@@ -112,11 +273,11 @@ impl NeutronStore {
                 subnet_cidrs.insert(id, cidr);
             }
         }
-        // Resolve router gateway IPv4/IPv6 when `vpnservices.external_v4_ip` is NULL.
+        // Resolve router gateway IPv4/IPv6 from `vpn_ext_gws.gw_port_id` (falling back to `routers.gw_port_id`).
         let gw_rows = sqlx::query(
-            "SELECT r.id AS router_id, ia.ip_address AS ip
-             FROM routers r
-             JOIN ipallocations ia ON ia.port_id = r.gw_port_id",
+            "SELECT g.router_id AS router_id, ia.ip_address AS ip
+             FROM vpn_ext_gws g
+             JOIN ipallocations ia ON ia.port_id = g.gw_port_id",
         )
         .fetch_all(&self.pool)
         .await
@@ -142,6 +303,9 @@ impl NeutronStore {
         for svc in services {
             let svc_id = svc["id"].as_str().unwrap_or_default();
             let router_id = svc["router_id"].as_str().unwrap_or_default();
+            if !eligible_routers.contains(router_id) {
+                continue;
+            }
             let ext_v4 = svc["external_v4_ip"]
                 .as_str()
                 .map(String::from)
@@ -694,7 +858,7 @@ impl NeutronStore {
              (project_id, id, name, description, peer_address, peer_id, route_mode, mtu,
               initiator, auth_mode, psk, dpd_action, dpd_interval, dpd_timeout, status,
               admin_state_up, vpnservice_id, ipsecpolicy_id, ikepolicy_id, local_ep_group_id, peer_ep_group_id)
-             VALUES (?, ?, ?, ?, ?, ?, 'static', ?, ?, 'psk', ?, 'hold', 30, 120, 'ACTIVE', ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, 'static', ?, ?, 'psk', ?, 'hold', 30, 120, 'PENDING_CREATE', ?, ?, ?, ?, ?, ?)",
         )
         .bind(project_id)
         .bind(&id)

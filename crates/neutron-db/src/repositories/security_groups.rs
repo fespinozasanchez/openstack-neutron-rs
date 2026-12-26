@@ -71,6 +71,14 @@ impl NeutronStore {
     }
 
     pub async fn ensure_default_security_group(&self, project_id: &str) -> Result<SecurityGroupRecord, DbError> {
+        let (sg, _created) = self.ensure_default_security_group_with_flag(project_id).await?;
+        Ok(sg)
+    }
+
+    pub async fn ensure_default_security_group_with_flag(
+        &self,
+        project_id: &str,
+    ) -> Result<(SecurityGroupRecord, bool), DbError> {
         let existing = sqlx::query(
             "SELECT security_group_id FROM default_security_group WHERE project_id = ? LIMIT 1",
         )
@@ -79,7 +87,7 @@ impl NeutronStore {
         .await?;
         if let Some(row) = existing {
             let sg_id: String = row.try_get("security_group_id")?;
-            return self.get_security_group(&sg_id).await;
+            return Ok((self.get_security_group(&sg_id).await?, false));
         }
         let sg = self
             .create_security_group(project_id, "default", "Default security group", true)
@@ -91,7 +99,7 @@ impl NeutronStore {
         .bind(&sg.id)
         .execute(&self.pool)
         .await;
-        Ok(sg)
+        Ok((sg, true))
     }
 
     pub async fn create_security_group(

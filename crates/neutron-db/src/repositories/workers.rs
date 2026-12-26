@@ -525,26 +525,21 @@ impl NeutronStore {
         &self,
         router_id: &str,
     ) -> Result<Option<Value>, DbError> {
-        let router_row = sqlx::query("SELECT id, gw_port_id FROM routers WHERE id = ? LIMIT 1")
-            .bind(router_id)
-            .fetch_optional(&self.pool)
-            .await?;
-        let Some(rr) = router_row else {
+        let Some(vpn_gw) = self.get_vpn_ext_gw_by_router_id(router_id).await? else {
             return Ok(None);
         };
-        let gw_port_id: Option<String> = rr.try_get("gw_port_id")?;
-        let Some(gw_id) = gw_port_id.filter(|s| !s.is_empty()) else {
+        let Some(gw_id) = vpn_gw.gw_port_id.filter(|s| !s.is_empty()) else {
             return Ok(None);
         };
-        let gw_port = self.rpc_get_device_details(&gw_id).await?;
-        let Some(gw) = gw_port else {
+        let Some(transit_id) = vpn_gw.transit_port_id.filter(|s| !s.is_empty()) else {
             return Ok(None);
         };
-        let ext_net_id = gw["network_id"].as_str().unwrap_or_default().to_string();
+        let gw_port = self.get_port(&gw_id).await?;
+        let transit_port = self.get_port(&transit_id).await?;
         let net_row = sqlx::query(
             "SELECT id, name, project_id, admin_state_up, status, mtu FROM networks WHERE id = ? LIMIT 1",
         )
-        .bind(&ext_net_id)
+        .bind(&gw_port.network_id)
         .fetch_optional(&self.pool)
         .await?;
         let external_network = match net_row {
@@ -558,9 +553,27 @@ impl NeutronStore {
             }),
             None => Value::Null,
         };
+        let port_to_dict = |p: &crate::models::PortRecord| {
+            json!({
+                "id": p.id,
+                "name": p.name,
+                "project_id": p.project_id,
+                "network_id": p.network_id,
+                "mac_address": p.mac_address,
+                "admin_state_up": p.admin_state_up,
+                "status": p.status,
+                "device_id": p.device_id,
+                "device_owner": p.device_owner,
+                "fixed_ips": p.fixed_ips.iter().map(|f| json!({
+                    "subnet_id": f.subnet_id,
+                    "ip_address": f.ip_address
+                })).collect::<Vec<_>>(),
+            })
+        };
         Ok(Some(json!({
-            "gw_port": gw,
-            "transit_port": Value::Null,
+            "gw_port": port_to_dict(&gw_port),
+            "transit_port": port_to_dict(&transit_port),
+            "transit_gateway_ip": "169.254.0.1",
             "external_network": external_network,
         })))
     }

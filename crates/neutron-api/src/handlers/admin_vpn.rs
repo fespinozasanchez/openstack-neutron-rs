@@ -1,6 +1,10 @@
 use crate::{
     authz::{authenticate_and_enforce, standard_headers},
     error::ApiError,
+    handlers::{
+        ports::build_ovn_port_spec,
+        routers::{build_router_interface_spec, routes_to_ovn_specs},
+    },
     state::SharedState,
     views::{db_agent_json, filter_json_list, network_json, ovn_agent_json, rbac_json, router_json},
 };
@@ -10,9 +14,21 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
 };
+use neutron_db::{HostRoute, Ml2AllocationConfig};
 use neutron_policy::PolicyTarget;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use tracing::{error, warn};
+
+const VPN_TRANSIT_NETWORK_PREFIX: &str = "vpn-transit-network-";
+const VPN_TRANSIT_SUBNET_PREFIX: &str = "vpn-transit-subnet-";
+const VPN_TRANSIT_PORT_PREFIX: &str = "vpn-ns-";
+const VPN_GW_PORT_PREFIX: &str = "vpn-gw-";
+const VPN_TRANSIT_LIP: &str = "169.254.0.1";
+const VPN_TRANSIT_RIP: &str = "169.254.0.2";
+const VPN_TRANSIT_CIDR: &str = "169.254.0.0/28";
+const DEVICE_OWNER_VPN_ROUTER_GW: &str = "network:vpn_router_gateway";
+const DEVICE_OWNER_VPN_TRANSIT_NETWORK: &str = "network:vpn_transit_network";
 
 fn json_owner_matches(auth: &crate::authz::RequestAuth, item: &Value) -> bool {
     let owner = item["project_id"]
@@ -735,6 +751,307 @@ pub async fn get_vpnservice(
     Ok((StatusCode::OK, standard_headers(), Json(json!({ "vpnservice": v }))))
 }
 
+/// Picks a live OVN gateway chassis host to bind VPN gateway/transit ports
+/// (1:1 with `BaseOvnIPsecVPNDriver._setup` scheduling).
+async fn pick_vpn_agent_host(st: &SharedState) -> Option<String> {
+    if !st.ml2.is_ovn_enabled() {
+        return None;
+    }
+    let agents = st.ovn.list_sb_agents().await.ok()?;
+    let gw = agents.iter().find(|a| {
+        a.alive
+            && a.configurations
+                .get("ovn-cms-options")
+                .and_then(Value::as_str)
+                .map(|s| s.contains("enable-chassis-as-gw"))
+                .unwrap_or(false)
+    });
+    gw.or_else(|| agents.iter().find(|a| a.alive))
+        .map(|a| a.host.clone())
+}
+
+/// Ensures `vpn_ext_gws`, dedicated `vpn-gw-*`, `vpn-transit-network-*`,
+/// `vpn-transit-subnet-*`, router interface, and `vpn-ns-*` exist in DB + OVN NB.
+async fn setup_vpn_gateway(
+    st: &SharedState,
+    project_id: &str,
+    router_id: &str,
+) -> Result<(), ApiError> {
+    let db = st.db()?;
+    if let Some(existing) = db.get_vpn_ext_gw_by_router_id(router_id).await? {
+        if existing.status == "ACTIVE"
+            && existing.gw_port_id.is_some()
+            && existing.transit_port_id.is_some()
+        {
+            return Ok(());
+        }
+        return Err(ApiError::conflict(format!(
+            "VPN gateway for router {router_id} is in state {}",
+            existing.status
+        )));
+    }
+    let router = db.get_router(router_id).await?;
+    let ext_net_id = router
+        .external_gateway_info
+        .as_ref()
+        .and_then(|g| g.get("network_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError::bad_request(format!("Router {router_id} has no external gateway")))?
+        .to_string();
+
+    let agent_host = pick_vpn_agent_host(st).await;
+    let host_ref = agent_host.as_deref();
+    let _ = db.create_vpn_ext_gw(project_id, router_id, "PENDING_CREATE").await?;
+
+    let setup_res: Result<(String, String, String, String), ApiError> = async {
+        // 1. Dedicated external VPN gateway port (`vpn-gw-{router_id}`).
+        let gw_port = db
+            .create_port(
+                "",
+                &ext_net_id,
+                &format!("{VPN_GW_PORT_PREFIX}{router_id}"),
+                "VPN gateway port",
+                None,
+                true,
+                router_id,
+                DEVICE_OWNER_VPN_ROUTER_GW,
+                None,
+                Some(&[]),
+                Some(false),
+                host_ref,
+                None,
+                None,
+                &[],
+            )
+            .await?;
+        if st.ml2.is_ovn_enabled() {
+            let spec = build_ovn_port_spec(st, &gw_port).await;
+            st.ovn.sync_port_create(&spec).await?;
+        }
+        db.update_vpn_ext_gw(router_id, "PENDING_CREATE", Some(&gw_port.id), None, None, None)
+            .await?;
+
+        // 2. Transit network (`vpn-transit-network-{router_id}`).
+        let ml2_cfg = Ml2AllocationConfig {
+            type_drivers: &st.cfg.type_drivers,
+            flat_networks: &st.cfg.flat_networks,
+            network_vlan_ranges: &st.cfg.network_vlan_ranges,
+            geneve_vni_ranges: &st.cfg.geneve_vni_ranges,
+            vxlan_vni_ranges: &st.cfg.vxlan_vni_ranges,
+            gre_tunnel_id_ranges: &st.cfg.gre_tunnel_id_ranges,
+        };
+        let net_type = st
+            .cfg
+            .tenant_network_types
+            .first()
+            .map(String::as_str)
+            .unwrap_or("geneve");
+        let transit_net = db
+            .create_network(
+                "",
+                &format!("{VPN_TRANSIT_NETWORK_PREFIX}{router_id}"),
+                "VPN transit network",
+                true,
+                false,
+                false,
+                1442,
+                false,
+                net_type,
+                None,
+                None,
+                None,
+                None,
+                &ml2_cfg,
+            )
+            .await?;
+        if st.ml2.is_ovn_enabled() {
+            let seg = transit_net.segments.first();
+            st.ovn
+                .sync_network_create(
+                    &transit_net.id,
+                    &transit_net.name,
+                    seg.map(|s| s.network_type.as_str()),
+                    seg.and_then(|s| s.physical_network.as_deref()),
+                    seg.and_then(|s| s.segmentation_id),
+                )
+                .await?;
+        }
+        db.update_vpn_ext_gw(
+            router_id,
+            "PENDING_CREATE",
+            None,
+            None,
+            Some(&transit_net.id),
+            None,
+        )
+        .await?;
+
+        // 3. Transit subnet (`169.254.0.0/28`, gw `169.254.0.1`, owned by project).
+        let transit_sub = db
+            .create_subnet(
+                project_id,
+                &transit_net.id,
+                &format!("{VPN_TRANSIT_SUBNET_PREFIX}{router_id}"),
+                "VPN transit subnet",
+                4,
+                VPN_TRANSIT_CIDR,
+                Some(VPN_TRANSIT_LIP),
+                false,
+                None,
+                &[],
+                &[],
+                None,
+            )
+            .await?;
+        db.update_vpn_ext_gw(
+            router_id,
+            "PENDING_CREATE",
+            None,
+            None,
+            None,
+            Some(&transit_sub.id),
+        )
+        .await?;
+
+        // 4. Attach transit subnet to router.
+        let iface = db
+            .add_router_interface(router_id, Some(&transit_sub.id), None)
+            .await?;
+        if st.ml2.is_ovn_enabled()
+            && let Some(pid) = iface["port_id"].as_str()
+            && let Some(spec) = build_router_interface_spec(st, router_id, pid).await
+        {
+            st.ovn.sync_router_interface_add(&spec).await?;
+        }
+
+        // 5. Transit namespace port (`vpn-ns-{router_id}` at `169.254.0.2`).
+        let fixed_ips = [json!({ "subnet_id": transit_sub.id, "ip_address": VPN_TRANSIT_RIP })];
+        let transit_port = db
+            .create_port(
+                "",
+                &transit_net.id,
+                &format!("{VPN_TRANSIT_PORT_PREFIX}{router_id}"),
+                "VPN transit port",
+                None,
+                true,
+                &transit_sub.id,
+                DEVICE_OWNER_VPN_TRANSIT_NETWORK,
+                Some(&fixed_ips),
+                Some(&[]),
+                Some(false),
+                host_ref,
+                None,
+                None,
+                &[],
+            )
+            .await?;
+        if st.ml2.is_ovn_enabled() {
+            let spec = build_ovn_port_spec(st, &transit_port).await;
+            st.ovn.sync_port_create(&spec).await?;
+        }
+
+        Ok((gw_port.id, transit_port.id, transit_net.id, transit_sub.id))
+    }
+    .await;
+
+    match setup_res {
+        Ok((gw_pid, t_pid, t_nid, t_sid)) => {
+            db.update_vpn_ext_gw(
+                router_id,
+                "ACTIVE",
+                Some(&gw_pid),
+                Some(&t_pid),
+                Some(&t_nid),
+                Some(&t_sid),
+            )
+            .await?;
+            Ok(())
+        }
+        Err(e) => {
+            error!(router_id = %router_id, error = ?e, "VPN gateway setup failed; marking ERROR and cleaning up");
+            let _ = cleanup_vpn_gateway(st, router_id).await;
+            Err(e)
+        }
+    }
+}
+
+async fn cleanup_vpn_gateway(st: &SharedState, router_id: &str) -> Result<(), ApiError> {
+    let db = st.db()?;
+    let Some(gw) = db.get_vpn_ext_gw_by_router_id(router_id).await? else {
+        return Ok(());
+    };
+    if let Some(ref pid) = gw.transit_port_id {
+        if st.ml2.is_ovn_enabled()
+            && let Some(ref nid) = gw.transit_network_id
+        {
+            let _ = st.ovn.sync_port_delete(pid, nid).await;
+        }
+        let _ = db.delete_port(pid).await;
+    }
+    if let Some(ref sid) = gw.transit_subnet_id {
+        if let Ok(removed) = db.remove_router_interface(router_id, Some(sid), None).await
+            && st.ml2.is_ovn_enabled()
+            && let Some(pid) = removed["port_id"].as_str()
+            && let Some(ref nid) = gw.transit_network_id
+        {
+            let _ = st.ovn.sync_router_interface_remove(router_id, pid, nid).await;
+        }
+        let _ = db.delete_subnet(sid).await;
+    }
+    if let Some(ref nid) = gw.transit_network_id {
+        if st.ml2.is_ovn_enabled() {
+            let _ = st.ovn.sync_network_delete(nid).await;
+        }
+        let _ = db.delete_network(nid).await;
+    }
+    if let Some(ref pid) = gw.gw_port_id {
+        if let Ok(p) = db.get_port(pid).await {
+            if st.ml2.is_ovn_enabled() {
+                let _ = st.ovn.sync_port_delete(&p.id, &p.network_id).await;
+            }
+            let _ = db.delete_port(&p.id).await;
+        }
+    }
+    let _ = db.delete_vpn_ext_gw(router_id).await;
+    Ok(())
+}
+
+async fn sync_vpn_static_routes(st: &SharedState, router_id: &str) {
+    let Ok(db) = st.db() else { return };
+    let Ok(cur) = db.get_router(router_id).await else {
+        return;
+    };
+    let peer_cidrs = db.list_peer_cidrs_for_router(router_id).await.unwrap_or_default();
+    let mut routes: Vec<HostRoute> = cur
+        .routes
+        .into_iter()
+        .filter(|r| r.nexthop != VPN_TRANSIT_RIP)
+        .collect();
+    for cidr in peer_cidrs {
+        routes.push(HostRoute {
+            destination: cidr,
+            nexthop: VPN_TRANSIT_RIP.to_string(),
+        });
+    }
+    match db
+        .update_router(router_id, None, None, None, Some(&routes), None)
+        .await
+    {
+        Ok(updated) => {
+            if st.ml2.is_ovn_enabled() {
+                let specs = routes_to_ovn_specs(&updated.routes);
+                if let Err(e) = st.ovn.sync_router_static_routes(router_id, &specs).await {
+                    error!(router_id = %router_id, error = %e, "OVN sync_router_static_routes failed for VPN");
+                }
+            }
+        }
+        Err(e) => {
+            warn!(router_id = %router_id, error = %e, "Failed updating router static routes for VPN");
+        }
+    }
+}
+
 pub async fn create_vpnservice(
     State(st): State<SharedState>,
     headers: HeaderMap,
@@ -744,15 +1061,18 @@ pub async fn create_vpnservice(
     let req = body
         .get("vpnservice")
         .ok_or_else(|| ApiError::bad_request("Missing 'vpnservice' body"))?;
+    let router_id = req["router_id"]
+        .as_str()
+        .ok_or_else(|| ApiError::bad_request("Missing router_id"))?;
+    let pid = auth.project_id()?;
+    setup_vpn_gateway(&st, pid, router_id).await?;
     let v = st
         .db()?
         .create_vpnservice(
-            auth.project_id()?,
+            pid,
             req["name"].as_str().unwrap_or(""),
             req["description"].as_str().unwrap_or(""),
-            req["router_id"]
-                .as_str()
-                .ok_or_else(|| ApiError::bad_request("Missing router_id"))?,
+            router_id,
             req["subnet_id"].as_str(),
             req["admin_state_up"].as_bool().unwrap_or(true),
         )
@@ -800,7 +1120,15 @@ pub async fn delete_vpnservice(
     if !json_owner_matches(&auth, &existing) {
         return Err(ApiError::forbidden("Not allowed to delete VPN service"));
     }
+    let router_id = existing["router_id"].as_str().unwrap_or_default().to_string();
     st.db()?.delete_vpnservice(&id).await?;
+    if !router_id.is_empty()
+        && st.db()?.count_vpnservices_for_router(&router_id).await.unwrap_or(1) == 0
+    {
+        if let Err(e) = cleanup_vpn_gateway(&st, &router_id).await {
+            warn!(router_id = %router_id, error = ?e, "VPN gateway cleanup failed");
+        }
+    }
     Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
 
@@ -1087,6 +1415,12 @@ pub async fn create_ipsec_site_connection(
             req["admin_state_up"].as_bool().unwrap_or(true),
         )
         .await?;
+    if let Some(svc_id) = v["vpnservice_id"].as_str()
+        && let Ok(svc) = st.db()?.get_vpnservice(svc_id).await
+        && let Some(rid) = svc["router_id"].as_str()
+    {
+        sync_vpn_static_routes(&st, rid).await;
+    }
     Ok((
         StatusCode::CREATED,
         standard_headers(),
@@ -1135,7 +1469,19 @@ pub async fn delete_ipsec_site_connection(
     if !json_owner_matches(&auth, &existing) {
         return Err(ApiError::forbidden("Not allowed to delete IPSec site connection"));
     }
+    let router_id = if let Some(svc_id) = existing["vpnservice_id"].as_str() {
+        st.db()?
+            .get_vpnservice(svc_id)
+            .await
+            .ok()
+            .and_then(|s| s["router_id"].as_str().map(String::from))
+    } else {
+        None
+    };
     st.db()?.delete_ipsec_site_connection(&id).await?;
+    if let Some(rid) = router_id {
+        sync_vpn_static_routes(&st, &rid).await;
+    }
     Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
 

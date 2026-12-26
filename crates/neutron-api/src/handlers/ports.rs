@@ -174,9 +174,47 @@ pub async fn create_port(
         .as_str()
         .ok_or_else(|| ApiError::bad_request("Missing port.network_id"))?;
     let fixed_ips = req.get("fixed_ips").and_then(|v| v.as_array()).map(|a| a.as_slice());
+    let psec_opt = req["port_security_enabled"].as_bool();
+    let device_owner = req["device_owner"].as_str().unwrap_or("");
     let sgs: Option<Vec<String>> = req.get("security_groups").and_then(|v| v.as_array()).map(|a| {
         a.iter().filter_map(|x| x.as_str().map(String::from)).collect()
     });
+    // Ensure project's default SG is synced to OVN NB (including default egress rules)
+    // whenever creating a port without explicit security_groups would auto-create it.
+    let mut effective_sgs = sgs;
+    if effective_sgs.is_none()
+        && psec_opt.unwrap_or(true)
+        && !device_owner.starts_with("network:")
+        && let Ok((def_sg, created)) = st.db()?.ensure_default_security_group_with_flag(pid).await
+    {
+        if created && st.ml2.is_ovn_enabled() {
+            if let Err(e) = st.ovn.sync_sg_create(&def_sg.id, &def_sg.name).await {
+                error!(sg_id = %def_sg.id, error = %e, "OVN sync_sg_create for default SG failed");
+            } else {
+                for r in &def_sg.rules {
+                    if let Err(e) = st
+                        .ovn
+                        .sync_sg_rule_create(&neutron_ovn::OvnSgRuleSpec {
+                            rule_id: r.id.clone(),
+                            sg_id: r.security_group_id.clone(),
+                            direction: r.direction.clone(),
+                            ethertype: r.ethertype.clone(),
+                            protocol: r.protocol.clone(),
+                            port_range_min: r.port_range_min,
+                            port_range_max: r.port_range_max,
+                            remote_ip_prefix: r.remote_ip_prefix.clone(),
+                            remote_group_id: r.remote_group_id.clone(),
+                            remote_address_group_id: r.remote_address_group_id.clone(),
+                        })
+                        .await
+                    {
+                        error!(sg_id = %def_sg.id, rule_id = %r.id, error = %e, "OVN sync_sg_rule_create for default SG failed");
+                    }
+                }
+            }
+        }
+        effective_sgs = Some(vec![def_sg.id]);
+    }
     let aaps: Vec<AllowedAddressPair> = req["allowed_address_pairs"]
         .as_array()
         .map(|arr| {
@@ -201,10 +239,10 @@ pub async fn create_port(
             req["mac_address"].as_str(),
             req["admin_state_up"].as_bool().unwrap_or(true),
             req["device_id"].as_str().unwrap_or(""),
-            req["device_owner"].as_str().unwrap_or(""),
+            device_owner,
             fixed_ips,
-            sgs.as_deref(),
-            req["port_security_enabled"].as_bool(),
+            effective_sgs.as_deref(),
+            psec_opt,
             req["binding:host_id"].as_str(),
             req["binding:vnic_type"].as_str(),
             req.get("binding:profile"),

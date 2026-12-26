@@ -178,10 +178,26 @@ pub async fn list_subnets(
 ) -> Result<impl IntoResponse, ApiError> {
     let auth = authenticate_and_enforce(&st, &headers, "get_subnet", &PolicyTarget::default()).await?;
     let pid = auth.identity.project_id.as_deref();
+    let rbac_shared = if !auth.is_admin
+        && let Some(p) = pid
+    {
+        st.db()?
+            .list_rbac_shared_network_ids_for_project(p)
+            .await
+            .unwrap_or_default()
+    } else {
+        std::collections::HashSet::new()
+    };
     let nets = st.db()?.list_networks().await?;
     let visible_nets: std::collections::HashSet<String> = nets
         .into_iter()
-        .filter(|n| auth.is_admin || n.shared || n.external || Some(n.project_id.as_str()) == pid)
+        .filter(|n| {
+            auth.is_admin
+                || n.shared
+                || n.external
+                || Some(n.project_id.as_str()) == pid
+                || rbac_shared.contains(&n.id)
+        })
         .map(|n| n.id)
         .collect();
     let subs: Vec<Value> = st
@@ -209,7 +225,18 @@ pub async fn get_subnet(
     let s = st.db()?.get_subnet(&id).await?;
     if !auth.is_owner(&s.project_id) {
         let net = st.db()?.get_network(&s.network_id).await?;
-        if !net.shared && !net.external && !auth.is_owner(&net.project_id) {
+        let rbac_allowed = if !net.shared && !net.external && !auth.is_owner(&net.project_id)
+            && let Some(p) = auth.identity.project_id.as_deref()
+        {
+            st.db()?
+                .list_rbac_shared_network_ids_for_project(p)
+                .await
+                .map(|ids| ids.contains(&net.id))
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        if !net.shared && !net.external && !auth.is_owner(&net.project_id) && !rbac_allowed {
             return Err(ApiError::not_found(format!("Subnet {id}")));
         }
     }

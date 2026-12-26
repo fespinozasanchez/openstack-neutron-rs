@@ -29,7 +29,7 @@ async fn lookup_fip_external_mac(st: &SharedState, fip_id: &str) -> Option<Strin
         .filter(|m| !m.is_empty())
 }
 
-fn routes_to_ovn_specs(routes: &[HostRoute]) -> Vec<OvnStaticRouteSpec> {
+pub(crate) fn routes_to_ovn_specs(routes: &[HostRoute]) -> Vec<OvnStaticRouteSpec> {
     routes
         .iter()
         .map(|r| OvnStaticRouteSpec {
@@ -59,7 +59,7 @@ async fn build_port_networks(st: &SharedState, fixed_ips: &[neutron_db::FixedIp]
     nets
 }
 
-async fn build_router_interface_spec(
+pub(crate) async fn build_router_interface_spec(
     st: &SharedState,
     router_id: &str,
     port_id: &str,
