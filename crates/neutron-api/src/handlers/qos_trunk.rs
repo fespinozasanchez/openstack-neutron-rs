@@ -10,59 +10,15 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
 };
-use neutron_db::{PortRecord, SubPortRecord};
+use neutron_db::{FloatingIpRecord, PortRecord, RouterRecord, SubPortRecord};
 use neutron_ovn::{
-    OvnPortQosSpec, OvnQosBandwidthLimitRule, OvnQosDscpRule, OvnQosMinBandwidthRule,
-    OvnQosRuleSet, OvnSubPortSpec,
+    OvnFipQosSpec, OvnPortQosSpec, OvnQosRuleSet, OvnRouterGwQosSpec, OvnSubPortSpec,
 };
 use neutron_policy::PolicyTarget;
 use serde_json::{Value, json};
 use tracing::error;
 
-pub fn qos_rules_from_policy_json(rules: &[Value]) -> OvnQosRuleSet {
-    let mut set = OvnQosRuleSet::default();
-    for r in rules {
-        match r.get("type").and_then(Value::as_str) {
-            Some("bandwidth_limit") => {
-                if let Some(max_kbps) = r.get("max_kbps").and_then(Value::as_i64) {
-                    set.bandwidth_limits.push(OvnQosBandwidthLimitRule {
-                        max_kbps: max_kbps as i32,
-                        max_burst_kbps: r
-                            .get("max_burst_kbps")
-                            .and_then(Value::as_i64)
-                            .map(|v| v as i32),
-                        direction: r
-                            .get("direction")
-                            .and_then(Value::as_str)
-                            .unwrap_or("egress")
-                            .to_string(),
-                    });
-                }
-            }
-            Some("dscp_marking") => {
-                if let Some(dscp_mark) = r.get("dscp_mark").and_then(Value::as_i64) {
-                    set.dscp_marks.push(OvnQosDscpRule {
-                        dscp_mark: dscp_mark as i32,
-                    });
-                }
-            }
-            Some("minimum_bandwidth") => {
-                if let Some(min_kbps) = r.get("min_kbps").and_then(Value::as_i64) {
-                    set.min_bandwidths.push(OvnQosMinBandwidthRule {
-                        min_kbps: min_kbps as i32,
-                        direction: r
-                            .get("direction")
-                            .and_then(Value::as_str)
-                            .unwrap_or("egress")
-                            .to_string(),
-                    });
-                }
-            }
-            _ => {}
-        }
-    }
-    set
-}
+pub use neutron_ovn::qos_rules_from_policy_json;
 
 pub(crate) async fn sync_port_qos_to_ovn(
     st: &SharedState,
@@ -107,6 +63,125 @@ pub(crate) async fn sync_port_qos_to_ovn(
     };
     if let Err(e) = st.ovn.sync_port_qos(&spec).await {
         error!(port_id = %port.id, error = %e, "OVN sync_port_qos failed");
+        return Err(ApiError::from(e));
+    }
+    st.metrics.inc_ovn();
+    Ok(())
+}
+
+pub(crate) async fn sync_fip_qos_to_ovn(
+    st: &SharedState,
+    fip: &FloatingIpRecord,
+    clear_only: bool,
+) -> Result<(), ApiError> {
+    if !st.ml2.is_ovn_enabled() {
+        return Ok(());
+    }
+    let db = st.db()?;
+    let (gw_port_id, rules) = if clear_only {
+        (None, OvnQosRuleSet::default())
+    } else if let Some(rid) = fip.router_id.as_deref().filter(|s| !s.is_empty()) {
+        let gw_port = db.get_router(rid).await.ok().and_then(|r| r.gw_port_id);
+        let net_qos_id = db
+            .get_network(&fip.floating_network_id)
+            .await
+            .ok()
+            .and_then(|n| n.qos_policy_id);
+        let effective_policy_id = fip
+            .qos_policy_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| net_qos_id.as_deref().filter(|s| !s.is_empty()));
+        let rules = match effective_policy_id {
+            Some(pid) => {
+                let pol = db.get_qos_policy(pid).await?;
+                qos_rules_from_policy_json(&pol.rules)
+            }
+            None => OvnQosRuleSet::default(),
+        };
+        (gw_port, rules)
+    } else {
+        (None, OvnQosRuleSet::default())
+    };
+    let spec = OvnFipQosSpec {
+        fip_id: fip.id.clone(),
+        network_id: fip.floating_network_id.clone(),
+        router_id: if clear_only {
+            None
+        } else {
+            fip.router_id.clone()
+        },
+        gw_port_id,
+        floating_ip_address: fip.floating_ip_address.clone(),
+        fixed_port_id: fip.fixed_port_id.clone(),
+        is_distributed: false,
+        rules,
+    };
+    if let Err(e) = st.ovn.sync_fip_qos(&spec).await {
+        error!(fip_id = %fip.id, error = %e, "OVN sync_fip_qos failed");
+        return Err(ApiError::from(e));
+    }
+    st.metrics.inc_ovn();
+    Ok(())
+}
+
+pub(crate) async fn sync_router_gw_qos_to_ovn(
+    st: &SharedState,
+    router: &RouterRecord,
+    clear_gw_network_id: Option<&str>,
+) -> Result<(), ApiError> {
+    if !st.ml2.is_ovn_enabled() {
+        return Ok(());
+    }
+    let db = st.db()?;
+    if let Some(old_net_id) = clear_gw_network_id.filter(|s| !s.is_empty()) {
+        let clear_spec = OvnRouterGwQosSpec {
+            router_id: router.id.clone(),
+            gw_port_id: None,
+            gw_network_id: Some(old_net_id.to_string()),
+            rules: OvnQosRuleSet::default(),
+        };
+        if let Err(e) = st.ovn.sync_router_gw_qos(&clear_spec).await {
+            error!(router_id = %router.id, gw_network_id = %old_net_id, error = %e, "OVN sync_router_gw_qos clear failed");
+            return Err(ApiError::from(e));
+        }
+        st.metrics.inc_ovn();
+        return Ok(());
+    }
+    let gw_net_id = router
+        .external_gateway_info
+        .as_ref()
+        .and_then(|g| g["network_id"].as_str())
+        .filter(|s| !s.is_empty());
+    let Some(gw_net_id) = gw_net_id else {
+        return Ok(());
+    };
+    let net_qos_id = db
+        .get_network(gw_net_id)
+        .await
+        .ok()
+        .and_then(|n| n.qos_policy_id);
+    let gw_qos_id = router
+        .external_gateway_info
+        .as_ref()
+        .and_then(|g| g["qos_policy_id"].as_str())
+        .filter(|s| !s.is_empty());
+    let effective_policy_id = gw_qos_id.or_else(|| net_qos_id.as_deref().filter(|s| !s.is_empty()));
+    let rules = match effective_policy_id {
+        Some(pid) => {
+            let pol = db.get_qos_policy(pid).await?;
+            qos_rules_from_policy_json(&pol.rules)
+        }
+        None => OvnQosRuleSet::default(),
+    };
+    let spec = OvnRouterGwQosSpec {
+        router_id: router.id.clone(),
+        gw_port_id: router.gw_port_id.clone(),
+        gw_network_id: Some(gw_net_id.to_string()),
+        rules,
+    };
+    if let Err(e) = st.ovn.sync_router_gw_qos(&spec).await {
+        error!(router_id = %router.id, error = %e, "OVN sync_router_gw_qos failed");
         return Err(ApiError::from(e));
     }
     st.metrics.inc_ovn();

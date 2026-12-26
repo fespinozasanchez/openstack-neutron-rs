@@ -193,6 +193,10 @@ async fn sync_router_gw_change(
         .external_gateway_info
         .as_ref()
         .and_then(|g| g["network_id"].as_str());
+    if let Some(old_net_id) = old_gw_net {
+        crate::handlers::qos_trunk::sync_router_gw_qos_to_ovn(st, old_router, Some(old_net_id))
+            .await?;
+    }
     if let Err(e) = st
         .ovn
         .sync_router_gateway_clear(
@@ -210,6 +214,7 @@ async fn sync_router_gw_change(
             error!(router_id = %new_router.id, error = %e, "OVN sync_router_gateway_set failed");
             return Err(ApiError::from(e));
         }
+        crate::handlers::qos_trunk::sync_router_gw_qos_to_ovn(st, new_router, None).await?;
     }
     st.metrics.inc_ovn();
     Ok(())
@@ -294,6 +299,12 @@ pub async fn create_router(
                 let _ = st.db()?.delete_router(&r.id).await;
                 return Err(ApiError::from(e));
             }
+            if let Err(e) = crate::handlers::qos_trunk::sync_router_gw_qos_to_ovn(&st, &r, None).await {
+                error!(router_id = %r.id, error = ?e, "OVN sync_router_gw_qos failed; rolling back router");
+                let _ = st.ovn.sync_router_delete(&r.id).await;
+                let _ = st.db()?.delete_router(&r.id).await;
+                return Err(e);
+            }
         }
         st.metrics.inc_ovn();
     }
@@ -372,6 +383,14 @@ pub async fn delete_router(
     }
     st.db()?.delete_router(&id).await?;
     if st.ml2.is_ovn_enabled() {
+        if let Some(old_gw_net) = existing
+            .external_gateway_info
+            .as_ref()
+            .and_then(|g| g["network_id"].as_str())
+        {
+            crate::handlers::qos_trunk::sync_router_gw_qos_to_ovn(&st, &existing, Some(old_gw_net))
+                .await?;
+        }
         if let Err(e) = st.ovn.sync_router_delete(&id).await {
             error!(router_id = %id, error = %e, "OVN sync_router_delete failed");
             return Err(ApiError::from(e));
@@ -752,7 +771,7 @@ pub async fn create_floatingip(
         .or_else(|| req["tenant_id"].as_str())
         .filter(|s| auth.is_admin && !s.is_empty())
         .unwrap_or(auth.project_id()?);
-    let f = st
+    let mut f = st
         .db()?
         .create_floatingip(
             pid,
@@ -764,6 +783,15 @@ pub async fn create_floatingip(
             req["description"].as_str().unwrap_or(""),
         )
         .await?;
+    if let Some(qos_val) = req.get("qos_policy_id") {
+        let qos_opt = if qos_val.is_null() {
+            None
+        } else {
+            qos_val.as_str()
+        };
+        st.db()?.set_floatingip_qos_policy(&f.id, qos_opt).await?;
+        f = st.db()?.get_floatingip(&f.id).await?;
+    }
     if st.ml2.is_ovn_enabled() {
         if let (Some(rid), Some(fip_target), Some(port_id)) = (&f.router_id, &f.fixed_ip_address, &f.fixed_port_id) {
             let external_mac = lookup_fip_external_mac(&st, &f.id).await;
@@ -784,6 +812,12 @@ pub async fn create_floatingip(
                 error!(fip_id = %f.id, router_id = %rid, error = %e, "OVN sync_floatingip_associate failed; rolling back FIP");
                 let _ = st.db()?.delete_floatingip(&f.id).await;
                 return Err(ApiError::from(e));
+            }
+            if let Err(e) = crate::handlers::qos_trunk::sync_fip_qos_to_ovn(&st, &f, false).await {
+                error!(fip_id = %f.id, error = ?e, "OVN sync_fip_qos failed; rolling back FIP");
+                let _ = st.ovn.sync_floatingip_disassociate(rid, &f.floating_ip_address).await;
+                let _ = st.db()?.delete_floatingip(&f.id).await;
+                return Err(e);
             }
             st.metrics.inc_ovn();
         }
@@ -812,7 +846,7 @@ pub async fn update_floatingip(
     let port_opt = req
         .get("port_id")
         .map(|v| if v.is_null() { None } else { v.as_str() });
-    let f = st
+    let mut f = st
         .db()?
         .update_floatingip(
             &id,
@@ -821,6 +855,15 @@ pub async fn update_floatingip(
             req["description"].as_str(),
         )
         .await?;
+    if let Some(qos_val) = req.get("qos_policy_id") {
+        let qos_opt = if qos_val.is_null() {
+            None
+        } else {
+            qos_val.as_str()
+        };
+        st.db()?.set_floatingip_qos_policy(&id, qos_opt).await?;
+        f = st.db()?.get_floatingip(&id).await?;
+    }
     if st.ml2.is_ovn_enabled() {
         if let Some(old_rid) = &prev.router_id {
             if let Err(e) = st
@@ -852,6 +895,7 @@ pub async fn update_floatingip(
                 return Err(ApiError::from(e));
             }
         }
+        crate::handlers::qos_trunk::sync_fip_qos_to_ovn(&st, &f, false).await?;
         st.metrics.inc_ovn();
     }
     Ok((
@@ -873,6 +917,7 @@ pub async fn delete_floatingip(
     }
     let deleted = st.db()?.delete_floatingip(&id).await?;
     if st.ml2.is_ovn_enabled() {
+        crate::handlers::qos_trunk::sync_fip_qos_to_ovn(&st, &deleted, true).await?;
         if let Some(rid) = &deleted.router_id {
             if let Err(e) = st
                 .ovn
@@ -930,35 +975,43 @@ fn pf_json_to_ovn_spec(
     floating_ip_address: &str,
     router_id: &str,
 ) -> neutron_ovn::OvnPortForwardingSpec {
-    let i_start = pf["internal_port_start"]
-        .as_i64()
-        .or_else(|| pf["internal_port"].as_i64())
-        .unwrap_or(0) as i32;
-    let i_end = pf["internal_port_end"].as_i64().unwrap_or(i64::from(i_start)) as i32;
-    let e_start = pf["external_port_start"]
-        .as_i64()
-        .or_else(|| pf["external_port"].as_i64())
-        .unwrap_or(0) as i32;
-    let e_end = pf["external_port_end"].as_i64().unwrap_or(i64::from(e_start)) as i32;
-    neutron_ovn::OvnPortForwardingSpec {
-        pf_id: pf["id"].as_str().unwrap_or_default().to_string(),
-        floatingip_id: fip_id.to_string(),
-        floating_ip_address: floating_ip_address.to_string(),
-        router_id: router_id.to_string(),
-        internal_port_id: pf["internal_port_id"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string(),
-        internal_ip_address: pf["internal_ip_address"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string(),
-        internal_port_start: i_start,
-        internal_port_end: i_end,
-        external_port_start: e_start,
-        external_port_end: e_end,
-        protocol: pf["protocol"].as_str().unwrap_or("tcp").to_string(),
+    neutron_ovn::pf_value_to_ovn_spec(pf, fip_id, floating_ip_address, router_id)
+}
+
+/// Replaces an existing OVN port forwarding rule with rollback: if upserting
+/// `new_spec` fails after `old_spec` was deleted, restores `old_spec` VIPs.
+pub async fn replace_port_forwarding_ovn(
+    ovn: &dyn neutron_ovn::OvnBackend,
+    old_spec: &neutron_ovn::OvnPortForwardingSpec,
+    new_spec: &neutron_ovn::OvnPortForwardingSpec,
+) -> Result<(), neutron_ovn::ovsdb::OvnError> {
+    if let Err(e) = ovn.sync_port_forwarding_delete(old_spec).await {
+        error!(
+            fip_id = %old_spec.floatingip_id,
+            pf_id = %old_spec.pf_id,
+            error = %e,
+            "OVN sync_port_forwarding_delete failed during update"
+        );
+        return Err(e);
     }
+    if let Err(e) = ovn.sync_port_forwarding_upsert(new_spec).await {
+        error!(
+            fip_id = %new_spec.floatingip_id,
+            pf_id = %new_spec.pf_id,
+            error = %e,
+            "OVN sync_port_forwarding_upsert failed during update; restoring old VIPs"
+        );
+        if let Err(rb_err) = ovn.sync_port_forwarding_upsert(old_spec).await {
+            error!(
+                fip_id = %old_spec.floatingip_id,
+                pf_id = %old_spec.pf_id,
+                error = %rb_err,
+                "Rollback sync_port_forwarding_upsert(old_spec) failed"
+            );
+        }
+        return Err(e);
+    }
+    Ok(())
 }
 
 pub async fn list_port_forwardings(
@@ -1108,12 +1161,22 @@ pub async fn update_port_forwarding(
             let old_spec =
                 pf_json_to_ovn_spec(&old_pf, &fip.id, &fip.floating_ip_address, router_id);
             let new_spec = pf_json_to_ovn_spec(&pf, &fip.id, &fip.floating_ip_address, router_id);
-            if let Err(e) = st.ovn.sync_port_forwarding_delete(&old_spec).await {
-                error!(fip_id = %fip.id, pf_id = %pf_id, error = %e, "OVN sync_port_forwarding_delete failed during update");
-                return Err(ApiError::from(e));
-            }
-            if let Err(e) = st.ovn.sync_port_forwarding_upsert(&new_spec).await {
-                error!(fip_id = %fip.id, pf_id = %pf_id, error = %e, "OVN sync_port_forwarding_upsert failed during update");
+            if let Err(e) = replace_port_forwarding_ovn(st.ovn.as_ref(), &old_spec, &new_spec).await
+            {
+                let _ = st
+                    .db()?
+                    .update_port_forwarding_range(
+                        &fip_id,
+                        &pf_id,
+                        Some(old_spec.internal_port_id.as_str()),
+                        Some(old_spec.protocol.as_str()),
+                        Some(old_spec.internal_ip_address.as_str()),
+                        Some(old_spec.internal_port_start),
+                        Some(old_spec.internal_port_end),
+                        Some(old_spec.external_port_start),
+                        Some(old_spec.external_port_end),
+                    )
+                    .await;
                 return Err(ApiError::from(e));
             }
             st.metrics.inc_ovn();
