@@ -8,7 +8,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use neutron_db::NeutronStore;
 use neutron_ovn::ovsdb::{OvsdbClient, OvsdbTlsConfig, ovsdb_map_get};
-use neutron_ovn::{OVN_NB_DB, OVN_SB_DB};
+use neutron_ovn::{
+    LiveOvnClient, OVN_NB_DB, OVN_SB_DB, OvnBackend, OvnPortQosSpec, OvnSubPortSpec,
+    pf_value_to_ovn_spec, qos_rules_from_policy_json,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{info, warn};
@@ -27,6 +30,12 @@ pub struct MaintenanceReport {
     pub missing_port_forwardings: Vec<String>, // pf_id missing expected OVN Load_Balancer
     pub segment_host_mappings_updated: usize,
     pub port_statuses_updated: usize,
+    #[serde(default)]
+    pub qos_ports_repaired: usize,
+    #[serde(default)]
+    pub trunk_subports_repaired: usize,
+    #[serde(default)]
+    pub port_forwardings_repaired: usize,
     pub stale_hash_ring_removed: u64,
 }
 
@@ -220,6 +229,14 @@ pub trait MaintenanceBackend: Send + Sync {
     async fn load_snapshot(&self) -> Result<MaintenanceSnapshot, String>;
     async fn ensure_segment_host_mapping(&self, segment_id: &str, host: &str) -> Result<bool, String>;
     async fn update_port_status(&self, port_id: &str, status: &str) -> Result<bool, String>;
+    async fn repair_port_qos(&self, port_id: &str) -> Result<bool, String>;
+    async fn repair_trunk_subport(
+        &self,
+        subport_id: &str,
+        parent_port_id: &str,
+        vlan_tag: i32,
+    ) -> Result<bool, String>;
+    async fn repair_port_forwarding(&self, pf_id: &str) -> Result<bool, String>;
     async fn cleanup_old_hash_ring(&self, cache_timeout_secs: i64) -> Result<u64, String>;
 }
 
@@ -227,6 +244,7 @@ pub struct LiveMaintenanceBackend {
     store: Arc<NeutronStore>,
     nb_client: OvsdbClient,
     sb_client: OvsdbClient,
+    ovn: LiveOvnClient,
 }
 
 impl LiveMaintenanceBackend {
@@ -243,8 +261,9 @@ impl LiveMaintenanceBackend {
     ) -> Self {
         Self {
             store,
-            nb_client: OvsdbClient::with_tls(nb_conns, nb_tls),
-            sb_client: OvsdbClient::with_tls(sb_conns, sb_tls),
+            nb_client: OvsdbClient::with_tls(nb_conns.clone(), nb_tls.clone()),
+            sb_client: OvsdbClient::with_tls(sb_conns.clone(), sb_tls.clone()),
+            ovn: LiveOvnClient::with_tls(nb_conns, sb_conns, nb_tls, sb_tls),
         }
     }
 }
@@ -383,6 +402,103 @@ impl MaintenanceBackend for LiveMaintenanceBackend {
             .map_err(|e| e.to_string())
     }
 
+    async fn repair_port_qos(&self, port_id: &str) -> Result<bool, String> {
+        let port = match self.store.get_port(port_id).await {
+            Ok(p) => p,
+            Err(neutron_db::DbError::NotFound(_)) => return Ok(false),
+            Err(e) => return Err(e.to_string()),
+        };
+        if port.device_owner.starts_with("network:") || port.binding_vnic_type == "direct" {
+            return Ok(false);
+        }
+        let effective_policy_id = port
+            .qos_policy_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                port.qos_network_policy_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+            });
+        let Some(policy_id) = effective_policy_id else {
+            return Ok(false);
+        };
+        let pol = self
+            .store
+            .get_qos_policy(policy_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let is_physical_network = match self.store.get_network(&port.network_id).await {
+            Ok(net) => net
+                .segments
+                .iter()
+                .any(|s| matches!(s.network_type.as_str(), "flat" | "vlan")),
+            Err(_) => false,
+        };
+        let spec = OvnPortQosSpec {
+            port_id: port.id,
+            network_id: port.network_id,
+            is_physical_network,
+            rules: qos_rules_from_policy_json(&pol.rules),
+        };
+        self.ovn
+            .sync_port_qos(&spec)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    async fn repair_trunk_subport(
+        &self,
+        subport_id: &str,
+        parent_port_id: &str,
+        vlan_tag: i32,
+    ) -> Result<bool, String> {
+        let spec = OvnSubPortSpec {
+            port_id: subport_id.to_string(),
+            segmentation_type: "vlan".to_string(),
+            segmentation_id: vlan_tag,
+        };
+        self.ovn
+            .sync_trunk_subports_attach(parent_port_id, &[spec])
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    async fn repair_port_forwarding(&self, pf_id: &str) -> Result<bool, String> {
+        let all_pfs = self
+            .store
+            .list_all_port_forwardings_with_fip()
+            .await
+            .map_err(|e| e.to_string())?;
+        let Some(pf) = all_pfs
+            .into_iter()
+            .find(|r| r.get("id").and_then(Value::as_str) == Some(pf_id))
+        else {
+            return Ok(false);
+        };
+        let (Some(fip_id), Some(fip_addr), Some(router_id)) = (
+            pf.get("floatingip_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty()),
+            pf.get("floating_ip_address")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty()),
+            pf.get("router_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty()),
+        ) else {
+            return Ok(false);
+        };
+        let spec = pf_value_to_ovn_spec(&pf, fip_id, fip_addr, router_id);
+        self.ovn
+            .sync_port_forwarding_upsert(&spec)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
     async fn cleanup_old_hash_ring(&self, cache_timeout_secs: i64) -> Result<u64, String> {
         self.store
             .cleanup_old_hash_ring_nodes(cache_timeout_secs)
@@ -415,6 +531,56 @@ pub async fn run_maintenance_cycle(
                     to = %target_status,
                     "Reconciled Neutron port status with OVN NB Logical_Switch_Port"
                 );
+            }
+        }
+        for port_id in &report.missing_qos_ports {
+            match backend.repair_port_qos(port_id).await {
+                Ok(true) => {
+                    report.qos_ports_repaired += 1;
+                    info!(port_id = %port_id, "Repaired missing OVN QoS configuration for port");
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    warn!(port_id = %port_id, error = %e, "Failed repairing OVN QoS for port; continuing maintenance cycle");
+                }
+            }
+        }
+        for (subport_id, parent_id, vlan_tag) in &report.missing_trunk_subports {
+            match backend
+                .repair_trunk_subport(subport_id, parent_id, *vlan_tag)
+                .await
+            {
+                Ok(true) => {
+                    report.trunk_subports_repaired += 1;
+                    info!(
+                        subport_id = %subport_id,
+                        parent_port_id = %parent_id,
+                        vlan_tag = *vlan_tag,
+                        "Repaired missing OVN trunk subport binding"
+                    );
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    warn!(
+                        subport_id = %subport_id,
+                        parent_port_id = %parent_id,
+                        vlan_tag = *vlan_tag,
+                        error = %e,
+                        "Failed repairing OVN trunk subport; continuing maintenance cycle"
+                    );
+                }
+            }
+        }
+        for pf_id in &report.missing_port_forwardings {
+            match backend.repair_port_forwarding(pf_id).await {
+                Ok(true) => {
+                    report.port_forwardings_repaired += 1;
+                    info!(pf_id = %pf_id, "Repaired missing OVN port forwarding Load_Balancer");
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    warn!(pf_id = %pf_id, error = %e, "Failed repairing OVN port forwarding; continuing maintenance cycle");
+                }
             }
         }
     }

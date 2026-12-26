@@ -216,6 +216,26 @@ impl NeutronRpcBackend for StoreRpcBackend {
         port_id: &str,
         port_req: &Value,
     ) -> Result<Option<Value>, String> {
+        let old_port = match self.store.get_port(port_id).await {
+            Ok(p) => p,
+            Err(neutron_db::DbError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
+        let req = port_req.get("port").unwrap_or(port_req);
+        let network_id = req["network_id"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&old_port.network_id);
+        if !crate::rpc_helpers::is_valid_dhcp_device_id(&old_port.device_id, network_id, host) {
+            tracing::warn!(
+                host = %host,
+                port_id = %port_id,
+                network_id = %network_id,
+                device_id = %old_port.device_id,
+                "Refusing update_dhcp_port for port with invalid DHCP device_id"
+            );
+            return Ok(None);
+        }
         self.store
             .rpc_update_dhcp_port(host, port_id, port_req)
             .await

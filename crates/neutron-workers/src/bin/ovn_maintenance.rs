@@ -117,6 +117,9 @@ async fn main() -> Result<()> {
                             missing_routers = report.missing_routers.len(),
                             shm_updated = report.segment_host_mappings_updated,
                             port_status_updated = report.port_statuses_updated,
+                            qos_repaired = report.qos_ports_repaired,
+                            trunk_repaired = report.trunk_subports_repaired,
+                            pf_repaired = report.port_forwardings_repaired,
                             stale_hash_ring_removed = report.stale_hash_ring_removed,
                             "OVN maintenance cycle complete"
                         );
