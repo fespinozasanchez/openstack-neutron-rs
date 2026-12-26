@@ -675,6 +675,41 @@ pub fn ovsdb_map(pairs: &[(&str, &str)]) -> Value {
     json!(["map", items])
 }
 
+/// Encodes key-value string pairs from owned strings into OVSDB `["map", [[k, v], ...]]`.
+pub fn ovsdb_string_map(pairs: &[(String, String)]) -> Value {
+    let items: Vec<Value> = pairs.iter().map(|(k, v)| json!([k, v])).collect();
+    json!(["map", items])
+}
+
+/// Encodes key-value integer pairs into OVSDB `["map", [[k, int], ...]]` format
+/// (used by OVN NB `QoS.bandwidth` for `rate` and `burst`).
+pub fn ovsdb_int_map(pairs: &[(&str, i64)]) -> Value {
+    let items: Vec<Value> = pairs.iter().map(|(k, v)| json!([k, v])).collect();
+    json!(["map", items])
+}
+
+/// Extracts all string `(key, value)` pairs from an OVSDB `["map", [[k, v], ...]]` field.
+pub fn ovsdb_map_entries(val: &Value) -> Vec<(String, String)> {
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+    if arr.first().and_then(Value::as_str) != Some("map") {
+        return Vec::new();
+    }
+    let Some(pairs) = arr.get(1).and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    pairs
+        .iter()
+        .filter_map(|p| {
+            let pair = p.as_array()?;
+            let k = pair.first()?.as_str()?;
+            let v = pair.get(1)?.as_str()?;
+            Some((k.to_string(), v.to_string()))
+        })
+        .collect()
+}
+
 /// Encodes a slice of values into OVSDB `["set", [...]]` format.
 pub fn ovsdb_set(items: Vec<Value>) -> Value {
     json!(["set", items])

@@ -1,4 +1,24 @@
 pub mod ovsdb;
+pub mod port_forwarding;
+pub mod qos;
+pub mod trunk;
+
+pub use port_forwarding::{
+    ExpandedPortForwardingVip, OvnPortForwardingSpec, PORT_FORWARDING_PLUGIN,
+    PORT_FORWARDING_PREFIX, build_port_forwarding_delete_ops, build_port_forwarding_upsert_ops,
+    expand_port_forwarding_vips, format_endpoint, normalize_pf_protocol, pf_lb_name,
+};
+pub use qos::{
+    LSP_OPTION_QOS_BURST, LSP_OPTION_QOS_MAX_RATE, LSP_OPTION_QOS_MIN_RATE,
+    OVN_QOS_DEFAULT_RULE_PRIORITY, OVN_QOS_FIP_RULE_PRIORITY, OvnPortQosSpec,
+    OvnQosBandwidthLimitRule, OvnQosDscpRule, OvnQosMinBandwidthRule, OvnQosRuleSet,
+    build_lsp_qos_options, build_port_qos_sync_ops, build_qos_row, build_qos_rule_match,
+    merge_lsp_qos_options, ovn_qos_direction, validate_dscp_mark,
+};
+pub use trunk::{
+    OvnSubPortSpec, TRUNK_SUBPORT_OWNER, build_trunk_subports_attach_ops,
+    build_trunk_subports_detach_ops, validate_subport_spec,
+};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -212,6 +232,24 @@ pub trait OvnBackend: Send + Sync {
     async fn sync_address_group_delete(&self, group_id: &str) -> Result<(), OvnError>;
     async fn sync_subnet_dhcp(&self, spec: &OvnSubnetDhcpSpec) -> Result<(), OvnError>;
     async fn sync_subnet_dhcp_delete(&self, subnet_id: &str) -> Result<(), OvnError>;
+    async fn sync_port_qos(&self, spec: &OvnPortQosSpec) -> Result<(), OvnError>;
+    async fn sync_port_forwarding_upsert(
+        &self,
+        spec: &OvnPortForwardingSpec,
+    ) -> Result<(), OvnError>;
+    async fn sync_port_forwarding_delete(
+        &self,
+        spec: &OvnPortForwardingSpec,
+    ) -> Result<(), OvnError>;
+    async fn sync_trunk_subports_attach(
+        &self,
+        parent_port_id: &str,
+        subports: &[OvnSubPortSpec],
+    ) -> Result<(), OvnError>;
+    async fn sync_trunk_subports_detach(
+        &self,
+        subports: &[OvnSubPortSpec],
+    ) -> Result<(), OvnError>;
     async fn list_sb_agents(&self) -> Result<Vec<OvnAgentInfo>, OvnError>;
     async fn list_sb_port_up_map(&self) -> Result<HashMap<String, bool>, OvnError>;
 }
@@ -350,6 +388,34 @@ impl OvnBackend for NoopOvnBackend {
         Ok(())
     }
     async fn sync_subnet_dhcp_delete(&self, _subnet_id: &str) -> Result<(), OvnError> {
+        Ok(())
+    }
+    async fn sync_port_qos(&self, _spec: &OvnPortQosSpec) -> Result<(), OvnError> {
+        Ok(())
+    }
+    async fn sync_port_forwarding_upsert(
+        &self,
+        _spec: &OvnPortForwardingSpec,
+    ) -> Result<(), OvnError> {
+        Ok(())
+    }
+    async fn sync_port_forwarding_delete(
+        &self,
+        _spec: &OvnPortForwardingSpec,
+    ) -> Result<(), OvnError> {
+        Ok(())
+    }
+    async fn sync_trunk_subports_attach(
+        &self,
+        _parent_port_id: &str,
+        _subports: &[OvnSubPortSpec],
+    ) -> Result<(), OvnError> {
+        Ok(())
+    }
+    async fn sync_trunk_subports_detach(
+        &self,
+        _subports: &[OvnSubPortSpec],
+    ) -> Result<(), OvnError> {
         Ok(())
     }
     async fn list_sb_agents(&self) -> Result<Vec<OvnAgentInfo>, OvnError> {
@@ -2370,6 +2436,210 @@ impl OvnBackend for LiveOvnClient {
                 .await
             {
                 error!("OVN NB sync_subnet_dhcp_delete({subnet_id}) failed: {e}");
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    async fn sync_port_qos(&self, spec: &OvnPortQosSpec) -> Result<(), OvnError> {
+        if !self.nb.is_configured() {
+            return Ok(());
+        }
+        let lsp_rows = self
+            .nb
+            .select(
+                OVN_NB_DB,
+                "Logical_Switch_Port",
+                vec![json!(["name", "==", spec.port_id])],
+                Some(vec!["_uuid", "type", "options"]),
+            )
+            .await?;
+        let Some(lsp) = lsp_rows.first() else {
+            return Ok(());
+        };
+        if lsp.get("type").and_then(Value::as_str) == Some("external") {
+            return Ok(());
+        }
+        let existing_options = lsp
+            .get("options")
+            .cloned()
+            .unwrap_or_else(|| ovsdb_map(&[]));
+        let existing_qos = self
+            .nb
+            .select(
+                OVN_NB_DB,
+                "QoS",
+                vec![],
+                Some(vec!["_uuid", "external_ids"]),
+            )
+            .await?;
+        let ops = build_port_qos_sync_ops(spec, &existing_qos, &existing_options)?;
+        if !ops.is_empty() {
+            if let Err(e) = self.nb.transact(OVN_NB_DB, ops).await {
+                error!("OVN NB sync_port_qos({}) failed: {e}", spec.port_id);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    async fn sync_port_forwarding_upsert(
+        &self,
+        spec: &OvnPortForwardingSpec,
+    ) -> Result<(), OvnError> {
+        if !self.nb.is_configured() {
+            return Ok(());
+        }
+        let existing_lbs = self
+            .nb
+            .select(
+                OVN_NB_DB,
+                "Load_Balancer",
+                vec![],
+                Some(vec!["_uuid", "name", "vips", "protocol", "external_ids"]),
+            )
+            .await?;
+        let rtr_name = Self::ovn_lr_name(&spec.router_id);
+        let lrp_rows = self
+            .nb
+            .select(
+                OVN_NB_DB,
+                "Logical_Router_Port",
+                vec![],
+                Some(vec!["name", "gateway_chassis", "external_ids"]),
+            )
+            .await?;
+        let router_ls_names: Vec<String> = lrp_rows
+            .iter()
+            .filter(|r| {
+                r.get("external_ids")
+                    .and_then(|m| ovsdb_map_get(m, "neutron:router_name"))
+                    == Some(rtr_name.as_str())
+                    && r.get("external_ids")
+                        .and_then(|m| ovsdb_map_get(m, "neutron:is_ext_gw"))
+                        .map(|v| !v.eq_ignore_ascii_case("true"))
+                        .unwrap_or(true)
+            })
+            .filter_map(|r| {
+                r.get("external_ids")
+                    .and_then(|m| ovsdb_map_get(m, "neutron:network_name"))
+                    .map(String::from)
+            })
+            .collect();
+        let ops = build_port_forwarding_upsert_ops(spec, &existing_lbs, &router_ls_names)?;
+        if !ops.is_empty() {
+            if let Err(e) = self.nb.transact(OVN_NB_DB, ops).await {
+                error!(
+                    "OVN NB sync_port_forwarding_upsert({}) failed: {e}",
+                    spec.pf_id
+                );
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    async fn sync_port_forwarding_delete(
+        &self,
+        spec: &OvnPortForwardingSpec,
+    ) -> Result<(), OvnError> {
+        if !self.nb.is_configured() {
+            return Ok(());
+        }
+        let existing_lbs = self
+            .nb
+            .select(
+                OVN_NB_DB,
+                "Load_Balancer",
+                vec![],
+                Some(vec!["_uuid", "name", "vips", "protocol", "external_ids"]),
+            )
+            .await?;
+        let rtr_name = Self::ovn_lr_name(&spec.router_id);
+        let lrp_rows = self
+            .nb
+            .select(
+                OVN_NB_DB,
+                "Logical_Router_Port",
+                vec![],
+                Some(vec!["name", "external_ids"]),
+            )
+            .await?;
+        let router_ls_names: Vec<String> = lrp_rows
+            .iter()
+            .filter(|r| {
+                r.get("external_ids")
+                    .and_then(|m| ovsdb_map_get(m, "neutron:router_name"))
+                    == Some(rtr_name.as_str())
+                    && r.get("external_ids")
+                        .and_then(|m| ovsdb_map_get(m, "neutron:is_ext_gw"))
+                        .map(|v| !v.eq_ignore_ascii_case("true"))
+                        .unwrap_or(true)
+            })
+            .filter_map(|r| {
+                r.get("external_ids")
+                    .and_then(|m| ovsdb_map_get(m, "neutron:network_name"))
+                    .map(String::from)
+            })
+            .collect();
+        let ops = build_port_forwarding_delete_ops(spec, &existing_lbs, &router_ls_names)?;
+        if !ops.is_empty() {
+            if let Err(e) = self.nb.transact(OVN_NB_DB, ops).await {
+                error!(
+                    "OVN NB sync_port_forwarding_delete({}) failed: {e}",
+                    spec.pf_id
+                );
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    async fn sync_trunk_subports_attach(
+        &self,
+        parent_port_id: &str,
+        subports: &[OvnSubPortSpec],
+    ) -> Result<(), OvnError> {
+        if !self.nb.is_configured() || subports.is_empty() {
+            return Ok(());
+        }
+        let parent_rows = self
+            .nb
+            .select(
+                OVN_NB_DB,
+                "Logical_Switch_Port",
+                vec![json!(["name", "==", parent_port_id])],
+                Some(vec!["_uuid", "type"]),
+            )
+            .await?;
+        let Some(parent) = parent_rows.first() else {
+            return Ok(());
+        };
+        if parent.get("type").and_then(Value::as_str) == Some("external") {
+            return Ok(());
+        }
+        let ops = build_trunk_subports_attach_ops(parent_port_id, subports)?;
+        if !ops.is_empty() {
+            if let Err(e) = self.nb.transact(OVN_NB_DB, ops).await {
+                error!("OVN NB sync_trunk_subports_attach({parent_port_id}) failed: {e}");
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    async fn sync_trunk_subports_detach(
+        &self,
+        subports: &[OvnSubPortSpec],
+    ) -> Result<(), OvnError> {
+        if !self.nb.is_configured() || subports.is_empty() {
+            return Ok(());
+        }
+        let ops = build_trunk_subports_detach_ops(subports);
+        if !ops.is_empty() {
+            if let Err(e) = self.nb.transact(OVN_NB_DB, ops).await {
+                error!("OVN NB sync_trunk_subports_detach failed: {e}");
                 return Err(e);
             }
         }
