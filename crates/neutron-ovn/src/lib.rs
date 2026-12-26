@@ -1279,6 +1279,14 @@ impl OvnBackend for LiveOvnClient {
                 "mutations": [["ports", "insert", ["named-uuid", "lsp_new"]]]
             }),
         ];
+        if spec.port_security_enabled || !spec.security_group_ids.is_empty() {
+            ops.push(json!({
+                "op": "mutate",
+                "table": "Port_Group",
+                "where": [["name", "==", "neutron_pg_drop"]],
+                "mutations": [["ports", "insert", ["named-uuid", "lsp_new"]]]
+            }));
+        }
         for sg_id in &spec.security_group_ids {
             ops.push(json!({
                 "op": "mutate",
@@ -1458,6 +1466,20 @@ impl OvnBackend for LiveOvnClient {
                     "mutations": [["ports", "insert", lsp_uuid.clone()]]
                 }));
             }
+            // Keep `neutron_pg_drop` membership 1:1 with upstream ML2/OVN (`ovn_client.py`):
+            // any port with port security enabled / security groups MUST join `neutron_pg_drop`
+            // so traffic not explicitly permitted by a SG `allow-related` ACL is dropped.
+            let drop_op = if spec.port_security_enabled || !spec.security_group_ids.is_empty() {
+                "insert"
+            } else {
+                "delete"
+            };
+            ops.push(json!({
+                "op": "mutate",
+                "table": "Port_Group",
+                "where": [["name", "==", "neutron_pg_drop"]],
+                "mutations": [["ports", drop_op, lsp_uuid.clone()]]
+            }));
         }
 
         if let Err(e) = self.nb.transact(OVN_NB_DB, ops).await {
