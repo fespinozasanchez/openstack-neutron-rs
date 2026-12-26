@@ -13,7 +13,7 @@ use tokio::process::Command;
 use tracing::{info, warn};
 
 use crate::haproxy::{is_safe_network_id, namespace_name, render_haproxy_config_with_mode};
-use crate::podman::{PodmanError, SidecarManager};
+use crate::podman::{PodmanError, SidecarManager, SidecarStatus};
 
 pub const METADATA_LINK_LOCAL_CIDR: &str = "169.254.169.254/32";
 
@@ -142,6 +142,31 @@ pub fn compute_reconcile_plan(
         to_provision,
         to_teardown,
     }
+}
+
+/// Returns network IDs of stopped/exited sidecar containers whose networks
+/// are no longer desired (and have no running sidecar) so they can be reaped
+/// cleanly without ever touching active/desired networks.
+pub fn compute_stopped_stale_sidecars(
+    desired: &[DesiredNetwork],
+    existing_sidecars: &[SidecarStatus],
+) -> Vec<String> {
+    let desired_ids: BTreeSet<&str> = desired.iter().map(|d| d.network_id.as_str()).collect();
+    let running_ids: BTreeSet<&str> = existing_sidecars
+        .iter()
+        .filter(|s| s.running)
+        .map(|s| s.network_id.as_str())
+        .collect();
+    let mut stale: BTreeSet<String> = BTreeSet::new();
+    for s in existing_sidecars {
+        if !s.running
+            && !desired_ids.contains(s.network_id.as_str())
+            && !running_ids.contains(s.network_id.as_str())
+        {
+            stale.insert(s.network_id.clone());
+        }
+    }
+    stale.into_iter().collect()
 }
 
 /// Builds the pure-Rust RFC 7047 OVSDB transaction attaching `host_veth` to
@@ -326,6 +351,7 @@ impl DatapathExecutor for SystemDatapathExecutor {
 pub struct ReconcileReport {
     pub provisioned: usize,
     pub torn_down: usize,
+    pub reaped_stopped: usize,
 }
 
 /// Runs one full idempotent metadata datapath + HAProxy sidecar reconciliation pass.
@@ -345,6 +371,7 @@ pub async fn reconcile_once(
         .map(|s| s.network_id.clone())
         .collect();
     let plan = compute_reconcile_plan(desired, &running_ids);
+    let stopped_stale = compute_stopped_stale_sidecars(desired, &existing_list);
 
     std::fs::create_dir_all(config_dir)?;
     std::fs::create_dir_all(pid_dir)?;
@@ -384,6 +411,20 @@ pub async fn reconcile_once(
         let _ = std::fs::remove_file(cfg_path);
         info!(network_id = %net_id, "Tore down unused OVN metadata datapath and HAProxy sidecar");
         report.torn_down += 1;
+    }
+
+    for net_id in &stopped_stale {
+        if !is_safe_network_id(net_id) {
+            warn!(network_id = %net_id, "Refused to reap stopped sidecar with unsafe network_id");
+            continue;
+        }
+        sidecars.remove_sidecar(net_id).await?;
+        executor.teardown_netns_and_ovs(net_id).await?;
+        let cfg_path = config_dir.join(format!("{net_id}.conf"));
+        let _ = std::fs::remove_file(cfg_path);
+        info!(network_id = %net_id, "Reaped stopped stale OVN metadata sidecar");
+        report.torn_down += 1;
+        report.reaped_stopped += 1;
     }
 
     Ok(report)

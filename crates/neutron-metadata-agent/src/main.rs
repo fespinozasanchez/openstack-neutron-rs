@@ -224,6 +224,7 @@ async fn main() -> Result<()> {
                                     info!(
                                         provisioned = rep.provisioned,
                                         torn_down = rep.torn_down,
+                                        reaped_stopped = rep.reaped_stopped,
                                         "Metadata datapath reconcile applied changes"
                                     );
                                 }

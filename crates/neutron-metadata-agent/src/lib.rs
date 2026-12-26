@@ -6,7 +6,7 @@ pub mod proxy;
 pub use datapath::{
     DatapathError, DatapathExecutor, DesiredNetwork, METADATA_LINK_LOCAL_CIDR, ReconcilePlan,
     ReconcileReport, SystemDatapathExecutor, build_ovs_attach_ops, compute_desired_networks,
-    compute_reconcile_plan, reconcile_once, veth_pair_names,
+    compute_reconcile_plan, compute_stopped_stale_sidecars, reconcile_once, veth_pair_names,
 };
 pub use haproxy::{
     OVN_METADATA_LISTEN_ADDR, OVN_METADATA_NAMESPACE_PREFIX, is_safe_network_id, namespace_name,
