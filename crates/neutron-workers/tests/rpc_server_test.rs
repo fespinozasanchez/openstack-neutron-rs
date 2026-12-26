@@ -67,6 +67,14 @@ impl NeutronRpcBackend for FakeRpcBackend {
         Ok(Some(json!({ "router_id": router_id, "gw_port": { "id": "gw-1" } })))
     }
 
+    async fn get_vpn_services_on_host(&self, host: &str) -> Result<Vec<Value>, String> {
+        Ok(vec![json!({ "id": "vpn-1", "host": host, "ipsec_site_connections": [] })])
+    }
+
+    async fn update_vpn_status(&self, status_list: &[Value]) -> Result<usize, String> {
+        Ok(status_list.len())
+    }
+
     async fn report_agent_state(&self, agent_state: &Value) -> Result<bool, String> {
         self.reported_states.lock().unwrap().push(agent_state.clone());
         Ok(true)
@@ -178,9 +186,9 @@ fn env(method: &str, args: Value) -> DecodedOsloEnvelope {
 }
 
 #[test]
-fn builds_all_twelve_neutron_rpc_bindings() {
+fn builds_all_fifteen_neutron_rpc_bindings() {
     let bindings = build_neutron_rpc_bindings("neutron", "ctrl-1");
-    assert_eq!(bindings.len(), 12);
+    assert_eq!(bindings.len(), 15);
     let names: Vec<&str> = bindings.iter().map(|b| b.queue_name.as_str()).collect();
     assert_eq!(
         names,
@@ -197,6 +205,9 @@ fn builds_all_twelve_neutron_rpc_bindings() {
             "q-l3-plugin",
             "q-l3-plugin.ctrl-1",
             "q-l3-plugin_fanout",
+            "ipsec_driver",
+            "ipsec_driver.ctrl-1",
+            "ipsec_driver_fanout",
         ]
     );
     assert!(!bindings[0].is_fanout);
@@ -204,6 +215,7 @@ fn builds_all_twelve_neutron_rpc_bindings() {
     assert!(bindings[5].is_fanout);
     assert!(bindings[8].is_fanout);
     assert!(bindings[11].is_fanout);
+    assert!(bindings[14].is_fanout);
 }
 
 #[test]

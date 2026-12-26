@@ -16,6 +16,7 @@ pub const Q_PLUGIN_TOPIC: &str = "q-plugin";
 pub const Q_REPORTS_TOPIC: &str = "q-reports-plugin";
 pub const Q_DHCP_PLUGIN_TOPIC: &str = "q-dhcp-plugin";
 pub const Q_L3_PLUGIN_TOPIC: &str = "q-l3-plugin";
+pub const IPSEC_DRIVER_TOPIC: &str = "ipsec_driver";
 
 #[async_trait]
 pub trait NeutronRpcBackend: Send + Sync {
@@ -64,6 +65,9 @@ pub trait NeutronRpcBackend: Send + Sync {
     ) -> Result<usize, String>;
     async fn get_service_plugin_list(&self) -> Result<Vec<String>, String>;
     async fn get_external_network_id(&self) -> Result<Option<String>, String>;
+    // ipsec_driver (VPNaaS)
+    async fn get_vpn_services_on_host(&self, host: &str) -> Result<Vec<Value>, String>;
+    async fn update_vpn_status(&self, status_list: &[Value]) -> Result<usize, String>;
 }
 
 pub struct StoreRpcBackend {
@@ -287,6 +291,20 @@ impl NeutronRpcBackend for StoreRpcBackend {
             .await
             .map_err(|e| e.to_string())
     }
+
+    async fn get_vpn_services_on_host(&self, host: &str) -> Result<Vec<Value>, String> {
+        self.store
+            .rpc_get_vpn_services_on_host(host)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn update_vpn_status(&self, status_list: &[Value]) -> Result<usize, String> {
+        self.store
+            .rpc_update_vpn_status(status_list)
+            .await
+            .map_err(|e| e.to_string())
+    }
 }
 
 pub fn build_neutron_rpc_bindings(exchange: &str, host: &str) -> Vec<QueueBinding> {
@@ -295,6 +313,7 @@ pub fn build_neutron_rpc_bindings(exchange: &str, host: &str) -> Vec<QueueBindin
         Q_REPORTS_TOPIC,
         Q_DHCP_PLUGIN_TOPIC,
         Q_L3_PLUGIN_TOPIC,
+        IPSEC_DRIVER_TOPIC,
     ];
     let mut bindings = Vec::with_capacity(topics.len() * 3);
     for topic in topics {
@@ -752,6 +771,28 @@ impl Ml2RpcDispatcher {
                     .await
                     .map_err(RpcError::Handler)?;
                 Ok(ext_id.map(Value::String).unwrap_or(Value::Null))
+            }
+            "get_vpn_services_on_host" => {
+                let host = args.get("host").and_then(Value::as_str).unwrap_or_default();
+                let svcs = self
+                    .backend
+                    .get_vpn_services_on_host(host)
+                    .await
+                    .map_err(RpcError::Handler)?;
+                Ok(Value::Array(svcs))
+            }
+            "update_status" => {
+                let status_list = args
+                    .get("status")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let _ = self
+                    .backend
+                    .update_vpn_status(&status_list)
+                    .await
+                    .map_err(RpcError::Handler)?;
+                Ok(json!(null))
             }
             other => Err(RpcError::UnknownMethod(other.to_string())),
         }

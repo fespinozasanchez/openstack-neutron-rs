@@ -78,6 +78,250 @@ impl NeutronStore {
             .ok_or_else(|| DbError::NotFound(format!("VPNService {id}")))
     }
 
+    /// Returns full `make_vpnservice_dict` payloads for `neutron_ovn_vpn_agent`'s
+    /// `ipsec_driver` RPC `get_vpn_services_on_host(host)` (1:1 with `base_ipsec.py`).
+    pub async fn rpc_get_vpn_services_on_host(&self, _host: &str) -> Result<Vec<Value>, DbError> {
+        let services = self.list_vpnservices().await?;
+        if services.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conns = sqlx::query(
+            "SELECT id, project_id, name, description, peer_address, peer_id, route_mode, mtu,
+                    initiator, auth_mode, psk, dpd_action, dpd_interval, dpd_timeout, status,
+                    admin_state_up, vpnservice_id, ipsecpolicy_id, ikepolicy_id,
+                    local_ep_group_id, peer_ep_group_id, local_id
+             FROM ipsec_site_connections",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+        if conns.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ike_policies = self.list_ikepolicies().await?;
+        let ipsec_policies = self.list_ipsecpolicies().await?;
+        let ep_groups = self.list_vpn_endpoint_groups().await?;
+        let subnet_rows = sqlx::query("SELECT id, cidr FROM subnets")
+            .fetch_all(&self.pool)
+            .await
+            .unwrap_or_default();
+        let mut subnet_cidrs: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        for sr in subnet_rows {
+            if let (Ok(id), Ok(cidr)) = (sr.try_get::<String, _>("id"), sr.try_get::<String, _>("cidr")) {
+                subnet_cidrs.insert(id, cidr);
+            }
+        }
+        // Resolve router gateway IPv4/IPv6 when `vpnservices.external_v4_ip` is NULL.
+        let gw_rows = sqlx::query(
+            "SELECT r.id AS router_id, ia.ip_address AS ip
+             FROM routers r
+             JOIN ipallocations ia ON ia.port_id = r.gw_port_id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+        let mut router_gw_v4: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        let mut router_gw_v6: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        for gr in gw_rows {
+            if let (Ok(rid), Ok(ip)) = (
+                gr.try_get::<String, _>("router_id"),
+                gr.try_get::<String, _>("ip"),
+            ) {
+                if ip.contains(':') {
+                    router_gw_v6.entry(rid).or_insert(ip);
+                } else {
+                    router_gw_v4.entry(rid).or_insert(ip);
+                }
+            }
+        }
+
+        let mut out = Vec::new();
+        for svc in services {
+            let svc_id = svc["id"].as_str().unwrap_or_default();
+            let router_id = svc["router_id"].as_str().unwrap_or_default();
+            let ext_v4 = svc["external_v4_ip"]
+                .as_str()
+                .map(String::from)
+                .or_else(|| router_gw_v4.get(router_id).cloned());
+            let ext_v6 = svc["external_v6_ip"]
+                .as_str()
+                .map(String::from)
+                .or_else(|| router_gw_v6.get(router_id).cloned());
+            let ext_ip = ext_v4.clone().or_else(|| ext_v6.clone());
+
+            let mut svc_conns = Vec::new();
+            let mut first_local_cidr: Option<String> = svc["subnet_id"]
+                .as_str()
+                .and_then(|sid| subnet_cidrs.get(sid).cloned());
+
+            for r in &conns {
+                let c_svc_id: String = r.try_get("vpnservice_id")?;
+                if c_svc_id != svc_id {
+                    continue;
+                }
+                let ike_id: String = r.try_get("ikepolicy_id")?;
+                let ipsec_id: String = r.try_get("ipsecpolicy_id")?;
+                let Some(ike) = ike_policies.iter().find(|p| p["id"].as_str() == Some(&ike_id)) else {
+                    continue;
+                };
+                let Some(ipsec) = ipsec_policies.iter().find(|p| p["id"].as_str() == Some(&ipsec_id)) else {
+                    continue;
+                };
+                let local_ep_id: Option<String> = r.try_get("local_ep_group_id")?;
+                let peer_ep_id: Option<String> = r.try_get("peer_ep_group_id")?;
+                let mut local_cidrs: Vec<String> = Vec::new();
+                if let Some(ref lid) = local_ep_id
+                    && let Some(epg) = ep_groups.iter().find(|g| g["id"].as_str() == Some(lid))
+                    && let Some(eps) = epg["endpoints"].as_array()
+                {
+                    for ep in eps {
+                        if let Some(s) = ep.as_str() {
+                            if epg["type"].as_str() == Some("subnet") {
+                                if let Some(cidr) = subnet_cidrs.get(s) {
+                                    local_cidrs.push(cidr.clone());
+                                }
+                            } else {
+                                local_cidrs.push(s.to_string());
+                            }
+                        }
+                    }
+                }
+                if local_cidrs.is_empty()
+                    && let Some(ref c) = first_local_cidr
+                {
+                    local_cidrs.push(c.clone());
+                }
+                if first_local_cidr.is_none() {
+                    first_local_cidr = local_cidrs.first().cloned();
+                }
+                let mut peer_cidrs: Vec<String> = Vec::new();
+                if let Some(ref pid) = peer_ep_id
+                    && let Some(epg) = ep_groups.iter().find(|g| g["id"].as_str() == Some(pid))
+                    && let Some(eps) = epg["endpoints"].as_array()
+                {
+                    for ep in eps {
+                        if let Some(s) = ep.as_str() {
+                            peer_cidrs.push(s.to_string());
+                        }
+                    }
+                }
+                let peer_address: String = r.try_get("peer_address")?;
+                let raw_peer_id: String = r.try_get("peer_id")?;
+                let peer_id = if raw_peer_id.parse::<std::net::IpAddr>().is_ok()
+                    || raw_peer_id.starts_with('@')
+                {
+                    raw_peer_id
+                } else {
+                    format!("@{raw_peer_id}")
+                };
+                let raw_local_id: Option<String> = r.try_get("local_id")?;
+                let local_id = raw_local_id.map(|lid| {
+                    if lid.is_empty()
+                        || lid.parse::<std::net::IpAddr>().is_ok()
+                        || lid.starts_with('@')
+                    {
+                        lid
+                    } else {
+                        format!("@{lid}")
+                    }
+                });
+                let local_ip_vers = local_cidrs
+                    .first()
+                    .filter(|c| c.contains(':'))
+                    .map(|_| 6)
+                    .unwrap_or(4);
+                let conn_ext_ip = if peer_address.contains(':') {
+                    ext_v6.clone().or_else(|| ext_ip.clone())
+                } else {
+                    ext_v4.clone().or_else(|| ext_ip.clone())
+                };
+                let pid: String = r.try_get::<Option<String>, _>("project_id")?.unwrap_or_default();
+                svc_conns.push(json!({
+                    "id": r.try_get::<String, _>("id")?,
+                    "project_id": pid,
+                    "tenant_id": pid,
+                    "name": r.try_get::<Option<String>, _>("name")?.unwrap_or_default(),
+                    "description": r.try_get::<Option<String>, _>("description")?.unwrap_or_default(),
+                    "peer_address": peer_address,
+                    "peer_id": peer_id,
+                    "local_id": local_id,
+                    "route_mode": r.try_get::<String, _>("route_mode")?,
+                    "mtu": r.try_get::<i32, _>("mtu")?,
+                    "initiator": r.try_get::<String, _>("initiator")?,
+                    "auth_mode": r.try_get::<String, _>("auth_mode")?,
+                    "psk": r.try_get::<String, _>("psk")?,
+                    "dpd_action": r.try_get::<String, _>("dpd_action")?,
+                    "dpd_interval": r.try_get::<i32, _>("dpd_interval")?,
+                    "dpd_timeout": r.try_get::<i32, _>("dpd_timeout")?,
+                    "status": r.try_get::<String, _>("status")?,
+                    "admin_state_up": r.try_get::<Option<i8>, _>("admin_state_up")?.unwrap_or(1) != 0,
+                    "vpnservice_id": svc_id,
+                    "ikepolicy_id": ike_id,
+                    "ipsecpolicy_id": ipsec_id,
+                    "ikepolicy": ike,
+                    "ipsecpolicy": ipsec,
+                    "local_ep_group_id": local_ep_id,
+                    "peer_ep_group_id": peer_ep_id,
+                    "local_cidrs": local_cidrs,
+                    "peer_cidrs": peer_cidrs,
+                    "local_ip_vers": local_ip_vers,
+                    "external_ip": conn_ext_ip
+                }));
+            }
+            if svc_conns.is_empty() {
+                continue;
+            }
+            let mut svc_dict = svc.clone();
+            if let Some(obj) = svc_dict.as_object_mut() {
+                obj.insert("external_v4_ip".into(), json!(ext_v4));
+                obj.insert("external_v6_ip".into(), json!(ext_v6));
+                obj.insert("external_ip".into(), json!(ext_ip));
+                obj.insert("subnet".into(), json!({ "cidr": first_local_cidr }));
+                obj.insert("ipsec_site_connections".into(), Value::Array(svc_conns));
+            }
+            out.push(svc_dict);
+        }
+        Ok(out)
+    }
+
+    /// Persist real `vpnservices` and `ipsec_site_connections` statuses reported by `neutron_ovn_vpn_agent`.
+    pub async fn rpc_update_vpn_status(&self, status_list: &[Value]) -> Result<usize, DbError> {
+        let mut updated = 0usize;
+        for entry in status_list {
+            if let (Some(svc_id), Some(st)) = (
+                entry.get("id").and_then(Value::as_str),
+                entry.get("status").and_then(Value::as_str),
+            ) {
+                let res = sqlx::query::<MySql>(
+                    "UPDATE vpnservices SET status = ? WHERE id = ?",
+                )
+                .bind(st)
+                .bind(svc_id)
+                .execute(&self.pool)
+                .await?;
+                updated += res.rows_affected() as usize;
+            }
+            if let Some(conns) = entry.get("ipsec_site_connections").and_then(Value::as_object) {
+                for (conn_id, cobj) in conns {
+                    if let Some(cst) = cobj.get("status").and_then(Value::as_str) {
+                        let res = sqlx::query::<MySql>(
+                            "UPDATE ipsec_site_connections SET status = ? WHERE id = ?",
+                        )
+                        .bind(cst)
+                        .bind(conn_id)
+                        .execute(&self.pool)
+                        .await?;
+                        updated += res.rows_affected() as usize;
+                    }
+                }
+            }
+        }
+        Ok(updated)
+    }
+
     pub async fn update_vpnservice(
         &self,
         id: &str,
