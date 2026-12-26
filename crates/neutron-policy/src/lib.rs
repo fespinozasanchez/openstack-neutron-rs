@@ -237,7 +237,6 @@ impl PolicyEnforcer {
     /// and overlays the rules onto `Self::default()`.
     pub fn from_yaml_str(content: &str) -> Result<Self, PolicyError> {
         let mut enforcer = Self::default();
-        let mut loaded = 0usize;
         let trimmed = content.trim();
         if trimmed.is_empty() || trimmed == "{}" || trimmed == "---" {
             return Ok(enforcer);
@@ -269,9 +268,7 @@ impl PolicyEnforcer {
             }
             let val = unquote_yaml(raw_val.trim());
             enforcer.rules.insert(key, val);
-            loaded += 1;
         }
-        let _ = loaded;
         Ok(enforcer)
     }
 
@@ -289,19 +286,13 @@ impl PolicyEnforcer {
         ctx: &PolicyContext,
         target: &PolicyTarget,
     ) -> Result<(), PolicyError> {
-        let has_override = self.rules.contains_key(action);
         let rule = self
             .rules
             .get(action)
             .map(String::as_str)
             .unwrap_or("admin_or_reader");
-        // Fast path: preserve historical behavior where admin/service bypass default rules
-        // unless an explicit deny rule ("!") is configured in policy.yaml.
-        if (ctx.is_admin() || ctx.is_service()) && !(has_override && rule.trim() == "!") {
-            return Ok(());
-        }
-        let allowed = self.eval_expr(rule, ctx, target, 0);
-        if allowed {
+        // Fail closed: `None` (cycle/depth limit, unknown check, malformed expression) denies access.
+        if self.eval_expr(rule, ctx, target, 0) == Some(true) {
             Ok(())
         } else {
             Err(PolicyError::Forbidden {
@@ -310,54 +301,82 @@ impl PolicyEnforcer {
         }
     }
 
-    fn eval_expr(&self, expr: &str, ctx: &PolicyContext, target: &PolicyTarget, depth: u8) -> bool {
+    fn eval_expr(
+        &self,
+        expr: &str,
+        ctx: &PolicyContext,
+        target: &PolicyTarget,
+        depth: u8,
+    ) -> Option<bool> {
         if depth > 16 {
-            return false;
+            return None;
         }
         let e = expr.trim();
         if e.is_empty() || e == "@" {
-            return true;
+            return Some(true);
         }
         if e == "!" {
-            return false;
+            return Some(false);
         }
-        // Handle `or` at lowest precedence (outside parentheses)
+        // Handle `or` at lowest precedence (outside parentheses) using 3-valued Kleene logic
+        // so an error/cycle/depth-limit operand (`None`) never flips to `true` under `not`.
         if let Some(parts) = split_logical_op(e, "or") {
-            return parts.iter().any(|p| self.eval_expr(p, ctx, target, depth + 1));
+            let mut has_none = false;
+            for p in parts {
+                match self.eval_expr(p, ctx, target, depth + 1) {
+                    Some(true) => return Some(true),
+                    Some(false) => {}
+                    None => has_none = true,
+                }
+            }
+            return if has_none { None } else { Some(false) };
         }
-        // Handle `and` at higher precedence
+        // Handle `and` at higher precedence using 3-valued Kleene logic.
         if let Some(parts) = split_logical_op(e, "and") {
-            return parts.iter().all(|p| self.eval_expr(p, ctx, target, depth + 1));
+            let mut has_none = false;
+            for p in parts {
+                match self.eval_expr(p, ctx, target, depth + 1) {
+                    Some(false) => return Some(false),
+                    Some(true) => {}
+                    None => has_none = true,
+                }
+            }
+            return if has_none { None } else { Some(true) };
         }
         // Strip outer matching parentheses
         if let Some(inner) = strip_outer_parens(e) {
             return self.eval_expr(inner, ctx, target, depth + 1);
         }
-        // Handle leading `not `
+        // Handle leading `not ` (propagates `None` rather than inverting failure into `true`).
         if let Some(rest) = e.strip_prefix("not ").or_else(|| e.strip_prefix("NOT ")) {
-            return !self.eval_expr(rest, ctx, target, depth + 1);
+            return self.eval_expr(rest, ctx, target, depth + 1).map(|v| !v);
         }
         match e {
-            "admin_only" => ctx.is_admin(),
-            "admin_or_service" => ctx.is_admin() || ctx.is_service(),
+            "admin_only" => Some(ctx.is_admin()),
+            "admin_or_service" => Some(ctx.is_admin() || ctx.is_service()),
             "admin_or_member" => {
                 let owner_match = target
                     .get("project_id")
                     .map(|p| ctx.project_id.as_deref() == Some(p))
                     .unwrap_or(true);
-                ctx.is_member() && owner_match
+                Some(ctx.is_admin() || ctx.is_service() || (ctx.is_member() && owner_match))
             }
             "admin_or_reader" => {
                 let owner_match = target
                     .get("project_id")
                     .map(|p| ctx.project_id.as_deref() == Some(p))
                     .unwrap_or(true);
-                ctx.is_reader() && owner_match
+                Some(ctx.is_admin() || ctx.is_service() || (ctx.is_reader() && owner_match))
             }
-            "system_admin" => ctx.is_admin() && ctx.system_scope.as_deref() == Some("all"),
+            "system_admin" => Some(ctx.is_admin() && ctx.system_scope.as_deref() == Some("all")),
             _ => {
                 if let Some(role) = e.strip_prefix("role:") {
-                    return ctx.has_role(role.trim());
+                    let role = role.trim();
+                    return if role.is_empty() {
+                        None
+                    } else {
+                        Some(ctx.has_role(role))
+                    };
                 }
                 if let Some(alias) = e.strip_prefix("rule:") {
                     let alias_name = alias.trim();
@@ -366,59 +385,114 @@ impl PolicyEnforcer {
                     }
                     // Built-in oslo.policy rule aliases
                     return match alias_name {
-                        "admin_only" | "context_is_admin" | "admin_required" => ctx.is_admin(),
-                        "admin_or_service" | "service_role" => ctx.is_admin() || ctx.is_service(),
-                        "admin_or_owner" | "admin_or_member" | "project_member" => {
+                        "admin_only" | "context_is_admin" | "admin_required" => {
+                            Some(ctx.is_admin())
+                        }
+                        "admin_or_service" | "service_role" => {
+                            Some(ctx.is_admin() || ctx.is_service())
+                        }
+                        "admin_or_owner" | "admin_or_member" => {
                             let owner_match = target
                                 .get("project_id")
                                 .map(|p| ctx.project_id.as_deref() == Some(p))
                                 .unwrap_or(true);
-                            ctx.is_member() && owner_match
+                            Some(
+                                ctx.is_admin()
+                                    || ctx.is_service()
+                                    || (ctx.is_member() && owner_match),
+                            )
                         }
-                        "admin_or_reader" | "project_reader" => {
+                        "project_member" => {
                             let owner_match = target
                                 .get("project_id")
                                 .map(|p| ctx.project_id.as_deref() == Some(p))
                                 .unwrap_or(true);
-                            ctx.is_reader() && owner_match
+                            Some(ctx.is_member() && owner_match)
                         }
-                        "owner" => target
-                            .get("project_id")
-                            .map(|p| ctx.project_id.as_deref() == Some(p))
-                            .unwrap_or(false),
-                        _ => false,
+                        "admin_or_reader" => {
+                            let owner_match = target
+                                .get("project_id")
+                                .map(|p| ctx.project_id.as_deref() == Some(p))
+                                .unwrap_or(true);
+                            Some(
+                                ctx.is_admin()
+                                    || ctx.is_service()
+                                    || (ctx.is_reader() && owner_match),
+                            )
+                        }
+                        "project_reader" => {
+                            let owner_match = target
+                                .get("project_id")
+                                .map(|p| ctx.project_id.as_deref() == Some(p))
+                                .unwrap_or(true);
+                            Some(ctx.is_reader() && owner_match)
+                        }
+                        "owner" => Some(
+                            target
+                                .get("project_id")
+                                .map(|p| ctx.project_id.as_deref() == Some(p))
+                                .unwrap_or(false),
+                        ),
+                        "system_admin" => {
+                            Some(ctx.is_admin() && ctx.system_scope.as_deref() == Some("all"))
+                        }
+                        _ => None,
                     };
                 }
                 if let Some(scope) = e.strip_prefix("system_scope:") {
-                    return ctx.system_scope.as_deref() == Some(scope.trim());
+                    let scope = scope.trim();
+                    return if scope.is_empty() {
+                        None
+                    } else {
+                        Some(ctx.system_scope.as_deref() == Some(scope))
+                    };
                 }
                 if let Some((lhs, rhs)) = e.split_once(':') {
                     let l = lhs.trim();
                     let r = rhs.trim();
-                    if (l == "project_id" || l == "tenant_id") && r == "%(project_id)s" {
-                        return target
-                            .get("project_id")
-                            .map(|p| ctx.project_id.as_deref() == Some(p))
-                            .unwrap_or(false);
+                    if l == "project_id" || l == "tenant_id" {
+                        return if r == "%(project_id)s" {
+                            Some(
+                                target
+                                    .get("project_id")
+                                    .map(|p| ctx.project_id.as_deref() == Some(p))
+                                    .unwrap_or(false),
+                            )
+                        } else {
+                            None
+                        };
                     }
-                    if l == "user_id" && r == "%(user_id)s" {
-                        return target
-                            .get("user_id")
-                            .map(|u| ctx.user_id == u)
-                            .unwrap_or(false);
+                    if l == "user_id" {
+                        return if r == "%(user_id)s" {
+                            Some(
+                                target
+                                    .get("user_id")
+                                    .map(|u| ctx.user_id == u)
+                                    .unwrap_or(false),
+                            )
+                        } else {
+                            None
+                        };
                     }
                     if l == "field" {
                         // e.g. field:networks:router:external=True
-                        if let Some((_res_attr, expected)) = r.split_once('=') {
-                            let attr = _res_attr.split_once(':').map(|(_, a)| a).unwrap_or(_res_attr);
-                            return target
-                                .get(attr)
-                                .map(|v| v.eq_ignore_ascii_case(expected.trim()))
-                                .unwrap_or(false);
-                        }
+                        return if let Some((res_attr, expected)) = r.split_once('=') {
+                            let attr = res_attr
+                                .split_once(':')
+                                .map(|(_, a)| a)
+                                .unwrap_or(res_attr);
+                            Some(
+                                target
+                                    .get(attr)
+                                    .map(|v| v.eq_ignore_ascii_case(expected.trim()))
+                                    .unwrap_or(false),
+                            )
+                        } else {
+                            None
+                        };
                     }
                 }
-                false
+                None
             }
         }
     }

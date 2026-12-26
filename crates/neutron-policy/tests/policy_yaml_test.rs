@@ -250,14 +250,60 @@ fn boolean_ast_precedence_parens_word_boundaries_and_cycle_detection() {
     assert!(e.enforce("word_boundary_and", &ctx_with("u", None, &["roid"], None), &t).is_err());
     assert!(e.enforce("at_allow", &ctx_with("u", None, &[], None), &t).is_ok());
 
-    // Cycles terminate without stack overflow and fail closed (note: `not rule:cyc_not`
-    // terminates at depth > 16 where `false` is inverted an odd number of times -> true).
-    for cyc in ["cyc_self", "cyc_a", "cyc_or", "cyc_and", "cyc_paren"] {
+    // Cycles terminate without stack overflow and ALWAYS fail closed, including odd negation cycles.
+    for cyc in ["cyc_self", "cyc_a", "cyc_or", "cyc_and", "cyc_paren", "cyc_not"] {
         assert!(e.enforce(cyc, &a, &t).is_err(), "cycle {cyc} must fail closed");
     }
-    let _ = e.enforce("cyc_not", &a, &t);
+    let admin = ctx_with("u-admin", Some("p-admin"), &["admin"], None);
+    let sys_admin = ctx_with("u-sys", None, &["admin"], Some("all"));
+    assert!(e.enforce("cyc_not", &admin, &t).is_err(), "admin must not bypass cyc_not");
     assert!(e.enforce("chain_16", &a, &t).is_ok());
     assert!(e.enforce("chain_17", &a, &t).is_err());
+
+    // Negation over unknown/malformed/cyclic expressions must fail closed (None -> false).
+    let neg_yaml = r#"
+"neg_cyc": "not rule:cyc_not"
+"neg_triple": "not (not (not rule:cyc_not))"
+"neg_unknown_alias": "not rule:nonexistent_alias"
+"neg_unknown_atom": "not mystery_check:value"
+"neg_unbalanced": "not (role:a"
+"neg_empty_role": "not role:"
+"neg_empty_scope": "not system_scope:"
+"neg_bad_field": "not field:networks:no_equals"
+"neg_bad_proj": "not project_id:wrong"
+"neg_bad_user": "not user_id:wrong"
+"sys_only": "system_admin"
+"sys_alias": "rule:system_admin"
+"override_role": "role:auditor"
+"cyc_not": "not rule:cyc_not"
+"#;
+    let ne = PolicyEnforcer::from_yaml_str(neg_yaml).unwrap();
+    for rule in [
+        "neg_cyc",
+        "neg_triple",
+        "neg_unknown_alias",
+        "neg_unknown_atom",
+        "neg_unbalanced",
+        "neg_empty_role",
+        "neg_empty_scope",
+        "neg_bad_field",
+        "neg_bad_proj",
+        "neg_bad_user",
+    ] {
+        assert!(ne.enforce(rule, &a, &t).is_err(), "{rule} must fail closed for member");
+        assert!(ne.enforce(rule, &admin, &t).is_err(), "{rule} must fail closed for admin");
+    }
+
+    // No enforce() fast-path bypass for admin/service on system_admin or explicit overrides.
+    let service = ctx_with("u-svc", Some("p-svc"), &["service"], None);
+    assert!(ne.enforce("sys_only", &admin, &t).is_err());
+    assert!(ne.enforce("sys_only", &service, &t).is_err());
+    assert!(ne.enforce("sys_only", &sys_admin, &t).is_ok());
+    assert!(ne.enforce("sys_alias", &admin, &t).is_err());
+    assert!(ne.enforce("sys_alias", &sys_admin, &t).is_ok());
+    assert!(ne.enforce("override_role", &admin, &t).is_err());
+    assert!(ne.enforce("override_role", &service, &t).is_err());
+    assert!(ne.enforce("override_role", &ctx_with("u-aud", None, &["auditor"], None), &t).is_ok());
 }
 
 #[test]
