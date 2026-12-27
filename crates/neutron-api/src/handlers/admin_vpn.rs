@@ -1555,6 +1555,27 @@ pub async fn create_ipsec_site_connection(
             return Err(ApiError::forbidden("Not allowed to reference peer endpoint group owned by another project"));
         }
     }
+    let dpd_obj = req.get("dpd").and_then(Value::as_object);
+    let dpd_action = dpd_obj
+        .and_then(|d| d.get("action").and_then(Value::as_str))
+        .unwrap_or("hold");
+    let dpd_interval = dpd_obj
+        .and_then(|d| d.get("interval").and_then(Value::as_i64))
+        .unwrap_or(30) as i32;
+    let dpd_timeout = dpd_obj
+        .and_then(|d| d.get("timeout").and_then(Value::as_i64))
+        .unwrap_or(120) as i32;
+    let local_id = req.get("local_id").and_then(Value::as_str);
+    let peer_cidrs: Vec<String> = req
+        .get("peer_cidrs")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
     let v = st
         .db()?
         .create_ipsec_site_connection(
@@ -1574,6 +1595,11 @@ pub async fn create_ipsec_site_connection(
             mtu_val,
             req["initiator"].as_str().unwrap_or("bi-directional"),
             req["admin_state_up"].as_bool().unwrap_or(true),
+            local_id,
+            dpd_action,
+            dpd_interval,
+            dpd_timeout,
+            &peer_cidrs,
         )
         .await?;
     if let Some(svc_id) = v["vpnservice_id"].as_str()

@@ -836,6 +836,22 @@ impl NeutronStore {
     }
 
     pub async fn list_ipsec_site_connections(&self) -> Result<Vec<Value>, DbError> {
+        let peer_rows = sqlx::query(
+            "SELECT ipsec_site_connection_id, cidr FROM ipsecpeercidrs ORDER BY cidr ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+        let mut peer_map: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        for pr in peer_rows {
+            if let (Ok(cid), Ok(cidr)) = (
+                pr.try_get::<String, _>("ipsec_site_connection_id"),
+                pr.try_get::<String, _>("cidr"),
+            ) {
+                peer_map.entry(cid).or_default().push(cidr);
+            }
+        }
         let rows = sqlx::query(
             "SELECT id, project_id, name, description, peer_address, peer_id, route_mode, mtu,
                     initiator, auth_mode, dpd_action, dpd_interval, dpd_timeout, status,
@@ -847,15 +863,18 @@ impl NeutronStore {
         .await?;
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
+            let id: String = r.try_get("id")?;
             let pid: String = r.try_get::<Option<String>, _>("project_id")?.unwrap_or_default();
+            let peer_cidrs = peer_map.remove(&id).unwrap_or_default();
             out.push(json!({
-                "id": r.try_get::<String, _>("id")?,
+                "id": id,
                 "tenant_id": pid,
                 "project_id": pid,
                 "name": r.try_get::<Option<String>, _>("name")?.unwrap_or_default(),
                 "description": r.try_get::<Option<String>, _>("description")?.unwrap_or_default(),
                 "peer_address": r.try_get::<String, _>("peer_address")?,
                 "peer_id": r.try_get::<String, _>("peer_id")?,
+                "peer_cidrs": peer_cidrs,
                 "route_mode": r.try_get::<String, _>("route_mode")?,
                 "mtu": r.try_get::<i32, _>("mtu")?,
                 "initiator": r.try_get::<String, _>("initiator")?,
@@ -903,14 +922,19 @@ impl NeutronStore {
         mtu: i32,
         initiator: &str,
         admin_state_up: bool,
+        local_id: Option<&str>,
+        dpd_action: &str,
+        dpd_interval: i32,
+        dpd_timeout: i32,
+        peer_cidrs: &[String],
     ) -> Result<Value, DbError> {
         let id = Uuid::new_v4().to_string();
         sqlx::query::<MySql>(
             "INSERT INTO ipsec_site_connections
-             (project_id, id, name, description, peer_address, peer_id, route_mode, mtu,
+             (project_id, id, name, description, peer_address, peer_id, local_id, route_mode, mtu,
               initiator, auth_mode, psk, dpd_action, dpd_interval, dpd_timeout, status,
               admin_state_up, vpnservice_id, ipsecpolicy_id, ikepolicy_id, local_ep_group_id, peer_ep_group_id)
-             VALUES (?, ?, ?, ?, ?, ?, 'static', ?, ?, 'psk', ?, 'hold', 30, 120, 'PENDING_CREATE', ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, 'static', ?, ?, 'psk', ?, ?, ?, ?, 'PENDING_CREATE', ?, ?, ?, ?, ?, ?)",
         )
         .bind(project_id)
         .bind(&id)
@@ -918,9 +942,13 @@ impl NeutronStore {
         .bind(description)
         .bind(peer_address)
         .bind(peer_id)
+        .bind(local_id)
         .bind(mtu)
         .bind(initiator)
         .bind(psk)
+        .bind(dpd_action)
+        .bind(dpd_interval)
+        .bind(dpd_timeout)
         .bind(if admin_state_up { 1i8 } else { 0i8 })
         .bind(vpnservice_id)
         .bind(ipsecpolicy_id)
@@ -930,6 +958,15 @@ impl NeutronStore {
         .execute(&self.pool)
         .await
         .map_err(map_conflict)?;
+        for cidr in peer_cidrs {
+            sqlx::query::<MySql>(
+                "INSERT IGNORE INTO ipsecpeercidrs (cidr, ipsec_site_connection_id) VALUES (?, ?)",
+            )
+            .bind(cidr)
+            .bind(&id)
+            .execute(&self.pool)
+            .await?;
+        }
         self.get_ipsec_site_connection(&id).await
     }
 
@@ -993,10 +1030,31 @@ impl NeutronStore {
         .bind(id)
         .execute(&self.pool)
         .await?;
+        if let Some(new_cidrs_val) = patch.get("peer_cidrs").and_then(Value::as_array) {
+            sqlx::query::<MySql>("DELETE FROM ipsecpeercidrs WHERE ipsec_site_connection_id = ?")
+                .bind(id)
+                .execute(&self.pool)
+                .await?;
+            for c in new_cidrs_val.iter().filter_map(Value::as_str) {
+                sqlx::query::<MySql>(
+                    "INSERT IGNORE INTO ipsecpeercidrs (cidr, ipsec_site_connection_id) VALUES (?, ?)",
+                )
+                .bind(c)
+                .bind(id)
+                .execute(&self.pool)
+                .await?;
+            }
+        }
         self.get_ipsec_site_connection(id).await
     }
 
     pub async fn delete_ipsec_site_connection(&self, id: &str) -> Result<(), DbError> {
+        let _ = sqlx::query::<MySql>(
+            "DELETE FROM ipsecpeercidrs WHERE ipsec_site_connection_id = ?",
+        )
+        .bind(id)
+        .execute(&self.pool)
+        .await;
         let res = sqlx::query::<MySql>("DELETE FROM ipsec_site_connections WHERE id = ?")
             .bind(id)
             .execute(&self.pool)
