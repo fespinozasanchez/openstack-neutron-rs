@@ -271,6 +271,25 @@ pub async fn create_security_group_rule(
     let protocol = req["protocol"].as_str();
     let port_min = req["port_range_min"].as_i64().map(|v| v as i32);
     let port_max = req["port_range_max"].as_i64().map(|v| v as i32);
+    // 1:1 with `securitygroups_db.py:_validate_port_range`.
+    if let (Some(pmin), Some(pmax)) = (port_min, port_max) {
+        if pmin > pmax {
+            return Err(ApiError::bad_request(format!(
+                "Invalid port range: port_range_min ({pmin}) must be <= port_range_max ({pmax})."
+            )));
+        }
+    }
+    if let Some(proto) = protocol.map(str::to_ascii_lowercase)
+        && matches!(proto.as_str(), "tcp" | "udp" | "sctp" | "6" | "17" | "132")
+    {
+        for p in [port_min, port_max].into_iter().flatten() {
+            if !(0..=65535).contains(&p) {
+                return Err(ApiError::bad_request(format!(
+                    "Invalid port number {p} for protocol {proto} (must be 0..=65535)."
+                )));
+            }
+        }
+    }
     let remote_ip = req["remote_ip_prefix"].as_str();
     let remote_sg = req["remote_group_id"].as_str();
     let remote_ag = req["remote_address_group_id"].as_str();
@@ -422,10 +441,15 @@ pub async fn create_address_group(
         .as_array()
         .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
         .unwrap_or_default();
+    let pid = req["project_id"]
+        .as_str()
+        .or_else(|| req["tenant_id"].as_str())
+        .filter(|s| auth.is_admin && !s.is_empty())
+        .unwrap_or(auth.project_id()?);
     let g = st
         .db()?
         .create_address_group(
-            auth.project_id()?,
+            pid,
             req["name"].as_str().unwrap_or(""),
             req["description"].as_str().unwrap_or(""),
             &addrs,

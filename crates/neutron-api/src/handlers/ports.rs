@@ -144,6 +144,60 @@ pub async fn get_port(
     ))
 }
 
+fn validate_vnic_type(vt: &str) -> Result<(), ApiError> {
+    // 1:1 with `neutron_lib/api/definitions/portbindings.py:VNIC_TYPES`.
+    const VALID: &[&str] = &[
+        "normal",
+        "direct",
+        "macvtap",
+        "direct-physical",
+        "baremetal",
+        "virtio-forwarder",
+        "smart-nic",
+        "vdpa",
+        "remote-managed",
+    ];
+    if VALID.contains(&vt) {
+        Ok(())
+    } else {
+        Err(ApiError::bad_request(format!(
+            "Invalid input for binding:vnic_type. Reason: '{vt}' is not in {VALID:?}."
+        )))
+    }
+}
+
+fn validate_mac_address(mac: &str) -> Result<(), ApiError> {
+    let parts: Vec<&str> = mac.split(':').collect();
+    if parts.len() == 6
+        && parts
+            .iter()
+            .all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        Ok(())
+    } else {
+        Err(ApiError::bad_request(format!(
+            "Invalid input for mac_address. Reason: '{mac}' is not a valid MAC address."
+        )))
+    }
+}
+
+fn validate_allowed_address_pairs(aaps: &[AllowedAddressPair]) -> Result<(), ApiError> {
+    for aap in aaps {
+        let valid_ip = aap.ip_address.parse::<std::net::IpAddr>().is_ok()
+            || aap.ip_address.parse::<ipnet::IpNet>().is_ok();
+        if !valid_ip {
+            return Err(ApiError::bad_request(format!(
+                "Invalid input for allowed_address_pairs. Reason: '{}' is not a valid IP address or CIDR.",
+                aap.ip_address
+            )));
+        }
+        if !aap.mac_address.is_empty() {
+            validate_mac_address(&aap.mac_address)?;
+        }
+    }
+    Ok(())
+}
+
 pub async fn create_port(
     State(st): State<SharedState>,
     headers: HeaderMap,
@@ -229,6 +283,17 @@ pub async fn create_port(
                 .collect()
         })
         .unwrap_or_default();
+    validate_allowed_address_pairs(&aaps)?;
+    if let Some(vt) = req["binding:vnic_type"].as_str() {
+        validate_vnic_type(vt)?;
+    }
+    if psec_opt == Some(false)
+        && effective_sgs.as_ref().is_some_and(|v| !v.is_empty())
+    {
+        return Err(ApiError::bad_request(
+            "Security groups cannot be assigned when port_security_enabled is false.",
+        ));
+    }
 
     let mut p = st
         .db()?
@@ -322,6 +387,18 @@ pub async fn update_port(
     let sgs: Option<Vec<String>> = req.get("security_groups").and_then(|v| v.as_array()).map(|a| {
         a.iter().filter_map(|x| x.as_str().map(String::from)).collect()
     });
+    let new_vnic_type = req["binding:vnic_type"].as_str();
+    if let Some(vt) = new_vnic_type {
+        validate_vnic_type(vt)?;
+    }
+    let effective_psec = req["port_security_enabled"]
+        .as_bool()
+        .unwrap_or(existing.port_security_enabled);
+    if !effective_psec && sgs.as_ref().is_some_and(|v| !v.is_empty()) {
+        return Err(ApiError::bad_request(
+            "Security groups cannot be assigned when port_security_enabled is false.",
+        ));
+    }
     let aaps: Option<Vec<AllowedAddressPair>> = req
         .get("allowed_address_pairs")
         .and_then(|v| v.as_array())
@@ -335,6 +412,9 @@ pub async fn update_port(
                 })
                 .collect()
         });
+    if let Some(ref pairs) = aaps {
+        validate_allowed_address_pairs(pairs)?;
+    }
 
     let mut p = st
         .db()?
@@ -348,6 +428,7 @@ pub async fn update_port(
             sgs.as_deref(),
             req["port_security_enabled"].as_bool(),
             req["binding:host_id"].as_str(),
+            new_vnic_type,
             req.get("binding:profile"),
             aaps.as_deref(),
         )
