@@ -754,6 +754,59 @@ pub async fn get_floatingip(
     ))
 }
 
+/// 1:1 with `neutron/db/l3_db.py:1365-1415:_internal_fip_assoc_data` & `_check_and_get_fip_assoc`.
+fn validate_fip_assoc_data(
+    fip_project_id: &str,
+    internal_port: &neutron_db::PortRecord,
+    fixed_ip_address: Option<&str>,
+) -> Result<String, ApiError> {
+    if internal_port.project_id != fip_project_id {
+        return Err(ApiError::bad_request(format!(
+            "Cannot associate floating IP with port {} of a different project",
+            internal_port.id
+        )));
+    }
+    if let Some(target_ip) = fixed_ip_address {
+        let parsed: std::net::IpAddr = target_ip.parse().map_err(|_| {
+            ApiError::bad_request(format!("Invalid fixed_ip_address '{target_ip}'"))
+        })?;
+        if !parsed.is_ipv4() {
+            return Err(ApiError::bad_request(format!(
+                "Cannot process floating IP association with {target_ip}, since that is not an IPv4 address"
+            )));
+        }
+        if !internal_port
+            .fixed_ips
+            .iter()
+            .any(|f| f.ip_address == target_ip)
+        {
+            return Err(ApiError::bad_request(format!(
+                "Port {} does not have fixed ip {target_ip}",
+                internal_port.id
+            )));
+        }
+        Ok(target_ip.to_owned())
+    } else {
+        let ipv4s: Vec<&str> = internal_port
+            .fixed_ips
+            .iter()
+            .map(|f| f.ip_address.as_str())
+            .filter(|ip| ip.parse::<std::net::Ipv4Addr>().is_ok())
+            .collect();
+        match ipv4s.len() {
+            0 => Err(ApiError::bad_request(format!(
+                "Cannot add floating IP to port {} that has no fixed IPv4 addresses",
+                internal_port.id
+            ))),
+            1 => Ok(ipv4s[0].to_owned()),
+            _ => Err(ApiError::bad_request(format!(
+                "Port {} has multiple fixed IPv4 addresses. Must provide a specific IPv4 address when assigning a floating IP",
+                internal_port.id
+            ))),
+        }
+    }
+}
+
 pub async fn create_floatingip(
     State(st): State<SharedState>,
     headers: HeaderMap,
@@ -771,6 +824,19 @@ pub async fn create_floatingip(
         .or_else(|| req["tenant_id"].as_str())
         .filter(|s| auth.is_admin && !s.is_empty())
         .unwrap_or(auth.project_id()?);
+    let port_id_req = req["port_id"].as_str().filter(|s| !s.is_empty());
+    let fixed_ip_req = req["fixed_ip_address"].as_str().filter(|s| !s.is_empty());
+    if fixed_ip_req.is_some() && port_id_req.is_none() {
+        return Err(ApiError::bad_request(
+            "fixed_ip_address cannot be specified without a port_id",
+        ));
+    }
+    let validated_fixed_ip = if let Some(port_id) = port_id_req {
+        let port = st.db()?.get_port(port_id).await?;
+        Some(validate_fip_assoc_data(pid, &port, fixed_ip_req)?)
+    } else {
+        None
+    };
     let mut f = st
         .db()?
         .create_floatingip(
@@ -778,8 +844,8 @@ pub async fn create_floatingip(
             net_id,
             req["subnet_id"].as_str(),
             req["floating_ip_address"].as_str(),
-            req["port_id"].as_str(),
-            req["fixed_ip_address"].as_str(),
+            port_id_req,
+            validated_fixed_ip.as_deref(),
             req["description"].as_str().unwrap_or(""),
         )
         .await?;
@@ -846,12 +912,27 @@ pub async fn update_floatingip(
     let port_opt = req
         .get("port_id")
         .map(|v| if v.is_null() { None } else { v.as_str() });
+    let fixed_ip_req = req["fixed_ip_address"].as_str().filter(|s| !s.is_empty());
+    let validated_fixed_ip = match port_opt {
+        Some(Some(port_id)) => {
+            let port = st.db()?.get_port(port_id).await?;
+            Some(validate_fip_assoc_data(&prev.project_id, &port, fixed_ip_req)?)
+        }
+        Some(None) | None => {
+            if fixed_ip_req.is_some() {
+                return Err(ApiError::bad_request(
+                    "fixed_ip_address cannot be specified without a port_id",
+                ));
+            }
+            None
+        }
+    };
     let mut f = st
         .db()?
         .update_floatingip(
             &id,
             port_opt,
-            req["fixed_ip_address"].as_str(),
+            validated_fixed_ip.as_deref(),
             req["description"].as_str(),
         )
         .await?;
