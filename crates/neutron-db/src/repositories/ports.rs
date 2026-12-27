@@ -376,6 +376,7 @@ impl NeutronStore {
         security_groups: Option<&[String]>,
         port_security_enabled: Option<bool>,
         binding_host_id: Option<&str>,
+        binding_vnic_type: Option<&str>,
         binding_profile: Option<&Value>,
         allowed_address_pairs: Option<&[AllowedAddressPair]>,
     ) -> Result<PortRecord, DbError> {
@@ -432,19 +433,25 @@ impl NeutronStore {
                 .await;
             }
         }
-        if let Some(host) = binding_host_id {
-            let (vif_type, vif_details) = if !host.is_empty() {
-                (
-                    "ovs",
-                    json!({
-                        "port_filter": true,
-                        "connectivity": "l2",
-                        "bridge_name": "br-int",
-                        "datapath_type": "system"
-                    }),
-                )
+        if binding_host_id.is_some() || binding_vnic_type.is_some() || binding_profile.is_some() {
+            let host = binding_host_id.unwrap_or(&cur.binding_host_id);
+            let vnic_type = binding_vnic_type.unwrap_or(&cur.binding_vnic_type);
+            let (vif_type, vif_details) = if binding_host_id.is_some() {
+                if !host.is_empty() {
+                    (
+                        "ovs",
+                        json!({
+                            "port_filter": true,
+                            "connectivity": "l2",
+                            "bridge_name": "br-int",
+                            "datapath_type": "system"
+                        }),
+                    )
+                } else {
+                    ("unbound", json!({}))
+                }
             } else {
-                ("unbound", json!({}))
+                (cur.binding_vif_type.as_str(), cur.binding_vif_details.clone())
             };
             let prof_str = binding_profile
                 .map(|v| v.to_string())
@@ -460,7 +467,7 @@ impl NeutronStore {
             .bind(id)
             .bind(host)
             .bind(vif_type)
-            .bind(&cur.binding_vnic_type)
+            .bind(vnic_type)
             .bind(&prof_str)
             .bind(vif_details.to_string())
             .execute(&self.pool)

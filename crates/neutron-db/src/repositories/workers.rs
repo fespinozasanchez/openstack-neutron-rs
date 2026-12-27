@@ -761,6 +761,7 @@ impl NeutronStore {
                 None,
                 None,
                 Some(host),
+                req["binding:vnic_type"].as_str(),
                 req.get("binding:profile"),
                 None,
             )
