@@ -210,6 +210,7 @@ pub struct FloatingIpRecord {
     pub created_at: Option<NaiveDateTime>,
     pub updated_at: Option<NaiveDateTime>,
     pub tags: Vec<String>,
+    pub port_forwardings: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

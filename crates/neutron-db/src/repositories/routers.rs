@@ -579,11 +579,30 @@ impl NeutronStore {
         .fetch_all(&self.pool)
         .await?;
         let tags_map = self.load_tags_map().await.unwrap_or_default();
+        let pf_rows = sqlx::query(
+            "SELECT id, floatingip_id, internal_neutron_port_id, protocol, internal_ip_address,
+                    internal_port_start, internal_port_end, external_port_start, external_port_end
+             FROM portforwardings",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+        let mut pf_map: std::collections::HashMap<String, Vec<Value>> =
+            std::collections::HashMap::new();
+        for pfr in &pf_rows {
+            if let Ok(fid) = pfr.try_get::<String, _>("floatingip_id")
+                && let Ok(pf_val) = Self::port_forwarding_row_json(pfr)
+            {
+                pf_map.entry(fid).or_default().push(pf_val);
+            }
+        }
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
+            let id: String = r.try_get("id")?;
             let std_id: i64 = r.try_get("standard_attr_id")?;
+            let port_forwardings = pf_map.remove(&id).unwrap_or_default();
             out.push(FloatingIpRecord {
-                id: r.try_get("id")?,
+                id,
                 project_id: r.try_get::<Option<String>, _>("project_id")?.unwrap_or_default(),
                 floating_ip_address: r.try_get("floating_ip_address")?,
                 floating_network_id: r.try_get("floating_network_id")?,
@@ -599,6 +618,7 @@ impl NeutronStore {
                 created_at: r.try_get("created_at")?,
                 updated_at: r.try_get("updated_at")?,
                 tags: tags_map.get(&std_id).cloned().unwrap_or_default(),
+                port_forwardings,
             });
         }
         Ok(out)

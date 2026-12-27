@@ -216,7 +216,7 @@ pub fn fip_json(f: &FloatingIpRecord) -> Value {
         "port_id": f.fixed_port_id,
         "status": f.status,
         "qos_policy_id": f.qos_policy_id,
-        "port_forwardings": [],
+        "port_forwardings": f.port_forwardings,
         "description": f.description,
         "tags": f.tags,
         "revision_number": f.revision_number,
