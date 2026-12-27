@@ -969,9 +969,12 @@ impl LiveOvnClient {
         }
         if let Some(proto) = spec.protocol.as_deref().filter(|s| !s.is_empty()) {
             let p = proto.to_lowercase();
+            // 1:1 with `neutron/common/ovn/acl.py`: icmp4/icmp6 follow ethertype, named protocols map to ip.proto.
+            let is_v6 = spec.ethertype.eq_ignore_ascii_case("IPv6");
             let mapped = match p.as_str() {
-                "icmp" | "1" => Some("icmp4"),
-                "icmpv6" | "ipv6-icmp" | "58" => Some("icmp6"),
+                "icmp" | "1" | "icmpv6" | "ipv6-icmp" | "58" => {
+                    if is_v6 { Some("icmp6") } else { Some("icmp4") }
+                }
                 "tcp" | "6" => Some("tcp"),
                 "udp" | "17" => Some("udp"),
                 "sctp" | "132" => Some("sctp"),
@@ -1004,7 +1007,32 @@ impl LiveOvnClient {
             } else if let Ok(num) = p.parse::<u8>() {
                 match_parts.push(format!("ip.proto == {num}"));
             } else {
-                match_parts.push(p);
+                // `neutron_lib.constants.IP_PROTOCOL_MAP` parity
+                let num = match p.as_str() {
+                    "ah" => Some(51),
+                    "dccp" => Some(33),
+                    "egp" => Some(8),
+                    "esp" => Some(50),
+                    "gre" => Some(47),
+                    "igmp" => Some(2),
+                    "ipip" => Some(4),
+                    "ipv6-encap" => Some(41),
+                    "ipv6-frag" => Some(44),
+                    "ipv6-nonxt" => Some(59),
+                    "ipv6-opts" => Some(60),
+                    "ipv6-route" => Some(43),
+                    "ospf" => Some(89),
+                    "pgm" => Some(113),
+                    "rsvp" => Some(46),
+                    "udplite" => Some(136),
+                    "vrrp" => Some(112),
+                    _ => None,
+                };
+                if let Some(n) = num {
+                    match_parts.push(format!("ip.proto == {n}"));
+                } else {
+                    match_parts.push(format!("ip.proto == {p}"));
+                }
             }
         }
         match_parts.join(" && ")
@@ -1217,20 +1245,115 @@ impl LiveOvnClient {
                     parents.push(spec.port_id.clone());
                 }
                 let parents_joined = parents.join(",");
+                let mut new_opts = Self::ovsdb_map_to_btreemap(vlsp.get("options"));
+                new_opts.insert("virtual-ip".to_string(), vip.to_string());
+                new_opts.insert("virtual-parents".to_string(), parents_joined);
+                let opt_pairs: Vec<(&str, &str)> = new_opts
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
                 ops.push(json!({
                     "op": "update",
                     "table": "Logical_Switch_Port",
                     "where": [["name", "==", vname]],
                     "row": {
                         "type": "virtual",
-                        "enabled": true,
-                        "options": ovsdb_map(&[
-                            ("virtual-ip", vip),
-                            ("virtual-parents", parents_joined.as_str()),
-                        ])
+                        "options": ovsdb_map(&opt_pairs)
                     }
                 }));
             }
+        }
+        ops
+    }
+
+    fn ovsdb_map_to_btreemap(val: Option<&Value>) -> std::collections::BTreeMap<String, String> {
+        let mut m = std::collections::BTreeMap::new();
+        let Some(arr) = val.and_then(Value::as_array) else {
+            return m;
+        };
+        if arr.first().and_then(Value::as_str) != Some("map") {
+            return m;
+        }
+        if let Some(pairs) = arr.get(1).and_then(Value::as_array) {
+            for pair in pairs {
+                if let Some(p) = pair.as_array()
+                    && let (Some(k), Some(v)) = (p.first().and_then(Value::as_str), p.get(1).and_then(Value::as_str))
+                {
+                    m.insert(k.to_string(), v.to_string());
+                }
+            }
+        }
+        m
+    }
+
+    async fn build_remove_virtual_parent_ops(&self, port_id: &str, ls_name: &str) -> Vec<Value> {
+        let empty = std::collections::HashSet::new();
+        self.build_remove_stale_virtual_parent_ops(port_id, ls_name, &empty)
+            .await
+    }
+
+    async fn build_remove_stale_virtual_parent_ops(
+        &self,
+        port_id: &str,
+        ls_name: &str,
+        keep_vips: &std::collections::HashSet<&str>,
+    ) -> Vec<Value> {
+        let mut ops = Vec::new();
+        let vlsps = self
+            .nb
+            .select(
+                OVN_NB_DB,
+                "Logical_Switch_Port",
+                vec![json!(["type", "==", "virtual"])],
+                Some(vec!["name", "options", "external_ids"]),
+            )
+            .await
+            .unwrap_or_default();
+        for vlsp in &vlsps {
+            let Some(vname) = vlsp.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let same_net = vlsp
+                .get("external_ids")
+                .and_then(|e| ovsdb_map_get(e, "neutron:network_name"))
+                == Some(ls_name);
+            if !same_net {
+                continue;
+            }
+            let mut opts = Self::ovsdb_map_to_btreemap(vlsp.get("options"));
+            let vip = opts.get("virtual-ip").cloned().unwrap_or_default();
+            if keep_vips.contains(vip.as_str()) {
+                continue;
+            }
+            let Some(parents_raw) = opts.get("virtual-parents").cloned() else {
+                continue;
+            };
+            let parents: Vec<String> = parents_raw
+                .split(',')
+                .map(str::trim)
+                .filter(|p| !p.is_empty() && *p != port_id)
+                .map(ToOwned::to_owned)
+                .collect();
+            if parents.join(",") == parents_raw {
+                continue;
+            }
+            let mut row = serde_json::Map::new();
+            if parents.is_empty() {
+                opts.remove("virtual-parents");
+                opts.remove("virtual-ip");
+                row.insert("type".into(), json!(""));
+            } else {
+                opts.insert("virtual-parents".into(), parents.join(","));
+            }
+            let opt_pairs: Vec<(&str, &str)> =
+                opts.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            row.insert("options".into(), ovsdb_map(&opt_pairs));
+            ops.push(json!({
+                "op": "update",
+                "table": "Logical_Switch_Port",
+                "where": [["name", "==", vname]],
+                "row": Value::Object(row)
+            }));
         }
         ops
     }
@@ -1361,8 +1484,12 @@ impl OvnBackend for LiveOvnClient {
         if spec.device_owner == "network:distributed" {
             row.insert("type".into(), json!("localport"));
         }
+        let mut addrs = vec![json!(addr_entry)];
+        if !spec.port_security_enabled && !spec.device_owner.starts_with("network:") {
+            addrs.push(json!("unknown"));
+        }
         row.insert("enabled".into(), json!(spec.admin_state_up));
-        row.insert("addresses".into(), ovsdb_set(vec![json!(addr_entry)]));
+        row.insert("addresses".into(), ovsdb_set(addrs));
         row.insert("port_security".into(), port_sec);
         row.insert("options".into(), ovsdb_map(&options));
         row.insert("external_ids".into(), Self::build_port_external_ids(spec));
@@ -1396,7 +1523,9 @@ impl OvnBackend for LiveOvnClient {
                 "mutations": [["ports", "insert", ["named-uuid", "lsp_new"]]]
             }),
         ];
-        if spec.port_security_enabled || !spec.security_group_ids.is_empty() {
+        // 1:1 with `ovn_client.py:698-699`: never add trusted `network:*` ports to `neutron_pg_drop`.
+        let is_trusted = spec.device_owner.starts_with("network:");
+        if !is_trusted && (spec.port_security_enabled || !spec.security_group_ids.is_empty()) {
             ops.push(json!({
                 "op": "mutate",
                 "table": "Port_Group",
@@ -1451,8 +1580,12 @@ impl OvnBackend for LiveOvnClient {
             == Some("virtual");
 
         let mut row = serde_json::Map::new();
+        let mut addrs = vec![json!(addr_entry)];
+        if !spec.port_security_enabled && !spec.device_owner.starts_with("network:") {
+            addrs.push(json!("unknown"));
+        }
         row.insert("enabled".into(), json!(spec.admin_state_up));
-        row.insert("addresses".into(), ovsdb_set(vec![json!(addr_entry)]));
+        row.insert("addresses".into(), ovsdb_set(addrs));
         row.insert("port_security".into(), port_sec);
         if !is_virtual {
             let mut options = Vec::new();
@@ -1479,10 +1612,22 @@ impl OvnBackend for LiveOvnClient {
             "row": Value::Object(row)
         })];
 
-        // 1:1 with Python Neutron OVN driver (`ovn_client.py:_set_unset_virtual_port_type`):
-        // promote matching unbound/virtual LSPs on the same network when allowed_address_pairs are set.
-        if !spec.allowed_address_pairs.is_empty() {
+        // 1:1 with Python `ovn_client.py:_set_unset_virtual_port_type`:
+        // update virtual-parents (preserving existing LSP options), and remove `port_id`
+        // from any virtual port whose VIP is no longer in `spec.allowed_address_pairs`.
+        if !is_virtual {
+            let ls_name = Self::ovn_ls_name(&spec.network_id);
             ops.extend(self.build_virtual_parent_ops(spec).await);
+            let active_aaps: std::collections::HashSet<&str> = spec
+                .allowed_address_pairs
+                .iter()
+                .map(|(ip, _)| ip.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            ops.extend(
+                self.build_remove_stale_virtual_parent_ops(&spec.port_id, &ls_name, &active_aaps)
+                    .await,
+            );
         }
 
         // Sync Port_Group memberships for security groups
@@ -1570,26 +1715,19 @@ impl OvnBackend for LiveOvnClient {
             return Ok(());
         };
         let ls_name = Self::ovn_ls_name(network_id);
-        if let Err(e) = self
-            .nb
-            .transact(
-                OVN_NB_DB,
-                vec![
-                    json!({
-                        "op": "mutate",
-                        "table": "Logical_Switch",
-                        "where": [["name", "==", ls_name]],
-                        "mutations": [["ports", "delete", uuid_val]]
-                    }),
-                    json!({
-                        "op": "delete",
-                        "table": "Logical_Switch_Port",
-                        "where": [["name", "==", port_id]]
-                    }),
-                ],
-            )
-            .await
-        {
+        let mut ops = self.build_remove_virtual_parent_ops(port_id, &ls_name).await;
+        ops.push(json!({
+            "op": "mutate",
+            "table": "Logical_Switch",
+            "where": [["name", "==", ls_name]],
+            "mutations": [["ports", "delete", uuid_val]]
+        }));
+        ops.push(json!({
+            "op": "delete",
+            "table": "Logical_Switch_Port",
+            "where": [["name", "==", port_id]]
+        }));
+        if let Err(e) = self.nb.transact(OVN_NB_DB, ops).await {
             error!("OVN NB sync_port_delete({port_id}) failed: {e}");
             return Err(e);
         }
@@ -1659,6 +1797,41 @@ impl OvnBackend for LiveOvnClient {
         } else {
             "allow-stateless"
         };
+        let existing = self
+            .nb
+            .select(
+                OVN_NB_DB,
+                "ACL",
+                vec![
+                    json!(["direction", "==", direction]),
+                    json!(["priority", "==", 1002]),
+                    json!(["match", "==", match_expr]),
+                ],
+                Some(vec!["_uuid", "action"]),
+            )
+            .await
+            .unwrap_or_default();
+        let pg_rows = self
+            .nb
+            .select(
+                OVN_NB_DB,
+                "Port_Group",
+                vec![json!(["name", "==", pg])],
+                Some(vec!["acls"]),
+            )
+            .await
+            .unwrap_or_default();
+        let pg_acl_str = pg_rows.first().and_then(|r| r.get("acls")).map(Value::to_string).unwrap_or_default();
+        let already_attached = existing.iter().any(|r| {
+            r.get("_uuid")
+                .and_then(|u| u.get(1).and_then(Value::as_str))
+                .is_some_and(|uuid| pg_acl_str.contains(uuid))
+                && r.get("action").and_then(Value::as_str) == Some(action)
+        });
+        // 1:1 with `pg_acl_add(..., may_exist=True)`: never insert duplicate ACL rows on the Port_Group.
+        if already_attached {
+            return Ok(());
+        }
         if let Err(e) = self
             .nb
             .transact(
@@ -1700,32 +1873,32 @@ impl OvnBackend for LiveOvnClient {
             .nb
             .select(OVN_NB_DB, "ACL", vec![], Some(vec!["_uuid", "external_ids"]))
             .await?;
-        let found = acls.into_iter().find(|r| {
-            r.get("external_ids")
-                .and_then(|m| ovsdb_map_get(m, "neutron:security_group_rule_id"))
-                == Some(rule_id)
-        });
-        if let Some(uuid_val) = found.and_then(|r| r.get("_uuid").cloned()) {
-            if let Err(e) = self
-                .nb
-                .transact(
-                    OVN_NB_DB,
-                    vec![
-                        json!({
-                            "op": "mutate",
-                            "table": "Port_Group",
-                            "where": [["name", "==", Self::ovn_pg_name(sg_id)]],
-                            "mutations": [["acls", "delete", uuid_val]]
-                        }),
-                        json!({
-                            "op": "delete",
-                            "table": "ACL",
-                            "where": [["_uuid", "==", uuid_val]]
-                        }),
-                    ],
-                )
-                .await
-            {
+        let matches: Vec<Value> = acls
+            .into_iter()
+            .filter(|r| {
+                r.get("external_ids")
+                    .and_then(|m| ovsdb_map_get(m, "neutron:security_group_rule_id"))
+                    == Some(rule_id)
+            })
+            .filter_map(|r| r.get("_uuid").cloned())
+            .collect();
+        if !matches.is_empty() {
+            let mut ops = Vec::with_capacity(matches.len() * 2);
+            let pg = Self::ovn_pg_name(sg_id);
+            for uuid_val in matches {
+                ops.push(json!({
+                    "op": "mutate",
+                    "table": "Port_Group",
+                    "where": [["name", "==", pg]],
+                    "mutations": [["acls", "delete", uuid_val]]
+                }));
+                ops.push(json!({
+                    "op": "delete",
+                    "table": "ACL",
+                    "where": [["_uuid", "==", uuid_val]]
+                }));
+            }
+            if let Err(e) = self.nb.transact(OVN_NB_DB, ops).await {
                 error!("OVN NB sync_sg_rule_delete({rule_id}) failed: {e}");
                 return Err(e);
             }

@@ -265,6 +265,34 @@ pub async fn create_security_group_rule(
         .unwrap_or(auth.project_id()?);
 
     let sg = st.db()?.get_security_group(sg_id).await?;
+    if !auth.is_owner(&sg.project_id) {
+        return Err(ApiError::forbidden("Not allowed to add rule to security group"));
+    }
+    let protocol = req["protocol"].as_str();
+    let port_min = req["port_range_min"].as_i64().map(|v| v as i32);
+    let port_max = req["port_range_max"].as_i64().map(|v| v as i32);
+    let remote_ip = req["remote_ip_prefix"].as_str();
+    let remote_sg = req["remote_group_id"].as_str();
+    let remote_ag = req["remote_address_group_id"].as_str();
+    // 1:1 with `securitygroups_db.py:_check_for_duplicate_rules`: reject exact duplicate (including NULLs).
+    let existing_rules = st.db()?.list_security_group_rules().await?;
+    let dup = existing_rules.iter().any(|x| {
+        x.security_group_id == sg_id
+            && x.direction.eq_ignore_ascii_case(direction)
+            && x.ethertype.eq_ignore_ascii_case(ethertype)
+            && x.protocol.as_deref().map(str::to_ascii_lowercase)
+                == protocol.map(str::to_ascii_lowercase)
+            && x.port_range_min == port_min
+            && x.port_range_max == port_max
+            && x.remote_ip_prefix.as_deref() == remote_ip
+            && x.remote_group_id.as_deref() == remote_sg
+            && x.remote_address_group_id.as_deref() == remote_ag
+    });
+    if dup {
+        return Err(ApiError::conflict(format!(
+            "Security group rule already exists on {sg_id}."
+        )));
+    }
     let r = st
         .db()?
         .create_security_group_rule(
@@ -272,12 +300,12 @@ pub async fn create_security_group_rule(
             sg_id,
             direction,
             ethertype,
-            req["protocol"].as_str(),
-            req["port_range_min"].as_i64().map(|v| v as i32),
-            req["port_range_max"].as_i64().map(|v| v as i32),
-            req["remote_ip_prefix"].as_str(),
-            req["remote_group_id"].as_str(),
-            req["remote_address_group_id"].as_str(),
+            protocol,
+            port_min,
+            port_max,
+            remote_ip,
+            remote_sg,
+            remote_ag,
             req["description"].as_str().unwrap_or(""),
         )
         .await?;
