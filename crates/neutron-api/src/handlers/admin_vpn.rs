@@ -1100,16 +1100,30 @@ fn validate_vpn_algorithms(auth: &str, enc: &str) -> Result<(), ApiError> {
 
 /// Mirror `neutron_vpnaas/services/vpn/service_drivers/__init__.py:73-110`:
 /// cast `vpnservice_updated` (`{"router": {"id": router_id}}`, v"1.0") to `ipsec_agent.<host>`.
+/// Includes OVN SB `Chassis_Private` VPN agents (1:1 with `OVNVPNAgentMonitor`).
 async fn notify_vpn_agents_router_updated(st: &SharedState, router_id: &str) {
-    let Ok(db) = st.db() else { return };
-    let Ok(agents) = db.list_db_agents().await else { return };
-    for a in agents {
-        if a.agent_type == "VPN agent" && a.admin_state_up && !a.host.is_empty() {
-            let routing_key = format!("ipsec_agent.{}", a.host);
-            let args = json!({ "router": { "id": router_id } });
-            if let Err(e) = st.rpc.cast(&routing_key, "vpnservice_updated", "1.0", args).await {
-                warn!(routing_key = %routing_key, router_id = %router_id, error = %e, "Failed casting vpnservice_updated");
+    let mut hosts = std::collections::BTreeSet::new();
+    if let Ok(db) = st.db()
+        && let Ok(agents) = db.list_db_agents().await
+    {
+        for a in agents {
+            if a.agent_type.eq_ignore_ascii_case("VPN Agent") && a.admin_state_up && !a.host.is_empty() {
+                hosts.insert(a.host);
             }
+        }
+    }
+    if let Ok(ovn_agents) = st.ovn.list_sb_agents().await {
+        for a in ovn_agents {
+            if a.agent_type.eq_ignore_ascii_case("VPN Agent") && a.admin_state_up && !a.host.is_empty() {
+                hosts.insert(a.host);
+            }
+        }
+    }
+    for host in hosts {
+        let routing_key = format!("ipsec_agent.{host}");
+        let args = json!({ "router": { "id": router_id } });
+        if let Err(e) = st.rpc.cast(&routing_key, "vpnservice_updated", "1.0", args).await {
+            warn!(routing_key = %routing_key, router_id = %router_id, error = %e, "Failed casting vpnservice_updated");
         }
     }
 }
