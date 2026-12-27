@@ -264,10 +264,15 @@ pub async fn create_qos_policy(
     let req = body
         .get("policy")
         .ok_or_else(|| ApiError::bad_request("Missing 'policy' body"))?;
+    let pid = req["project_id"]
+        .as_str()
+        .or_else(|| req["tenant_id"].as_str())
+        .filter(|s| auth.is_admin && !s.is_empty())
+        .unwrap_or(auth.project_id()?);
     let q = st
         .db()?
         .create_qos_policy(
-            auth.project_id()?,
+            pid,
             req["name"].as_str().unwrap_or(""),
             req["description"].as_str().unwrap_or(""),
             req["shared"].as_bool().unwrap_or(false),
@@ -1346,10 +1351,18 @@ pub async fn create_trunk(
         .as_str()
         .ok_or_else(|| ApiError::bad_request("Missing trunk.port_id"))?;
     let sub_ports = parse_subports(req.get("sub_ports"));
+    if st.ml2.is_ovn_enabled() {
+        validate_trunk_subports_for_ovn(&sub_ports)?;
+    }
+    let pid = req["project_id"]
+        .as_str()
+        .or_else(|| req["tenant_id"].as_str())
+        .filter(|s| auth.is_admin && !s.is_empty())
+        .unwrap_or(auth.project_id()?);
     let t = st
         .db()?
         .create_trunk(
-            auth.project_id()?,
+            pid,
             req["name"].as_str().unwrap_or(""),
             req["description"].as_str().unwrap_or(""),
             port_id,
@@ -1415,6 +1428,9 @@ pub async fn add_subports(
         return Err(ApiError::forbidden("Not allowed to update trunk"));
     }
     let sps = parse_subports(body.get("sub_ports"));
+    if st.ml2.is_ovn_enabled() {
+        validate_trunk_subports_for_ovn(&sps)?;
+    }
     let t = st.db()?.mutate_trunk_subports(&id, &sps, true).await?;
     if st.ml2.is_ovn_enabled() && !sps.is_empty() {
         let specs = to_ovn_subport_specs(&sps);
@@ -1458,6 +1474,24 @@ pub async fn remove_subports(
         standard_headers(),
         Json(json!({ "id": t.id, "sub_ports": t.sub_ports })),
     ))
+}
+
+fn validate_trunk_subports_for_ovn(sub_ports: &[SubPortRecord]) -> Result<(), ApiError> {
+    for sp in sub_ports {
+        if !sp.segmentation_type.eq_ignore_ascii_case("vlan") {
+            return Err(ApiError::bad_request(format!(
+                "Unsupported trunk segmentation_type '{}' for OVN (expected 'vlan').",
+                sp.segmentation_type
+            )));
+        }
+        if !(1..=4094).contains(&sp.segmentation_id) {
+            return Err(ApiError::bad_request(format!(
+                "Invalid trunk VLAN segmentation_id {} (must be in 1..=4094).",
+                sp.segmentation_id
+            )));
+        }
+    }
+    Ok(())
 }
 
 pub async fn get_subports(

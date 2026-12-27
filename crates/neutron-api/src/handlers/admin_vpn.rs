@@ -108,7 +108,7 @@ pub async fn create_rbac_policy(
         })?;
     let p = st
         .db()?
-        .create_rbac_policy(auth.project_id()?, object_type, object_id, action, target_project)
+        .create_rbac_policy(req["project_id"].as_str().or_else(|| req["tenant_id"].as_str()).filter(|s| auth.is_admin && !s.is_empty()).unwrap_or(auth.project_id()?), object_type, object_id, action, target_project)
         .await?;
     Ok((
         StatusCode::CREATED,
@@ -1140,7 +1140,11 @@ pub async fn create_vpnservice(
     let router_id = req["router_id"]
         .as_str()
         .ok_or_else(|| ApiError::bad_request("Missing router_id"))?;
-    let pid = auth.project_id()?;
+    let pid = req["project_id"]
+        .as_str()
+        .or_else(|| req["tenant_id"].as_str())
+        .filter(|s| auth.is_admin && !s.is_empty())
+        .unwrap_or(auth.project_id()?);
     setup_vpn_gateway(&st, pid, router_id).await?;
     let v = st
         .db()?
@@ -1265,7 +1269,7 @@ pub async fn create_ikepolicy(
     let v = st
         .db()?
         .create_ikepolicy(
-            auth.project_id()?,
+            req["project_id"].as_str().or_else(|| req["tenant_id"].as_str()).filter(|s| auth.is_admin && !s.is_empty()).unwrap_or(auth.project_id()?),
             req["name"].as_str().unwrap_or(""),
             req["description"].as_str().unwrap_or(""),
             auth_alg,
@@ -1379,7 +1383,7 @@ pub async fn create_ipsecpolicy(
     let v = st
         .db()?
         .create_ipsecpolicy(
-            auth.project_id()?,
+            req["project_id"].as_str().or_else(|| req["tenant_id"].as_str()).filter(|s| auth.is_admin && !s.is_empty()).unwrap_or(auth.project_id()?),
             req["name"].as_str().unwrap_or(""),
             req["description"].as_str().unwrap_or(""),
             req["transform_protocol"].as_str().unwrap_or("esp"),
@@ -1511,7 +1515,7 @@ pub async fn create_ipsec_site_connection(
     let v = st
         .db()?
         .create_ipsec_site_connection(
-            auth.project_id()?,
+            req["project_id"].as_str().or_else(|| req["tenant_id"].as_str()).filter(|s| auth.is_admin && !s.is_empty()).unwrap_or(auth.project_id()?),
             req["name"].as_str().unwrap_or(""),
             req["description"].as_str().unwrap_or(""),
             peer_addr,
@@ -1722,7 +1726,7 @@ pub async fn create_vpn_endpoint_group(
     let v = st
         .db()?
         .create_vpn_endpoint_group(
-            auth.project_id()?,
+            req["project_id"].as_str().or_else(|| req["tenant_id"].as_str()).filter(|s| auth.is_admin && !s.is_empty()).unwrap_or(auth.project_id()?),
             req["name"].as_str().unwrap_or(""),
             req["description"].as_str().unwrap_or(""),
             ep_type,
@@ -1822,7 +1826,7 @@ pub async fn create_local_ip(
     let v = st
         .db()?
         .create_local_ip(
-            auth.project_id()?,
+            req["project_id"].as_str().or_else(|| req["tenant_id"].as_str()).filter(|s| auth.is_admin && !s.is_empty()).unwrap_or(auth.project_id()?),
             req["name"].as_str().unwrap_or(""),
             req["network_id"]
                 .as_str()
@@ -1996,7 +2000,7 @@ pub async fn create_ndp_proxy(
     let v = st
         .db()?
         .create_ndp_proxy(
-            auth.project_id()?,
+            req["project_id"].as_str().or_else(|| req["tenant_id"].as_str()).filter(|s| auth.is_admin && !s.is_empty()).unwrap_or(auth.project_id()?),
             req["name"].as_str().unwrap_or(""),
             req["router_id"]
                 .as_str()
@@ -2090,7 +2094,7 @@ pub async fn create_log(
     let v = st
         .db()?
         .create_log(
-            auth.project_id()?,
+            req["project_id"].as_str().or_else(|| req["tenant_id"].as_str()).filter(|s| auth.is_admin && !s.is_empty()).unwrap_or(auth.project_id()?),
             req["name"].as_str().unwrap_or(""),
             req["resource_type"].as_str().unwrap_or("security_group"),
             req["resource_id"].as_str(),
@@ -2194,7 +2198,7 @@ pub async fn create_metering_label(
     let v = st
         .db()?
         .create_metering_label(
-            auth.project_id()?,
+            req["project_id"].as_str().or_else(|| req["tenant_id"].as_str()).filter(|s| auth.is_admin && !s.is_empty()).unwrap_or(auth.project_id()?),
             req["name"].as_str().unwrap_or(""),
             req["description"].as_str().unwrap_or(""),
             req["shared"].as_bool().unwrap_or(false),
@@ -2321,7 +2325,7 @@ pub async fn create_bgp_speaker(
     let v = st
         .db()?
         .create_bgp_speaker(
-            auth.project_id()?,
+            req["project_id"].as_str().or_else(|| req["tenant_id"].as_str()).filter(|s| auth.is_admin && !s.is_empty()).unwrap_or(auth.project_id()?),
             req["name"].as_str().unwrap_or(""),
             req["local_as"].as_i64().unwrap_or(64512) as i32,
             req["ip_version"].as_i64().unwrap_or(4) as i32,
@@ -2484,7 +2488,7 @@ pub async fn create_bgp_peer(
     let v = st
         .db()?
         .create_bgp_peer(
-            auth.project_id()?,
+            req["project_id"].as_str().or_else(|| req["tenant_id"].as_str()).filter(|s| auth.is_admin && !s.is_empty()).unwrap_or(auth.project_id()?),
             req["name"].as_str().unwrap_or(""),
             req["peer_ip"]
                 .as_str()
@@ -2575,7 +2579,7 @@ pub async fn create_firewall_group(
     let v = st
         .db()?
         .create_firewall_group(
-            auth.project_id()?,
+            req["project_id"].as_str().or_else(|| req["tenant_id"].as_str()).filter(|s| auth.is_admin && !s.is_empty()).unwrap_or(auth.project_id()?),
             req["name"].as_str().unwrap_or(""),
             req["description"].as_str().unwrap_or(""),
             req["ingress_firewall_policy_id"].as_str(),
@@ -2689,7 +2693,7 @@ pub async fn create_firewall_policy(
     let v = st
         .db()?
         .create_firewall_policy(
-            auth.project_id()?,
+            req["project_id"].as_str().or_else(|| req["tenant_id"].as_str()).filter(|s| auth.is_admin && !s.is_empty()).unwrap_or(auth.project_id()?),
             req["name"].as_str().unwrap_or(""),
             req["description"].as_str().unwrap_or(""),
             req["shared"].as_bool().unwrap_or(false),
@@ -2797,7 +2801,7 @@ pub async fn create_firewall_rule(
     let v = st
         .db()?
         .create_firewall_rule(
-            auth.project_id()?,
+            req["project_id"].as_str().or_else(|| req["tenant_id"].as_str()).filter(|s| auth.is_admin && !s.is_empty()).unwrap_or(auth.project_id()?),
             req["name"].as_str().unwrap_or(""),
             req["description"].as_str().unwrap_or(""),
             req["protocol"].as_str(),

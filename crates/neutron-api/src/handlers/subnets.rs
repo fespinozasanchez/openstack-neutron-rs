@@ -473,10 +473,15 @@ pub async fn create_subnetpool(
     let def_len = req["default_prefixlen"].as_i64().unwrap_or(if ip_ver == 6 { 64 } else { 24 }) as i32;
     let min_len = req["min_prefixlen"].as_i64().unwrap_or(def_len as i64) as i32;
     let max_len = req["max_prefixlen"].as_i64().unwrap_or(if ip_ver == 6 { 128 } else { 32 }) as i32;
+    let pid = req["project_id"]
+        .as_str()
+        .or_else(|| req["tenant_id"].as_str())
+        .filter(|s| auth.is_admin && !s.is_empty())
+        .unwrap_or(auth.project_id()?);
     let sp = st
         .db()?
         .create_subnetpool(
-            auth.project_id()?,
+            pid,
             req["name"].as_str().unwrap_or(""),
             req["description"].as_str().unwrap_or(""),
             &prefixes,
@@ -676,10 +681,15 @@ pub async fn create_address_scope(
     let req = body
         .get("address_scope")
         .ok_or_else(|| ApiError::bad_request("Missing 'address_scope' body"))?;
+    let pid = req["project_id"]
+        .as_str()
+        .or_else(|| req["tenant_id"].as_str())
+        .filter(|s| auth.is_admin && !s.is_empty())
+        .unwrap_or(auth.project_id()?);
     let a = st
         .db()?
         .create_address_scope(
-            auth.project_id()?,
+            pid,
             req["name"].as_str().unwrap_or(""),
             req["ip_version"].as_i64().unwrap_or(4) as i32,
             req["shared"].as_bool().unwrap_or(false),
