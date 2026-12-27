@@ -59,26 +59,46 @@ pub fn default_subnet_pool(cidr: &str, explicit_gw: Option<&str>) -> Result<(Opt
     }
 }
 
-/// Allocates the first free IP from `pools` (list of `(first_ip, last_ip)`) excluding `used` and `gateway`.
+/// Allocates the first free IP (IPv4 or IPv6) from `pools` (list of `(first_ip, last_ip)`)
+/// excluding `used` and `gateway`.
 pub fn allocate_ip_from_pools(
     pools: &[(String, String)],
     used: &HashSet<String>,
     gateway: Option<&str>,
 ) -> Result<String, DbError> {
     for (start_s, end_s) in pools {
-        let Ok(IpAddr::V4(start)) = start_s.parse::<IpAddr>() else {
+        let Ok(start_addr) = start_s.parse::<IpAddr>() else {
             continue;
         };
-        let Ok(IpAddr::V4(end)) = end_s.parse::<IpAddr>() else {
+        let Ok(end_addr) = end_s.parse::<IpAddr>() else {
             continue;
         };
-        let s_u32 = u32::from(start);
-        let e_u32 = u32::from(end);
-        for cur in s_u32..=e_u32 {
-            let ip = std::net::Ipv4Addr::from(cur).to_string();
-            if !used.contains(&ip) && gateway != Some(ip.as_str()) {
-                return Ok(ip);
+        match (start_addr, end_addr) {
+            (IpAddr::V4(start), IpAddr::V4(end)) => {
+                let s_u32 = u32::from(start);
+                let e_u32 = u32::from(end);
+                for cur in s_u32..=e_u32 {
+                    let ip = std::net::Ipv4Addr::from(cur).to_string();
+                    if !used.contains(&ip) && gateway != Some(ip.as_str()) {
+                        return Ok(ip);
+                    }
+                }
             }
+            (IpAddr::V6(start), IpAddr::V6(end)) => {
+                let mut cur = u128::from(start);
+                let end_u128 = u128::from(end);
+                while cur <= end_u128 {
+                    let ip = std::net::Ipv6Addr::from(cur).to_string();
+                    if !used.contains(&ip) && gateway != Some(ip.as_str()) {
+                        return Ok(ip);
+                    }
+                    if cur == u128::MAX {
+                        break;
+                    }
+                    cur += 1;
+                }
+            }
+            _ => continue,
         }
     }
     Err(DbError::Conflict("No more IP addresses available in subnet allocation pools".into()))
