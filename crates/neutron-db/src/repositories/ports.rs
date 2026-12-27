@@ -788,4 +788,117 @@ impl NeutronStore {
         self.bump_standard_attr(cur.standard_attr_id, None).await?;
         self.get_port(port_id).await
     }
+
+    /// Replaces a port's `fixed_ips` list (1:1 with Neutron `_update_ips_for_port`).
+    /// Reuses existing `(subnet_id, ip_address)` allocations on the same port and
+    /// validates any new explicit IPs against other ports in the network.
+    pub async fn update_port_fixed_ips(
+        &self,
+        port_id: &str,
+        requested: &[Value],
+    ) -> Result<PortRecord, DbError> {
+        let cur = self.get_port(port_id).await?;
+        let subnets = self.list_subnets().await?;
+        let net_subs: Vec<_> = subnets
+            .into_iter()
+            .filter(|s| s.network_id == cur.network_id)
+            .collect();
+        let used_rows = sqlx::query(
+            "SELECT subnet_id, ip_address FROM ipallocations WHERE network_id = ? AND port_id != ?",
+        )
+        .bind(&cur.network_id)
+        .bind(port_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut used_by_sub: HashMap<String, HashSet<String>> = HashMap::new();
+        for r in used_rows {
+            let sid: String = r.try_get("subnet_id")?;
+            let ip: String = r.try_get("ip_address")?;
+            used_by_sub.entry(sid).or_default().insert(ip);
+        }
+
+        let mut new_ips: Vec<FixedIp> = Vec::with_capacity(requested.len());
+        for item in requested {
+            let explicit_ip = item.get("ip_address").and_then(Value::as_str);
+            let explicit_sub = item.get("subnet_id").and_then(Value::as_str);
+            let target_sub = if let Some(sid) = explicit_sub {
+                net_subs.iter().find(|s| s.id == sid)
+            } else if let Some(ip_str) = explicit_ip {
+                ip_str.parse::<std::net::IpAddr>().ok().and_then(|ip| {
+                    net_subs.iter().find(|s| {
+                        s.cidr
+                            .parse::<ipnet::IpNet>()
+                            .map(|n| n.contains(&ip))
+                            .unwrap_or(false)
+                    })
+                })
+            } else {
+                net_subs.first()
+            };
+            let sub = target_sub.ok_or_else(|| {
+                DbError::BadRequest(
+                    "Could not match requested fixed_ip to any subnet on network".into(),
+                )
+            })?;
+            let used = used_by_sub.entry(sub.id.clone()).or_default();
+            let ip = if let Some(eip) = explicit_ip {
+                let parsed: std::net::IpAddr = eip
+                    .parse()
+                    .map_err(|_| DbError::BadRequest(format!("Invalid IP address: {eip}")))?;
+                let cidr: ipnet::IpNet = sub
+                    .cidr
+                    .parse()
+                    .map_err(|_| DbError::BadRequest(format!("Invalid subnet CIDR: {}", sub.cidr)))?;
+                if !cidr.contains(&parsed) {
+                    return Err(DbError::BadRequest(format!(
+                        "IP address {eip} is not valid for subnet {}",
+                        sub.id
+                    )));
+                }
+                if used.contains(eip) {
+                    return Err(DbError::Conflict(format!(
+                        "IP address {eip} already allocated"
+                    )));
+                }
+                eip.to_string()
+            } else if let Some(existing) = cur
+                .fixed_ips
+                .iter()
+                .find(|f| f.subnet_id == sub.id && !used.contains(&f.ip_address))
+            {
+                existing.ip_address.clone()
+            } else {
+                let pools: Vec<(String, String)> = sub
+                    .allocation_pools
+                    .iter()
+                    .map(|p| (p.start.clone(), p.end.clone()))
+                    .collect();
+                allocate_ip_from_pools(&pools, used, sub.gateway_ip.as_deref())?
+            };
+            used.insert(ip.clone());
+            new_ips.push(FixedIp {
+                subnet_id: sub.id.clone(),
+                ip_address: ip,
+            });
+        }
+
+        sqlx::query::<MySql>("DELETE FROM ipallocations WHERE port_id = ?")
+            .bind(port_id)
+            .execute(&self.pool)
+            .await?;
+        for fip in &new_ips {
+            sqlx::query::<MySql>(
+                "INSERT INTO ipallocations (port_id, ip_address, subnet_id, network_id) VALUES (?, ?, ?, ?)",
+            )
+            .bind(port_id)
+            .bind(&fip.ip_address)
+            .bind(&fip.subnet_id)
+            .bind(&cur.network_id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_conflict)?;
+        }
+        self.bump_standard_attr(cur.standard_attr_id, None).await?;
+        self.get_port(port_id).await
+    }
 }

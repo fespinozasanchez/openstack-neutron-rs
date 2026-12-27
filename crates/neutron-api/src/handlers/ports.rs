@@ -519,6 +519,13 @@ pub async fn update_port(
         )
         .await?;
 
+    if let Some(fixed_ips_val) = req.get("fixed_ips") {
+        let arr = fixed_ips_val
+            .as_array()
+            .ok_or_else(|| ApiError::bad_request("port.fixed_ips must be a list"))?;
+        p = st.db()?.update_port_fixed_ips(&p.id, arr).await?;
+    }
+
     let qos_changed = if let Some(qos_val) = req.get("qos_policy_id") {
         let qos_id = if qos_val.is_null() { None } else { qos_val.as_str() };
         st.db()?.set_port_qos_policy(&p.id, qos_id).await?;
