@@ -388,35 +388,103 @@ impl NeutronStore {
         port_id: Option<&str>,
     ) -> Result<Value, DbError> {
         let router = self.get_router(router_id).await?;
-        let target_port = if let Some(pid) = port_id {
-            self.get_port(pid).await?
-        } else if let Some(sid) = subnet_id {
-            self.list_ports()
-                .await?
-                .into_iter()
-                .find(|p| p.device_id == router_id && p.fixed_ips.iter().any(|f| f.subnet_id == sid))
-                .ok_or_else(|| DbError::NotFound(format!("Router interface for subnet {sid}")))?
-        } else {
-            return Err(DbError::BadRequest("Must specify subnet_id or port_id".into()));
-        };
-
-        let _ = sqlx::query::<MySql>("DELETE FROM routerports WHERE router_id = ? AND port_id = ?")
+        if let Some(pid) = port_id {
+            // 1:1 with l3_db.py:_remove_interface_by_port
+            let attached: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM routerports WHERE router_id = ? AND port_id = ? AND port_type != 'network:router_gateway'",
+            )
+            .bind(router_id)
+            .bind(pid)
+            .fetch_one(&self.pool)
+            .await?;
+            if attached == 0 {
+                return Err(DbError::NotFound(format!(
+                    "Router {router_id} does not have an interface with port {pid}"
+                )));
+            }
+            let target_port = self.get_port(pid).await?;
+            let port_subnet_ids: Vec<String> = target_port
+                .fixed_ips
+                .iter()
+                .map(|f| f.subnet_id.clone())
+                .collect();
+            if let Some(sid) = subnet_id
+                && !port_subnet_ids.iter().any(|s| s == sid)
+            {
+                return Err(DbError::BadRequest(format!(
+                    "Subnet {sid} does not belong to port {pid}"
+                )));
+            }
+            let _ = sqlx::query::<MySql>(
+                "DELETE FROM routerports WHERE router_id = ? AND port_id = ?",
+            )
             .bind(router_id)
             .bind(&target_port.id)
             .execute(&self.pool)
             .await;
-        let _ = self.delete_port(&target_port.id).await;
-
-        let subnet_ids: Vec<String> = target_port.fixed_ips.iter().map(|f| f.subnet_id.clone()).collect();
-        Ok(json!({
-            "id": router.id,
-            "tenant_id": router.project_id,
-            "project_id": router.project_id,
-            "port_id": target_port.id,
-            "network_id": target_port.network_id,
-            "subnet_id": subnet_ids.first().cloned().unwrap_or_default(),
-            "subnet_ids": subnet_ids
-        }))
+            let _ = self.delete_port(&target_port.id).await;
+            Ok(json!({
+                "id": router.id,
+                "tenant_id": router.project_id,
+                "project_id": router.project_id,
+                "port_id": target_port.id,
+                "network_id": target_port.network_id,
+                "subnet_id": port_subnet_ids.first().cloned().unwrap_or_default(),
+                "subnet_ids": port_subnet_ids,
+                "port_deleted": true
+            }))
+        } else if let Some(sid) = subnet_id {
+            // 1:1 with l3_db.py:_remove_interface_by_subnet (supports multi-subnet ports)
+            let rp_ids: Vec<String> = sqlx::query_scalar(
+                "SELECT port_id FROM routerports WHERE router_id = ? AND port_type != 'network:router_gateway'",
+            )
+            .bind(router_id)
+            .fetch_all(&self.pool)
+            .await?;
+            let mut matched_port = None;
+            for rpid in rp_ids {
+                if let Ok(p) = self.get_port(&rpid).await
+                    && p.fixed_ips.iter().any(|f| f.subnet_id == sid)
+                {
+                    matched_port = Some(p);
+                    break;
+                }
+            }
+            let target_port = matched_port.ok_or_else(|| {
+                DbError::NotFound(format!("Router interface for subnet {sid}"))
+            })?;
+            let port_subnet_ids: Vec<String> = target_port
+                .fixed_ips
+                .iter()
+                .map(|f| f.subnet_id.clone())
+                .collect();
+            let port_deleted = if port_subnet_ids.len() > 1 {
+                self.remove_port_fixed_ip_for_subnet(&target_port.id, sid).await?;
+                false
+            } else {
+                let _ = sqlx::query::<MySql>(
+                    "DELETE FROM routerports WHERE router_id = ? AND port_id = ?",
+                )
+                .bind(router_id)
+                .bind(&target_port.id)
+                .execute(&self.pool)
+                .await;
+                let _ = self.delete_port(&target_port.id).await;
+                true
+            };
+            Ok(json!({
+                "id": router.id,
+                "tenant_id": router.project_id,
+                "project_id": router.project_id,
+                "port_id": target_port.id,
+                "network_id": target_port.network_id,
+                "subnet_id": sid,
+                "subnet_ids": vec![sid],
+                "port_deleted": port_deleted
+            }))
+        } else {
+            Err(DbError::BadRequest("Must specify subnet_id or port_id".into()))
+        }
     }
 
     pub async fn delete_router(&self, id: &str) -> Result<(), DbError> {

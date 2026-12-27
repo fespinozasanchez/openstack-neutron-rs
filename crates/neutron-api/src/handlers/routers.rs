@@ -509,14 +509,29 @@ pub async fn remove_router_interface(
     if !auth.is_owner(&existing.project_id) {
         return Err(ApiError::forbidden("Not allowed to modify router"));
     }
-    let res = st
+    let mut res = st
         .db()?
         .remove_router_interface(&id, body["subnet_id"].as_str(), body["port_id"].as_str())
         .await?;
+    let port_deleted = res
+        .as_object_mut()
+        .and_then(|o| o.remove("port_deleted"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
     if st.ml2.is_ovn_enabled() {
-        if let (Some(pid), Some(nid)) = (res["port_id"].as_str(), res["network_id"].as_str()) {
-            if let Err(e) = st.ovn.sync_router_interface_remove(&id, pid, nid).await {
-                error!(router_id = %id, port_id = %pid, error = %e, "OVN sync_router_interface_remove failed");
+        if port_deleted {
+            if let (Some(pid), Some(nid)) = (res["port_id"].as_str(), res["network_id"].as_str()) {
+                if let Err(e) = st.ovn.sync_router_interface_remove(&id, pid, nid).await {
+                    error!(router_id = %id, port_id = %pid, error = %e, "OVN sync_router_interface_remove failed");
+                    return Err(ApiError::from(e));
+                }
+                st.metrics.inc_ovn();
+            }
+        } else if let Some(pid) = res["port_id"].as_str()
+            && let Some(spec) = build_router_interface_spec(&st, &id, pid).await
+        {
+            if let Err(e) = st.ovn.sync_router_interface_add(&spec).await {
+                error!(router_id = %id, port_id = %pid, error = %e, "OVN sync_router_interface_add failed during multi-subnet removal");
                 return Err(ApiError::from(e));
             }
             st.metrics.inc_ovn();
