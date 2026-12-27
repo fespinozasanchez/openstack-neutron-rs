@@ -537,11 +537,9 @@ impl NeutronStore {
         self.delete_port_internal(id, false).await
     }
 
-    pub(crate) async fn delete_port_internal(
-        &self,
-        id: &str,
-        allow_routerport: bool,
-    ) -> Result<PortRecord, DbError> {
+    /// Checks trunk/subport/routerport 409 guards before any destructive side effect
+    /// (such as disassociating floating IPs) runs on `DELETE /ports/{id}`.
+    pub async fn ensure_port_deletable(&self, id: &str, allow_routerport: bool) -> Result<PortRecord, DbError> {
         let cur = self.get_port(id).await?;
         let trunk_cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM trunks WHERE port_id = ?")
             .bind(id)
@@ -574,6 +572,15 @@ impl NeutronStore {
                 )));
             }
         }
+        Ok(cur)
+    }
+
+    pub(crate) async fn delete_port_internal(
+        &self,
+        id: &str,
+        allow_routerport: bool,
+    ) -> Result<PortRecord, DbError> {
+        let cur = self.ensure_port_deletable(id, allow_routerport).await?;
         sqlx::query::<MySql>("DELETE FROM portforwardings WHERE internal_neutron_port_id = ?")
             .bind(id)
             .execute(&self.pool)

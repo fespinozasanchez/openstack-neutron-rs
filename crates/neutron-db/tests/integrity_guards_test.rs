@@ -53,11 +53,17 @@ fn delete_network_cleans_children_and_propagates_errors() {
 #[test]
 fn delete_port_checks_fk_conflicts_and_cleans_children() {
     let src = repo_file("src/repositories/ports.rs");
-    let body = fn_body(&src, "pub(crate) async fn delete_port_internal(");
+    let guard_body = fn_body(&src, "pub async fn ensure_port_deletable(");
     for needle in [
         "FROM trunks WHERE port_id = ?",
         "FROM subports WHERE port_id = ?",
         "FROM routerports WHERE port_id = ?",
+    ] {
+        assert!(guard_body.contains(needle), "ensure_port_deletable missing: {needle}");
+    }
+    let body = fn_body(&src, "pub(crate) async fn delete_port_internal(");
+    assert!(body.contains("self.ensure_port_deletable("), "delete_port_internal must call ensure_port_deletable");
+    for needle in [
         "DELETE FROM extradhcpopts WHERE port_id = ?",
         "DELETE FROM portdnses WHERE port_id = ?",
         "DELETE FROM qos_port_policy_bindings WHERE port_id = ?",

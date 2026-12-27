@@ -861,18 +861,8 @@ impl NeutronStore {
                 "Unable to complete operation on network {id}. There are one or more ports still in use on the network."
             )));
         }
-        // Release allocated segments across all ML2 type drivers (vlan/vxlan/gre/geneve)
-        for seg in &cur.segments {
-            self.release_network_segment(
-                &seg.network_type,
-                seg.physical_network.as_deref(),
-                seg.segmentation_id,
-            )
-            .await?;
-        }
         // Properly cascade-delete remaining DHCP/distributed ports and subnets
-        // using their own repository methods so child FK rows and standard_attrs
-        // are cleaned up 1:1 with Python Neutron.
+        // BEFORE releasing ML2 segments so a failed delete never leaks segments back into the pool.
         let orphan_port_ids: Vec<String> =
             sqlx::query_scalar("SELECT id FROM ports WHERE network_id = ?")
                 .bind(id)
@@ -889,6 +879,15 @@ impl NeutronStore {
                 .await?;
         for sid in subnet_ids {
             self.delete_subnet(&sid).await?;
+        }
+        // Release allocated segments across all ML2 type drivers (vlan/vxlan/gre/geneve)
+        for seg in &cur.segments {
+            self.release_network_segment(
+                &seg.network_type,
+                seg.physical_network.as_deref(),
+                seg.segmentation_id,
+            )
+            .await?;
         }
         sqlx::query::<MySql>("DELETE FROM networkdnsdomains WHERE network_id = ?")
             .bind(id)
