@@ -1199,6 +1199,12 @@ pub async fn create_port_forwarding(
     let req = body
         .get("port_forwarding")
         .ok_or_else(|| ApiError::bad_request("Missing 'port_forwarding' body"))?;
+    if fip.fixed_port_id.is_some() {
+        return Err(ApiError::conflict(format!(
+            "Floating IP {} is already associated with a fixed port",
+            fip.id
+        )));
+    }
     let proto = req["protocol"].as_str().unwrap_or("tcp");
     let _ = neutron_ovn::normalize_pf_protocol(proto)
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
@@ -1214,31 +1220,64 @@ pub async fn create_port_forwarding(
         "external_port",
     )?
     .ok_or_else(|| ApiError::bad_request("Missing external_port or external_port_range"))?;
-    let pf = st
+    let internal_port_id = req["internal_port_id"].as_str().unwrap_or_default();
+    let internal_ip = req["internal_ip_address"].as_str().unwrap_or_default();
+    // 1:1 with upstream `pf_plugin.py:391-407`: resolve and persist `router_id`
+    // from the internal port/subnet when the floating IP is unassociated.
+    let (router_id, assigned_router) = if let Some(ref rid) = fip.router_id {
+        (rid.clone(), false)
+    } else {
+        let internal_port = st.db()?.get_port(internal_port_id).await?;
+        let rid = st
+            .db()?
+            .resolve_router_for_floatingip(
+                &fip.floating_network_id,
+                &internal_port,
+                if internal_ip.is_empty() {
+                    None
+                } else {
+                    Some(internal_ip)
+                },
+            )
+            .await?;
+        st.db()?.set_floatingip_router_id(&fip_id, Some(&rid)).await?;
+        (rid, true)
+    };
+    let pf = match st
         .db()?
         .create_port_forwarding_range(
             &fip_id,
-            req["internal_port_id"].as_str().unwrap_or_default(),
+            internal_port_id,
             proto,
-            req["internal_ip_address"].as_str().unwrap_or_default(),
+            internal_ip,
             i_start,
             i_end,
             e_start,
             e_end,
         )
-        .await?;
-    if st.ml2.is_ovn_enabled() {
-        if let Some(ref router_id) = fip.router_id {
-            let spec = pf_json_to_ovn_spec(&pf, &fip.id, &fip.floating_ip_address, router_id);
-            if let Err(e) = st.ovn.sync_port_forwarding_upsert(&spec).await {
-                error!(fip_id = %fip.id, pf_id = ?pf["id"], error = %e, "OVN sync_port_forwarding_upsert failed; rolling back");
-                if let Some(pf_id) = pf["id"].as_str() {
-                    let _ = st.db()?.delete_port_forwarding(&fip_id, pf_id).await;
-                }
-                return Err(ApiError::from(e));
+        .await
+    {
+        Ok(pf) => pf,
+        Err(e) => {
+            if assigned_router {
+                let _ = st.db()?.set_floatingip_router_id(&fip_id, None).await;
             }
-            st.metrics.inc_ovn();
+            return Err(ApiError::from(e));
         }
+    };
+    if st.ml2.is_ovn_enabled() {
+        let spec = pf_json_to_ovn_spec(&pf, &fip.id, &fip.floating_ip_address, &router_id);
+        if let Err(e) = st.ovn.sync_port_forwarding_upsert(&spec).await {
+            error!(fip_id = %fip.id, pf_id = ?pf["id"], error = %e, "OVN sync_port_forwarding_upsert failed; rolling back");
+            if let Some(pf_id) = pf["id"].as_str() {
+                let _ = st.db()?.delete_port_forwarding(&fip_id, pf_id).await;
+            }
+            if assigned_router {
+                let _ = st.db()?.set_floatingip_router_id(&fip_id, None).await;
+            }
+            return Err(ApiError::from(e));
+        }
+        st.metrics.inc_ovn();
     }
     Ok((
         StatusCode::CREATED,
@@ -1346,6 +1385,18 @@ pub async fn delete_port_forwarding(
         }
     }
     st.db()?.delete_port_forwarding(&fip_id, &pf_id).await?;
+    // 1:1 with upstream `pf_plugin.py`: clear `router_id` when the last port forwarding rule is removed
+    // and the floating IP is not bound to a fixed port.
+    if fip.fixed_port_id.is_none()
+        && st
+            .db()?
+            .list_port_forwardings(&fip_id)
+            .await
+            .map(|v| v.is_empty())
+            .unwrap_or(false)
+    {
+        let _ = st.db()?.set_floatingip_router_id(&fip_id, None).await;
+    }
     Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
 

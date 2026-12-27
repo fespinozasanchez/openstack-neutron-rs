@@ -639,7 +639,7 @@ impl NeutronStore {
     /// Prefers the router whose interface IP equals `internal_subnet.gateway_ip`,
     /// otherwise returns the first matching router. Never falls back to an
     /// unrelated tenant's router.
-    async fn resolve_router_for_floatingip(
+    pub async fn resolve_router_for_floatingip(
         &self,
         floating_network_id: &str,
         port: &crate::models::PortRecord,
@@ -839,6 +839,21 @@ impl NeutronStore {
         .await?;
         self.bump_standard_attr(cur.standard_attr_id, description).await?;
         self.get_floatingip(id).await
+    }
+
+    pub async fn set_floatingip_router_id(
+        &self,
+        id: &str,
+        router_id: Option<&str>,
+    ) -> Result<(), DbError> {
+        sqlx::query::<MySql>(
+            "UPDATE floatingips SET router_id = ?, last_known_router_id = COALESCE(router_id, last_known_router_id) WHERE id = ?",
+        )
+        .bind(router_id)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     pub async fn set_router_gw_qos_policy(

@@ -762,7 +762,7 @@ impl NeutronStore {
         admin_state_up: bool,
         sub_ports: &[SubPortRecord],
     ) -> Result<TrunkRecord, DbError> {
-        let _ = self.get_port(port_id).await?;
+        let parent_port = self.get_port(port_id).await?;
         let id = Uuid::new_v4().to_string();
         let std_id = self.create_standard_attr("trunks", description).await?;
         sqlx::query::<MySql>(
@@ -790,6 +790,15 @@ impl NeutronStore {
             .execute(&self.pool)
             .await
             .map_err(map_conflict)?;
+            // 1:1 with `neutron/services/trunk/drivers/ovn/trunk_driver.py:88-92`:
+            // mark subport `device_owner='trunk:subport'` and mirror parent port status.
+            sqlx::query::<MySql>(
+                "UPDATE ports SET device_owner = 'trunk:subport', status = ? WHERE id = ?",
+            )
+            .bind(&parent_port.status)
+            .bind(&sp.port_id)
+            .execute(&self.pool)
+            .await?;
         }
         self.list_trunks()
             .await?
@@ -810,6 +819,11 @@ impl NeutronStore {
             .into_iter()
             .find(|t| t.id == trunk_id)
             .ok_or_else(|| DbError::NotFound(format!("Trunk {trunk_id}")))?;
+        let parent_status = self
+            .get_port(&cur.port_id)
+            .await
+            .map(|p| p.status)
+            .unwrap_or_else(|_| "DOWN".into());
         for sp in sub_ports {
             if add {
                 sqlx::query::<MySql>(
@@ -822,12 +836,25 @@ impl NeutronStore {
                 .execute(&self.pool)
                 .await
                 .map_err(map_conflict)?;
+                sqlx::query::<MySql>(
+                    "UPDATE ports SET device_owner = 'trunk:subport', status = ? WHERE id = ?",
+                )
+                .bind(&parent_status)
+                .bind(&sp.port_id)
+                .execute(&self.pool)
+                .await?;
             } else {
                 sqlx::query::<MySql>("DELETE FROM subports WHERE trunk_id = ? AND port_id = ?")
                     .bind(trunk_id)
                     .bind(&sp.port_id)
                     .execute(&self.pool)
                     .await?;
+                sqlx::query::<MySql>(
+                    "UPDATE ports SET device_owner = '', status = 'DOWN' WHERE id = ? AND device_owner = 'trunk:subport'",
+                )
+                .bind(&sp.port_id)
+                .execute(&self.pool)
+                .await?;
             }
         }
         self.bump_standard_attr(cur.standard_attr_id, None).await?;
@@ -967,6 +994,14 @@ impl NeutronStore {
             .into_iter()
             .find(|t| t.id == id)
             .ok_or_else(|| DbError::NotFound(format!("Trunk {id}")))?;
+        for sp in &cur.sub_ports {
+            let _ = sqlx::query::<MySql>(
+                "UPDATE ports SET device_owner = '', status = 'DOWN' WHERE id = ? AND device_owner = 'trunk:subport'",
+            )
+            .bind(&sp.port_id)
+            .execute(&self.pool)
+            .await;
+        }
         let _ = sqlx::query::<MySql>("DELETE FROM subports WHERE trunk_id = ?")
             .bind(id)
             .execute(&self.pool)
