@@ -273,6 +273,19 @@ pub async fn create_router(
         .or_else(|| req["tenant_id"].as_str())
         .filter(|s| auth.is_admin && !s.is_empty())
         .unwrap_or(auth.project_id()?);
+    if let Some(gw_net_id) = req
+        .get("external_gateway_info")
+        .and_then(|g| g.get("network_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        let gw_net = st.db()?.get_network(gw_net_id).await?;
+        if !gw_net.external {
+            return Err(ApiError::bad_request(format!(
+                "Bad router request: Network {gw_net_id} is not an external network."
+            )));
+        }
+    }
     let r = st
         .db()?
         .create_router(
@@ -342,6 +355,16 @@ pub async fn update_router(
     let ext_gw = req
         .get("external_gateway_info")
         .map(|v| if v.is_null() { None } else { Some(v) });
+    if let Some(Some(gw_obj)) = ext_gw
+        && let Some(gw_net_id) = gw_obj.get("network_id").and_then(Value::as_str).filter(|s| !s.is_empty())
+    {
+        let gw_net = st.db()?.get_network(gw_net_id).await?;
+        if !gw_net.external {
+            return Err(ApiError::bad_request(format!(
+                "Bad router request: Network {gw_net_id} is not an external network."
+            )));
+        }
+    }
     let r = st
         .db()?
         .update_router(
@@ -411,9 +434,17 @@ pub async fn add_router_interface(
     if !auth.is_owner(&existing.project_id) {
         return Err(ApiError::forbidden("Not allowed to modify router"));
     }
+    let sub_req = body["subnet_id"].as_str().filter(|s| !s.is_empty());
+    let port_req = body["port_id"].as_str().filter(|s| !s.is_empty());
+    // 1:1 with `neutron/db/l3_db.py`: exactly one of subnet_id or port_id must be specified.
+    if sub_req.is_some() == port_req.is_some() {
+        return Err(ApiError::bad_request(
+            "Bad router request: Exactly one of 'subnet_id' or 'port_id' must be specified.",
+        ));
+    }
     let res = st
         .db()?
-        .add_router_interface(&id, body["subnet_id"].as_str(), body["port_id"].as_str())
+        .add_router_interface(&id, sub_req, port_req)
         .await?;
     if st.ml2.is_ovn_enabled() {
         if let Some(pid) = res["port_id"].as_str() {
@@ -759,10 +790,11 @@ fn validate_fip_assoc_data(
     fip_project_id: &str,
     internal_port: &neutron_db::PortRecord,
     fixed_ip_address: Option<&str>,
+    is_admin: bool,
 ) -> Result<String, ApiError> {
-    if internal_port.project_id != fip_project_id {
+    if internal_port.project_id != fip_project_id && !is_admin {
         return Err(ApiError::bad_request(format!(
-            "Cannot associate floating IP with port {} of a different project",
+            "Cannot process floating IP association with Port {}, since that port is owned by a different project",
             internal_port.id
         )));
     }
@@ -819,6 +851,12 @@ pub async fn create_floatingip(
     let net_id = req["floating_network_id"]
         .as_str()
         .ok_or_else(|| ApiError::bad_request("Missing floating_network_id"))?;
+    let ext_net = st.db()?.get_network(net_id).await?;
+    if !ext_net.external {
+        return Err(ApiError::bad_request(format!(
+            "Network {net_id} is not a valid external network."
+        )));
+    }
     let pid = req["project_id"]
         .as_str()
         .or_else(|| req["tenant_id"].as_str())
@@ -833,7 +871,7 @@ pub async fn create_floatingip(
     }
     let validated_fixed_ip = if let Some(port_id) = port_id_req {
         let port = st.db()?.get_port(port_id).await?;
-        Some(validate_fip_assoc_data(pid, &port, fixed_ip_req)?)
+        Some(validate_fip_assoc_data(pid, &port, fixed_ip_req, auth.is_admin)?)
     } else {
         None
     };
@@ -916,7 +954,7 @@ pub async fn update_floatingip(
     let validated_fixed_ip = match port_opt {
         Some(Some(port_id)) => {
             let port = st.db()?.get_port(port_id).await?;
-            Some(validate_fip_assoc_data(&prev.project_id, &port, fixed_ip_req)?)
+            Some(validate_fip_assoc_data(&prev.project_id, &port, fixed_ip_req, auth.is_admin)?)
         }
         Some(None) | None => {
             if fixed_ip_req.is_some() {

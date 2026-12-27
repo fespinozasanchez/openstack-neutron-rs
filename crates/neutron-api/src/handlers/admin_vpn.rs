@@ -1140,6 +1140,10 @@ pub async fn create_vpnservice(
     let router_id = req["router_id"]
         .as_str()
         .ok_or_else(|| ApiError::bad_request("Missing router_id"))?;
+    let router = st.db()?.get_router(router_id).await?;
+    if !auth.is_owner(&router.project_id) {
+        return Err(ApiError::forbidden("Not allowed to create VPN service on router owned by another project"));
+    }
     let pid = req["project_id"]
         .as_str()
         .or_else(|| req["tenant_id"].as_str())
@@ -1295,6 +1299,9 @@ pub async fn update_ikepolicy(
     if !json_owner_matches(&auth, &existing) {
         return Err(ApiError::forbidden("Not allowed to update IKE policy"));
     }
+    if st.db()?.list_ipsec_site_connections().await?.iter().any(|c| c["ikepolicy_id"].as_str() == Some(id.as_str())) {
+        return Err(ApiError::conflict(format!("IKEPolicy {id} is in use by one or more IPSec site connections.")));
+    }
     let req = body
         .get("ikepolicy")
         .ok_or_else(|| ApiError::bad_request("Missing 'ikepolicy' body"))?;
@@ -1409,6 +1416,9 @@ pub async fn update_ipsecpolicy(
     if !json_owner_matches(&auth, &existing) {
         return Err(ApiError::forbidden("Not allowed to update IPSec policy"));
     }
+    if st.db()?.list_ipsec_site_connections().await?.iter().any(|c| c["ipsecpolicy_id"].as_str() == Some(id.as_str())) {
+        return Err(ApiError::conflict(format!("IPSecPolicy {id} is in use by one or more IPSec site connections.")));
+    }
     let req = body
         .get("ipsecpolicy")
         .ok_or_else(|| ApiError::bad_request("Missing 'ipsecpolicy' body"))?;
@@ -1512,6 +1522,39 @@ pub async fn create_ipsec_site_connection(
             )));
         }
     }
+    let vpnservice_id = req["vpnservice_id"]
+        .as_str()
+        .ok_or_else(|| ApiError::bad_request("Missing vpnservice_id"))?;
+    let ipsecpolicy_id = req["ipsecpolicy_id"]
+        .as_str()
+        .ok_or_else(|| ApiError::bad_request("Missing ipsecpolicy_id"))?;
+    let ikepolicy_id = req["ikepolicy_id"]
+        .as_str()
+        .ok_or_else(|| ApiError::bad_request("Missing ikepolicy_id"))?;
+    let svc = st.db()?.get_vpnservice(vpnservice_id).await?;
+    if !json_owner_matches(&auth, &svc) {
+        return Err(ApiError::forbidden("Not allowed to reference VPN service owned by another project"));
+    }
+    let ipsec_pol = st.db()?.get_ipsecpolicy(ipsecpolicy_id).await?;
+    if !json_owner_matches(&auth, &ipsec_pol) {
+        return Err(ApiError::forbidden("Not allowed to reference IPSec policy owned by another project"));
+    }
+    let ike_pol = st.db()?.get_ikepolicy(ikepolicy_id).await?;
+    if !json_owner_matches(&auth, &ike_pol) {
+        return Err(ApiError::forbidden("Not allowed to reference IKE policy owned by another project"));
+    }
+    if let Some(ep_id) = req["local_ep_group_id"].as_str().filter(|s| !s.is_empty()) {
+        let ep = st.db()?.get_vpn_endpoint_group(ep_id).await?;
+        if !json_owner_matches(&auth, &ep) {
+            return Err(ApiError::forbidden("Not allowed to reference local endpoint group owned by another project"));
+        }
+    }
+    if let Some(ep_id) = req["peer_ep_group_id"].as_str().filter(|s| !s.is_empty()) {
+        let ep = st.db()?.get_vpn_endpoint_group(ep_id).await?;
+        if !json_owner_matches(&auth, &ep) {
+            return Err(ApiError::forbidden("Not allowed to reference peer endpoint group owned by another project"));
+        }
+    }
     let v = st
         .db()?
         .create_ipsec_site_connection(
@@ -1523,15 +1566,9 @@ pub async fn create_ipsec_site_connection(
                 .as_str()
                 .ok_or_else(|| ApiError::bad_request("Missing peer_id"))?,
             req["psk"].as_str().unwrap_or(""),
-            req["vpnservice_id"]
-                .as_str()
-                .ok_or_else(|| ApiError::bad_request("Missing vpnservice_id"))?,
-            req["ipsecpolicy_id"]
-                .as_str()
-                .ok_or_else(|| ApiError::bad_request("Missing ipsecpolicy_id"))?,
-            req["ikepolicy_id"]
-                .as_str()
-                .ok_or_else(|| ApiError::bad_request("Missing ikepolicy_id"))?,
+            vpnservice_id,
+            ipsecpolicy_id,
+            ikepolicy_id,
             req["local_ep_group_id"].as_str(),
             req["peer_ep_group_id"].as_str(),
             mtu_val,

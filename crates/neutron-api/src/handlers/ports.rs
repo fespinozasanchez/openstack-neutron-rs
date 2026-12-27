@@ -285,12 +285,39 @@ pub async fn create_port(
     let network_id = req["network_id"]
         .as_str()
         .ok_or_else(|| ApiError::bad_request("Missing port.network_id"))?;
+    let net = st.db()?.get_network(network_id).await?;
+    if !auth.is_owner(&net.project_id) && !net.shared {
+        let rbac_ok = if let Some(p) = auth.identity.project_id.as_deref() {
+            st.db()?
+                .list_rbac_shared_network_ids_for_project(p)
+                .await
+                .map(|ids| ids.contains(&net.id))
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        if !rbac_ok {
+            return Err(ApiError::forbidden(format!(
+                "Not allowed to create port on network {network_id}"
+            )));
+        }
+    }
     let fixed_ips = req.get("fixed_ips").and_then(|v| v.as_array()).map(|a| a.as_slice());
     let psec_opt = req["port_security_enabled"].as_bool();
     let device_owner = req["device_owner"].as_str().unwrap_or("");
     let sgs: Option<Vec<String>> = req.get("security_groups").and_then(|v| v.as_array()).map(|a| {
         a.iter().filter_map(|x| x.as_str().map(String::from)).collect()
     });
+    if let Some(ref sg_ids) = sgs {
+        for sg_id in sg_ids {
+            let sg = st.db()?.get_security_group(sg_id).await?;
+            if !auth.is_owner(&sg.project_id) && !sg.shared {
+                return Err(ApiError::forbidden(format!(
+                    "Not allowed to assign security group {sg_id} owned by another project"
+                )));
+            }
+        }
+    }
     // Ensure project's default SG is synced to OVN NB (including default egress rules)
     // whenever creating a port without explicit security_groups would auto-create it.
     let mut effective_sgs = sgs;
@@ -541,6 +568,8 @@ pub async fn delete_port(
     if !auth.is_admin && Some(existing.project_id.as_str()) != auth.identity.project_id.as_deref() {
         return Err(ApiError::forbidden("Not allowed to delete port"));
     }
+    // Verify trunk/subport/routerport 409 guards BEFORE disassociating floating IPs.
+    st.db()?.ensure_port_deletable(&id, false).await?;
     // Match Python Neutron L3 plugin: disassociate any floating IPs referencing this port
     // (DB + OVN NAT rule) before deleting the port row.
     let disassociated_fips = st.db()?.disassociate_floatingips_by_port(&id).await?;

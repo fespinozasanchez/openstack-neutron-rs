@@ -333,9 +333,31 @@ pub async fn create_security_group_rule(
             }
         }
     }
-    let remote_ip = req["remote_ip_prefix"].as_str();
-    let remote_sg = req["remote_group_id"].as_str();
-    let remote_ag = req["remote_address_group_id"].as_str();
+    let remote_ip = req["remote_ip_prefix"].as_str().filter(|s| !s.is_empty());
+    let remote_sg = req["remote_group_id"].as_str().filter(|s| !s.is_empty());
+    let remote_ag = req["remote_address_group_id"].as_str().filter(|s| !s.is_empty());
+    // 1:1 with `securitygroups_db.py:_validate_security_group_rule`: mutual exclusion + CIDR/ethertype match.
+    let remote_count = usize::from(remote_ip.is_some())
+        + usize::from(remote_sg.is_some())
+        + usize::from(remote_ag.is_some());
+    if remote_count > 1 {
+        return Err(ApiError::bad_request(
+            "Only one of remote_ip_prefix, remote_group_id, or remote_address_group_id may be specified.",
+        ));
+    }
+    if let Some(prefix) = remote_ip {
+        let net: ipnet::IpNet = prefix.parse().map_err(|_| {
+            ApiError::bad_request(format!("Invalid remote_ip_prefix CIDR '{prefix}'."))
+        })?;
+        let is_v4 = matches!(net, ipnet::IpNet::V4(_));
+        if (ethertype.eq_ignore_ascii_case("IPv4") && !is_v4)
+            || (ethertype.eq_ignore_ascii_case("IPv6") && is_v4)
+        {
+            return Err(ApiError::bad_request(format!(
+                "Invalid input for operation: IP version of remote_ip_prefix '{prefix}' does not match ethertype '{ethertype}'."
+            )));
+        }
+    }
     // 1:1 with `securitygroups_db.py:_check_for_duplicate_rules`: reject exact duplicate (including NULLs).
     let existing_rules = st.db()?.list_security_group_rules().await?;
     let dup = existing_rules.iter().any(|x| {

@@ -264,12 +264,27 @@ pub async fn create_subnet(
     let network_id = req["network_id"]
         .as_str()
         .ok_or_else(|| ApiError::bad_request("Missing subnet.network_id"))?;
+    let net = st.db()?.get_network(network_id).await?;
+    if !auth.is_owner(&net.project_id) {
+        return Err(ApiError::forbidden(format!(
+            "Not allowed to create subnet on network {network_id}"
+        )));
+    }
     let cidr = req["cidr"]
         .as_str()
         .ok_or_else(|| ApiError::bad_request("Missing subnet.cidr"))?;
+    let parsed_cidr: ipnet::IpNet = cidr.parse().map_err(|_| {
+        ApiError::bad_request(format!("Invalid subnet CIDR '{cidr}'."))
+    })?;
     let name = req["name"].as_str().unwrap_or("");
     let desc = req["description"].as_str().unwrap_or("");
     let ip_version = req["ip_version"].as_i64().unwrap_or(4) as i32;
+    let cidr_ver = if matches!(parsed_cidr, ipnet::IpNet::V4(_)) { 4 } else { 6 };
+    if ip_version != cidr_ver {
+        return Err(ApiError::bad_request(format!(
+            "Subnet CIDR '{cidr}' IP version ({cidr_ver}) does not match ip_version ({ip_version})."
+        )));
+    }
     let gw = if req.get("gateway_ip").map(|v| v.is_null()).unwrap_or(false) {
         Some("")
     } else {

@@ -1350,7 +1350,20 @@ pub async fn create_trunk(
     let port_id = req["port_id"]
         .as_str()
         .ok_or_else(|| ApiError::bad_request("Missing trunk.port_id"))?;
+    let parent_port = st.db()?.get_port(port_id).await?;
+    if !auth.is_owner(&parent_port.project_id) {
+        return Err(ApiError::forbidden("Not allowed to use parent port owned by another project"));
+    }
     let sub_ports = parse_subports(req.get("sub_ports"));
+    for sp in &sub_ports {
+        if sp.port_id == port_id {
+            return Err(ApiError::bad_request("Subport cannot be the same as the trunk parent port."));
+        }
+        let p = st.db()?.get_port(&sp.port_id).await?;
+        if !auth.is_owner(&p.project_id) {
+            return Err(ApiError::forbidden("Not allowed to attach subport owned by another project"));
+        }
+    }
     if st.ml2.is_ovn_enabled() {
         validate_trunk_subports_for_ovn(&sub_ports)?;
     }
@@ -1428,6 +1441,15 @@ pub async fn add_subports(
         return Err(ApiError::forbidden("Not allowed to update trunk"));
     }
     let sps = parse_subports(body.get("sub_ports"));
+    for sp in &sps {
+        if sp.port_id == existing.port_id {
+            return Err(ApiError::bad_request("Subport cannot be the same as the trunk parent port."));
+        }
+        let p = st.db()?.get_port(&sp.port_id).await?;
+        if !auth.is_owner(&p.project_id) {
+            return Err(ApiError::forbidden("Not allowed to attach subport owned by another project"));
+        }
+    }
     if st.ml2.is_ovn_enabled() {
         validate_trunk_subports_for_ovn(&sps)?;
     }
@@ -1460,6 +1482,15 @@ pub async fn remove_subports(
         return Err(ApiError::forbidden("Not allowed to update trunk"));
     }
     let sps = parse_subports(body.get("sub_ports"));
+    // 1:1 with `neutron/services/trunk/plugin.py`: removing a nonexistent subport returns 404.
+    for sp in &sps {
+        if !existing.sub_ports.iter().any(|cur| cur.port_id == sp.port_id) {
+            return Err(ApiError::not_found(format!(
+                "SubPort {} could not be found on trunk {id}.",
+                sp.port_id
+            )));
+        }
+    }
     let t = st.db()?.mutate_trunk_subports(&id, &sps, false).await?;
     if st.ml2.is_ovn_enabled() && !sps.is_empty() {
         let specs = to_ovn_subport_specs(&sps);
