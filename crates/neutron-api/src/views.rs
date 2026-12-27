@@ -85,11 +85,19 @@ pub fn subnet_json(s: &SubnetRecord) -> Value {
 }
 
 pub fn port_json(p: &PortRecord, live_up: Option<bool>) -> Value {
+    port_json_with_trunk_details(p, live_up, None)
+}
+
+pub fn port_json_with_trunk_details(
+    p: &PortRecord,
+    live_up: Option<bool>,
+    trunk_details: Option<Value>,
+) -> Value {
     let status = match live_up {
         Some(true) => "ACTIVE",
         _ => p.status.as_str(),
     };
-    json!({
+    let mut obj = json!({
         "id": p.id,
         "name": p.name,
         "network_id": p.network_id,
@@ -121,7 +129,13 @@ pub fn port_json(p: &PortRecord, live_up: Option<bool>) -> Value {
         "revision_number": p.revision_number,
         "created_at": fmt_ts(p.created_at),
         "updated_at": fmt_ts(p.updated_at)
-    })
+    });
+    if let Some(td) = trunk_details
+        && let Some(map) = obj.as_object_mut()
+    {
+        map.insert("trunk_details".to_owned(), td);
+    }
+    obj
 }
 
 pub fn sg_rule_json(r: &SecurityGroupRuleRecord) -> Value {

@@ -2,7 +2,7 @@ use crate::{
     authz::{authenticate_and_enforce, standard_headers},
     error::ApiError,
     state::SharedState,
-    views::{filter_json_list, port_json},
+    views::{filter_json_list, port_json, port_json_with_trunk_details},
 };
 use axum::{
     Json,
@@ -106,15 +106,49 @@ pub async fn list_ports(
     let auth = authenticate_and_enforce(&st, &headers, "get_port", &PolicyTarget::default()).await?;
     let pid = auth.identity.project_id.as_deref();
     let up_map = st.ovn.list_sb_port_up_map().await.unwrap_or_default();
-    let ports: Vec<Value> = st
-        .db()?
-        .list_ports()
-        .await?
+    let db = st.db()?;
+    let raw_ports = db.list_ports().await?;
+    let mac_by_port: HashMap<&str, &str> = raw_ports
+        .iter()
+        .map(|p| (p.id.as_str(), p.mac_address.as_str()))
+        .collect();
+    // 1:1 with `neutron/services/trunk/plugin.py:_extend_port_trunk_details` / `_bulk`.
+    let mut trunk_details_by_port: HashMap<String, Value> = HashMap::new();
+    if let Ok(trunks) = db.list_trunks().await {
+        for t in trunks {
+            let sub_ports: Vec<Value> = t
+                .sub_ports
+                .iter()
+                .map(|sp| {
+                    let mut entry = json!({
+                        "port_id": sp.port_id,
+                        "segmentation_type": sp.segmentation_type,
+                        "segmentation_id": sp.segmentation_id,
+                    });
+                    if let Some(mac) = mac_by_port.get(sp.port_id.as_str())
+                        && let Some(m) = entry.as_object_mut()
+                    {
+                        m.insert("mac_address".to_owned(), Value::String((*mac).to_owned()));
+                    }
+                    entry
+                })
+                .collect();
+            trunk_details_by_port.insert(
+                t.port_id,
+                json!({
+                    "trunk_id": t.id,
+                    "sub_ports": sub_ports,
+                }),
+            );
+        }
+    }
+    let ports: Vec<Value> = raw_ports
         .into_iter()
         .filter(|p| auth.is_admin || Some(p.project_id.as_str()) == pid)
         .map(|p| {
             let live = up_map.get(&p.id).copied();
-            port_json(&p, live)
+            let td = trunk_details_by_port.remove(&p.id);
+            port_json_with_trunk_details(&p, live, td)
         })
         .collect();
     let filtered = filter_json_list(ports, &params);
@@ -131,16 +165,40 @@ pub async fn get_port(
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let auth = authenticate_and_enforce(&st, &headers, "get_port", &PolicyTarget::default()).await?;
-    let p = st.db()?.get_port(&id).await?;
+    let db = st.db()?;
+    let p = db.get_port(&id).await?;
     if !auth.is_admin && Some(p.project_id.as_str()) != auth.identity.project_id.as_deref() {
         return Err(ApiError::not_found(format!("Port {id}")));
+    }
+    let mut trunk_details = None;
+    if let Ok(trunks) = db.list_trunks().await
+        && let Some(t) = trunks.into_iter().find(|t| t.port_id == p.id)
+    {
+        let mut sub_ports = Vec::with_capacity(t.sub_ports.len());
+        for sp in t.sub_ports {
+            let mut entry = json!({
+                "port_id": sp.port_id,
+                "segmentation_type": sp.segmentation_type,
+                "segmentation_id": sp.segmentation_id,
+            });
+            if let Ok(child) = db.get_port(&sp.port_id).await
+                && let Some(m) = entry.as_object_mut()
+            {
+                m.insert("mac_address".to_owned(), Value::String(child.mac_address));
+            }
+            sub_ports.push(entry);
+        }
+        trunk_details = Some(json!({
+            "trunk_id": t.id,
+            "sub_ports": sub_ports,
+        }));
     }
     let up_map = st.ovn.list_sb_port_up_map().await.unwrap_or_default();
     let live = up_map.get(&p.id).copied();
     Ok((
         StatusCode::OK,
         standard_headers(),
-        Json(json!({ "port": port_json(&p, live) })),
+        Json(json!({ "port": port_json_with_trunk_details(&p, live, trunk_details) })),
     ))
 }
 

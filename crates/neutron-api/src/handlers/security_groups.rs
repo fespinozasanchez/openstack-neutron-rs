@@ -242,6 +242,48 @@ pub async fn get_security_group_rule(
     ))
 }
 
+fn parse_protocol_field(v: &Value) -> Result<Option<String>, ApiError> {
+    // 1:1 with `neutron/db/securitygroups_db.py:460-463` + `validate_protocol`:
+    // accept string names/numbers OR JSON integer protocol numbers (0..=255).
+    match v {
+        Value::Null => Ok(None),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else if let Ok(num) = trimmed.parse::<i64>() {
+                if (0..=255).contains(&num) {
+                    Ok(Some(num.to_string()))
+                } else {
+                    Err(ApiError::bad_request(format!(
+                        "Security group rule protocol '{trimmed}' must be between 0 and 255."
+                    )))
+                }
+            } else {
+                Ok(Some(trimmed.to_owned()))
+            }
+        }
+        Value::Number(n) => {
+            if let Some(num) = n.as_i64() {
+                if (0..=255).contains(&num) {
+                    Ok(Some(num.to_string()))
+                } else {
+                    Err(ApiError::bad_request(format!(
+                        "Security group rule protocol {num} must be between 0 and 255."
+                    )))
+                }
+            } else {
+                Err(ApiError::bad_request(format!(
+                    "Invalid security group rule protocol: {n}."
+                )))
+            }
+        }
+        other => Err(ApiError::bad_request(format!(
+            "Invalid security group rule protocol type: {other}."
+        ))),
+    }
+}
+
 pub async fn create_security_group_rule(
     State(st): State<SharedState>,
     headers: HeaderMap,
@@ -268,7 +310,8 @@ pub async fn create_security_group_rule(
     if !auth.is_owner(&sg.project_id) {
         return Err(ApiError::forbidden("Not allowed to add rule to security group"));
     }
-    let protocol = req["protocol"].as_str();
+    let protocol_owned = parse_protocol_field(&req["protocol"])?;
+    let protocol = protocol_owned.as_deref();
     let port_min = req["port_range_min"].as_i64().map(|v| v as i32);
     let port_max = req["port_range_max"].as_i64().map(|v| v as i32);
     // 1:1 with `securitygroups_db.py:_validate_port_range`.
@@ -615,12 +658,13 @@ pub async fn create_default_security_group_rule(
         .as_str()
         .ok_or_else(|| ApiError::bad_request("Missing direction"))?;
     let ethertype = req["ethertype"].as_str().unwrap_or("IPv4");
+    let protocol_owned = parse_protocol_field(&req["protocol"])?;
     let item = st
         .db()?
         .create_default_security_group_rule(
             direction,
             ethertype,
-            req["protocol"].as_str(),
+            protocol_owned.as_deref(),
             req["port_range_min"].as_i64().map(|v| v as i32),
             req["port_range_max"].as_i64().map(|v| v as i32),
             req["remote_ip_prefix"].as_str(),
