@@ -2881,11 +2881,50 @@ impl OvnBackend for LiveOvnClient {
                         agent_type: "OVN Metadata agent".to_string(),
                         binary: "neutron-ovn-metadata-agent".to_string(),
                         topic: "n/a".to_string(),
-                        host,
+                        host: host.clone(),
                         admin_state_up: true,
                         alive: meta_alive,
                         availability_zone: "nova".to_string(),
                         description: String::new(),
+                        created_at: hb,
+                        heartbeat_timestamp: hb,
+                        configurations: json!({ "chassis_name": cname }),
+                    });
+                }
+                // Exact 1:1 with neutron_vpnaas/services/vpn/ovn/agent_monitor.py (OVNVPNAgent).
+                if let Some(vpn_id) = priv_row
+                    .get("external_ids")
+                    .and_then(|m| ovsdb_map_get(m, "neutron:ovn-vpnagent-id"))
+                    .filter(|s| !s.is_empty())
+                {
+                    let vpn_nb_cfg = priv_row
+                        .get("external_ids")
+                        .and_then(|m| ovsdb_map_get(m, "neutron:ovn-vpnagent-sb-cfg"))
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .or(chassis_nb_cfg);
+                    let vpn_desc = priv_row
+                        .get("external_ids")
+                        .and_then(|m| ovsdb_map_get(m, "neutron:description-vpnagent"))
+                        .unwrap_or_default()
+                        .to_string();
+                    let vpn_alive = chassis_alive
+                        && Self::is_chassis_alive(
+                            nb_global_cfg,
+                            vpn_nb_cfg,
+                            nb_cfg_ts_ms,
+                            now_ms,
+                            self.agent_down_time_secs,
+                        );
+                    agents.push(OvnAgentInfo {
+                        id: vpn_id.to_string(),
+                        agent_type: "VPN Agent".to_string(),
+                        binary: "neutron-ovn-vpn-agent".to_string(),
+                        topic: "n/a".to_string(),
+                        host,
+                        admin_state_up: true,
+                        alive: vpn_alive,
+                        availability_zone: "nova".to_string(),
+                        description: vpn_desc,
                         created_at: hb,
                         heartbeat_timestamp: hb,
                         configurations: json!({ "chassis_name": cname }),
