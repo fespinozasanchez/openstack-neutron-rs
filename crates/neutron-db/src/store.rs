@@ -24,6 +24,9 @@ impl NeutronStore {
             .max_connections(32)
             .min_connections(2)
             .acquire_timeout(Duration::from_secs(10))
+            .idle_timeout(Duration::from_secs(120))
+            .max_lifetime(Duration::from_secs(1800))
+            .test_before_acquire(true)
             .connect_with(opts)
             .await?;
         Ok(Self { pool })
