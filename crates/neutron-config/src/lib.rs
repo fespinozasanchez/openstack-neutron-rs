@@ -365,25 +365,75 @@ impl NeutronConfig {
         neutron_conf: P,
         ml2_conf: Option<P>,
     ) -> Result<Self, ConfigError> {
-        let p1 = neutron_conf.as_ref();
+        let mut paths: Vec<&Path> = vec![neutron_conf.as_ref()];
+        if let Some(ref m) = ml2_conf {
+            paths.push(m.as_ref());
+        }
+        Self::load_many(&paths)
+    }
+
+    pub fn load_many<P: AsRef<Path>>(paths: &[P]) -> Result<Self, ConfigError> {
+        if paths.is_empty() {
+            let mut cfg = Self::default();
+            cfg.apply_env_overrides();
+            return Ok(cfg);
+        }
+        let p1 = paths[0].as_ref();
         let raw1 = std::fs::read_to_string(p1).map_err(|e| ConfigError::Io {
             path: p1.display().to_string(),
             source: e,
         })?;
         let mut doc = IniDocument::parse(&raw1);
 
-        if let Some(ml2_path) = ml2_conf {
-            let p2 = ml2_path.as_ref();
-            if p2.exists() {
-                let raw2 = std::fs::read_to_string(p2).map_err(|e| ConfigError::Io {
-                    path: p2.display().to_string(),
+        for extra in &paths[1..] {
+            let p = extra.as_ref();
+            if p.exists() {
+                let raw = std::fs::read_to_string(p).map_err(|e| ConfigError::Io {
+                    path: p.display().to_string(),
                     source: e,
                 })?;
-                doc.merge(IniDocument::parse(&raw2));
+                doc.merge(IniDocument::parse(&raw));
             }
         }
 
         let mut cfg = Self::from_ini(&doc);
+        let explicit_listen = doc.get("DEFAULT", "bind_host").is_some()
+            || doc.get("DEFAULT", "bind_port").is_some();
+        let mut uwsgi_candidates = vec![p1.to_path_buf()];
+        if let Some(parent) = p1.parent() {
+            uwsgi_candidates.push(parent.join("neutron-server-uwsgi.ini"));
+        }
+        for cand in uwsgi_candidates {
+            if cand.exists()
+                && let Ok(raw) = std::fs::read_to_string(&cand)
+            {
+                let udoc = IniDocument::parse(&raw);
+                if let Some(https) = udoc.get("uwsgi", "https").filter(|s| !s.is_empty()) {
+                    let parts: Vec<&str> = https.split(',').map(str::trim).collect();
+                    if !explicit_listen
+                        && let Some(addr) = parts.first().copied().filter(|s| !s.is_empty())
+                    {
+                        cfg.bind_addr = addr.to_string();
+                    }
+                    if parts.len() >= 3 && !parts[1].is_empty() && !parts[2].is_empty() {
+                        if cfg.tls_cert_file.is_none() {
+                            cfg.tls_cert_file = Some(parts[1].to_string());
+                        }
+                        if cfg.tls_key_file.is_none() {
+                            cfg.tls_key_file = Some(parts[2].to_string());
+                        }
+                    }
+                } else if !explicit_listen
+                    && let Some(http) = udoc
+                        .get("uwsgi", "http")
+                        .or_else(|| udoc.get("uwsgi", "http-socket"))
+                        .or_else(|| udoc.get("uwsgi", "socket"))
+                        .filter(|s| !s.is_empty())
+                {
+                    cfg.bind_addr = http.to_string();
+                }
+            }
+        }
         cfg.apply_env_overrides();
         Ok(cfg)
     }

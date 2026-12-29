@@ -203,4 +203,188 @@ impl NeutronStore {
             .ok_or_else(|| DbError::NotFound(format!("{resource_table}/{resource_id}")))?;
         Ok(row.try_get("standard_attr_id")?)
     }
+
+    /// Synchronize Neutron MariaDB schema 1:1 with `stable/2026.2` (`5c85685d616d` + `c7f8d9e0f1a2`)
+    /// plus FWaaS v2 and BGP Dynamic Routing extension tables.
+    pub async fn db_sync(&self) -> Result<(), DbError> {
+        let raw_sql = include_str!("schema_2026_2.sql");
+        let mut conn = self.pool.acquire().await?;
+        sqlx::query("SET FOREIGN_KEY_CHECKS = 0")
+            .execute(&mut *conn)
+            .await?;
+        for stmt in raw_sql.split(';') {
+            let trimmed = stmt.trim();
+            if trimmed.is_empty() || trimmed.starts_with("--") {
+                continue;
+            }
+            sqlx::query(trimmed).execute(&mut *conn).await?;
+        }
+        let extra_ddls = [
+            "CREATE TABLE IF NOT EXISTS firewall_policies_v2 (
+                id VARCHAR(36) NOT NULL,
+                project_id VARCHAR(255) DEFAULT NULL,
+                name VARCHAR(255) DEFAULT NULL,
+                description VARCHAR(255) DEFAULT NULL,
+                shared TINYINT(1) DEFAULT 0,
+                audited TINYINT(1) DEFAULT 0,
+                PRIMARY KEY (id),
+                KEY ix_firewall_policies_v2_project_id (project_id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3",
+            "CREATE TABLE IF NOT EXISTS firewall_rules_v2 (
+                id VARCHAR(36) NOT NULL,
+                project_id VARCHAR(255) DEFAULT NULL,
+                name VARCHAR(255) DEFAULT NULL,
+                description VARCHAR(255) DEFAULT NULL,
+                protocol VARCHAR(40) DEFAULT NULL,
+                ip_version INT(11) NOT NULL DEFAULT 4,
+                source_ip_address VARCHAR(46) DEFAULT NULL,
+                destination_ip_address VARCHAR(46) DEFAULT NULL,
+                source_port_range_min INT(11) DEFAULT NULL,
+                source_port_range_max INT(11) DEFAULT NULL,
+                destination_port_range_min INT(11) DEFAULT NULL,
+                destination_port_range_max INT(11) DEFAULT NULL,
+                action VARCHAR(32) DEFAULT 'deny',
+                enabled TINYINT(1) DEFAULT 1,
+                shared TINYINT(1) DEFAULT 0,
+                PRIMARY KEY (id),
+                KEY ix_firewall_rules_v2_project_id (project_id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3",
+            "CREATE TABLE IF NOT EXISTS firewall_policy_rule_associations_v2 (
+                firewall_policy_id VARCHAR(36) NOT NULL,
+                firewall_rule_id VARCHAR(36) NOT NULL,
+                position INT(11) DEFAULT NULL,
+                PRIMARY KEY (firewall_policy_id, firewall_rule_id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3",
+            "CREATE TABLE IF NOT EXISTS firewall_groups_v2 (
+                id VARCHAR(36) NOT NULL,
+                project_id VARCHAR(255) DEFAULT NULL,
+                name VARCHAR(255) DEFAULT NULL,
+                description VARCHAR(255) DEFAULT NULL,
+                ingress_firewall_policy_id VARCHAR(36) DEFAULT NULL,
+                egress_firewall_policy_id VARCHAR(36) DEFAULT NULL,
+                admin_state_up TINYINT(1) DEFAULT 1,
+                status VARCHAR(16) DEFAULT 'ACTIVE',
+                shared TINYINT(1) DEFAULT 0,
+                PRIMARY KEY (id),
+                KEY ix_firewall_groups_v2_project_id (project_id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3",
+            "CREATE TABLE IF NOT EXISTS bgp_speakers (
+                id VARCHAR(36) NOT NULL,
+                project_id VARCHAR(255) DEFAULT NULL,
+                name VARCHAR(255) NOT NULL,
+                local_as INT(11) NOT NULL,
+                ip_version INT(11) NOT NULL,
+                advertise_floating_ip_host_routes TINYINT(1) NOT NULL DEFAULT 1,
+                advertise_tenant_networks TINYINT(1) NOT NULL DEFAULT 1,
+                PRIMARY KEY (id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3",
+            "CREATE TABLE IF NOT EXISTS bgp_peers (
+                id VARCHAR(36) NOT NULL,
+                project_id VARCHAR(255) DEFAULT NULL,
+                name VARCHAR(255) NOT NULL,
+                peer_ip VARCHAR(64) NOT NULL,
+                remote_as INT(11) NOT NULL,
+                auth_type VARCHAR(16) NOT NULL DEFAULT 'none',
+                password VARCHAR(255) DEFAULT NULL,
+                PRIMARY KEY (id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3",
+            "CREATE TABLE IF NOT EXISTS bgp_speaker_peer_bindings (
+                bgp_speaker_id VARCHAR(36) NOT NULL,
+                bgp_peer_id VARCHAR(36) NOT NULL,
+                PRIMARY KEY (bgp_speaker_id, bgp_peer_id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3",
+            "CREATE TABLE IF NOT EXISTS bgp_speaker_network_bindings (
+                bgp_speaker_id VARCHAR(36) NOT NULL,
+                network_id VARCHAR(36) NOT NULL,
+                ip_version INT(11) NOT NULL DEFAULT 4,
+                PRIMARY KEY (bgp_speaker_id, network_id, ip_version)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3",
+            "CREATE TABLE IF NOT EXISTS ml2_tunnel_endpoints (
+                ip_address VARCHAR(64) NOT NULL,
+                id INT(11) NOT NULL AUTO_INCREMENT,
+                host VARCHAR(255) DEFAULT NULL,
+                tunnel_type VARCHAR(32) NOT NULL DEFAULT 'geneve',
+                PRIMARY KEY (id),
+                UNIQUE KEY uniq_ml2_tunnel_endpoints0ip_ts (ip_address, tunnel_type)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3",
+        ];
+        for ddl in extra_ddls {
+            sqlx::query(ddl).execute(&mut *conn).await?;
+        }
+        for rev in ["5c85685d616d", "c7f8d9e0f1a2"] {
+            sqlx::query("INSERT IGNORE INTO alembic_version (version_num) VALUES (?)")
+                .bind(rev)
+                .execute(&mut *conn)
+                .await?;
+        }
+        sqlx::query("INSERT IGNORE INTO alembic_version_vpnaas (version_num) VALUES ('efd47baa4a68')")
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("SET FOREIGN_KEY_CHECKS = 1")
+            .execute(&mut *conn)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn db_versions(&self) -> Result<Vec<String>, DbError> {
+        let rows = sqlx::query("SELECT version_num FROM alembic_version ORDER BY version_num")
+            .fetch_all(&self.pool)
+            .await
+            .unwrap_or_default();
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(r.try_get("version_num")?);
+        }
+        Ok(out)
+    }
+
+    /// Upsert and list ML2 tunnel endpoints (`tunnel_sync` RPC).
+    pub async fn rpc_tunnel_sync(
+        &self,
+        tunnel_ip: &str,
+        tunnel_type: &str,
+        host: Option<&str>,
+    ) -> Result<Vec<serde_json::Value>, DbError> {
+        let _ = sqlx::query(
+            "CREATE TABLE IF NOT EXISTS ml2_tunnel_endpoints (
+                ip_address VARCHAR(64) NOT NULL,
+                id INT(11) NOT NULL AUTO_INCREMENT,
+                host VARCHAR(255) DEFAULT NULL,
+                tunnel_type VARCHAR(32) NOT NULL DEFAULT 'geneve',
+                PRIMARY KEY (id),
+                UNIQUE KEY uniq_ml2_tunnel_endpoints0ip_ts (ip_address, tunnel_type)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3",
+        )
+        .execute(&self.pool)
+        .await;
+        if !tunnel_ip.trim().is_empty() {
+            sqlx::query(
+                "INSERT INTO ml2_tunnel_endpoints (ip_address, host, tunnel_type)
+                 VALUES (?, ?, ?)
+                 ON DUPLICATE KEY UPDATE host = COALESCE(VALUES(host), host)",
+            )
+            .bind(tunnel_ip.trim())
+            .bind(host)
+            .bind(tunnel_type)
+            .execute(&self.pool)
+            .await?;
+        }
+        let rows = sqlx::query(
+            "SELECT id, ip_address, host, tunnel_type FROM ml2_tunnel_endpoints WHERE tunnel_type = ? ORDER BY id",
+        )
+        .bind(tunnel_type)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(serde_json::json!({
+                "id": r.try_get::<i32, _>("id")?,
+                "ip_address": r.try_get::<String, _>("ip_address")?,
+                "host": r.try_get::<Option<String>, _>("host")?,
+                "tunnel_type": r.try_get::<String, _>("tunnel_type")?,
+            }));
+        }
+        Ok(out)
+    }
 }

@@ -2,7 +2,7 @@ use crate::{handlers, state::SharedState};
 use axum::{
     Router,
     http::{HeaderValue, Method},
-    routing::{delete, get, put},
+    routing::{delete, get, post, put},
 };
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
@@ -42,7 +42,15 @@ pub fn build_router(state: SharedState) -> Router {
             get(handlers::networks::list_network_ip_availabilities),
         )
         .route(
+            "/v2.0/network_ip_availabilities",
+            get(handlers::networks::list_network_ip_availabilities),
+        )
+        .route(
             "/v2.0/network-ip-availabilities/{id}",
+            get(handlers::networks::get_network_ip_availability),
+        )
+        .route(
+            "/v2.0/network_ip_availabilities/{id}",
             get(handlers::networks::get_network_ip_availability),
         )
         .route(
@@ -55,7 +63,18 @@ pub fn build_router(state: SharedState) -> Router {
                 .post(handlers::networks::create_network_segment_range),
         )
         .route(
+            "/v2.0/network_segment_ranges",
+            get(handlers::networks::list_network_segment_ranges)
+                .post(handlers::networks::create_network_segment_range),
+        )
+        .route(
             "/v2.0/network-segment-ranges/{id}",
+            get(handlers::networks::get_network_segment_range)
+                .put(handlers::networks::update_network_segment_range)
+                .delete(handlers::networks::delete_network_segment_range),
+        )
+        .route(
+            "/v2.0/network_segment_ranges/{id}",
             get(handlers::networks::get_network_segment_range)
                 .put(handlers::networks::update_network_segment_range)
                 .delete(handlers::networks::delete_network_segment_range),
@@ -65,7 +84,16 @@ pub fn build_router(state: SharedState) -> Router {
             get(handlers::networks::list_floatingip_pools),
         )
         .route(
+            "/v2.0/floatingip_pools",
+            get(handlers::networks::list_floatingip_pools),
+        )
+        .route(
             "/v2.0/auto-allocated-topology/{project_id}",
+            get(handlers::networks::get_auto_allocated_topology)
+                .delete(handlers::networks::delete_auto_allocated_topology),
+        )
+        .route(
+            "/v2.0/auto_allocated_topology/{project_id}",
             get(handlers::networks::get_auto_allocated_topology)
                 .delete(handlers::networks::delete_auto_allocated_topology),
         )
@@ -108,7 +136,18 @@ pub fn build_router(state: SharedState) -> Router {
                 .post(handlers::subnets::create_address_scope),
         )
         .route(
+            "/v2.0/address_scopes",
+            get(handlers::subnets::list_address_scopes)
+                .post(handlers::subnets::create_address_scope),
+        )
+        .route(
             "/v2.0/address-scopes/{id}",
+            get(handlers::subnets::get_address_scope)
+                .put(handlers::subnets::update_address_scope)
+                .delete(handlers::subnets::delete_address_scope),
+        )
+        .route(
+            "/v2.0/address_scopes/{id}",
             get(handlers::subnets::get_address_scope)
                 .put(handlers::subnets::update_address_scope)
                 .delete(handlers::subnets::delete_address_scope),
@@ -164,12 +203,27 @@ pub fn build_router(state: SharedState) -> Router {
                 .post(handlers::security_groups::create_default_security_group_rule),
         )
         .route(
+            "/v2.0/default_security_group_rules",
+            get(handlers::security_groups::list_default_security_group_rules)
+                .post(handlers::security_groups::create_default_security_group_rule),
+        )
+        .route(
             "/v2.0/default-security-group-rules/{id}",
             get(handlers::security_groups::get_default_security_group_rule)
                 .delete(handlers::security_groups::delete_default_security_group_rule),
         )
         .route(
+            "/v2.0/default_security_group_rules/{id}",
+            get(handlers::security_groups::get_default_security_group_rule)
+                .delete(handlers::security_groups::delete_default_security_group_rule),
+        )
+        .route(
             "/v2.0/address-groups",
+            get(handlers::security_groups::list_address_groups)
+                .post(handlers::security_groups::create_address_group),
+        )
+        .route(
+            "/v2.0/address_groups",
             get(handlers::security_groups::list_address_groups)
                 .post(handlers::security_groups::create_address_group),
         )
@@ -180,11 +234,25 @@ pub fn build_router(state: SharedState) -> Router {
                 .delete(handlers::security_groups::delete_address_group),
         )
         .route(
+            "/v2.0/address_groups/{id}",
+            get(handlers::security_groups::get_address_group)
+                .put(handlers::security_groups::update_address_group)
+                .delete(handlers::security_groups::delete_address_group),
+        )
+        .route(
             "/v2.0/address-groups/{id}/add_addresses",
             put(handlers::security_groups::add_address_group_addresses),
         )
         .route(
+            "/v2.0/address_groups/{id}/add_addresses",
+            put(handlers::security_groups::add_address_group_addresses),
+        )
+        .route(
             "/v2.0/address-groups/{id}/remove_addresses",
+            put(handlers::security_groups::remove_address_group_addresses),
+        )
+        .route(
+            "/v2.0/address_groups/{id}/remove_addresses",
             put(handlers::security_groups::remove_address_group_addresses),
         )
         // Routers, Interfaces, Extraroutes, External Gateways, Floating IPs, Port Forwardings, Conntrack Helpers
@@ -352,7 +420,19 @@ pub fn build_router(state: SharedState) -> Router {
                 .delete(handlers::qos_trunk::delete_qos_alias_bandwidth_rule),
         )
         .route(
+            "/v2.0/qos/alias_bandwidth_limit_rules/{rule_id}",
+            get(handlers::qos_trunk::get_qos_alias_bandwidth_rule)
+                .put(handlers::qos_trunk::update_qos_alias_bandwidth_rule)
+                .delete(handlers::qos_trunk::delete_qos_alias_bandwidth_rule),
+        )
+        .route(
             "/v2.0/qos/alias-dscp-marking-rules/{rule_id}",
+            get(handlers::qos_trunk::get_qos_alias_dscp_rule)
+                .put(handlers::qos_trunk::update_qos_alias_dscp_rule)
+                .delete(handlers::qos_trunk::delete_qos_alias_dscp_rule),
+        )
+        .route(
+            "/v2.0/qos/alias_dscp_marking_rules/{rule_id}",
             get(handlers::qos_trunk::get_qos_alias_dscp_rule)
                 .put(handlers::qos_trunk::update_qos_alias_dscp_rule)
                 .delete(handlers::qos_trunk::delete_qos_alias_dscp_rule),
@@ -364,7 +444,19 @@ pub fn build_router(state: SharedState) -> Router {
                 .delete(handlers::qos_trunk::delete_qos_alias_minimum_bandwidth_rule),
         )
         .route(
+            "/v2.0/qos/alias_minimum_bandwidth_rules/{rule_id}",
+            get(handlers::qos_trunk::get_qos_alias_minimum_bandwidth_rule)
+                .put(handlers::qos_trunk::update_qos_alias_minimum_bandwidth_rule)
+                .delete(handlers::qos_trunk::delete_qos_alias_minimum_bandwidth_rule),
+        )
+        .route(
             "/v2.0/qos/alias-minimum-packet-rate-rules/{rule_id}",
+            get(handlers::qos_trunk::get_qos_alias_minimum_packet_rate_rule)
+                .put(handlers::qos_trunk::update_qos_alias_minimum_packet_rate_rule)
+                .delete(handlers::qos_trunk::delete_qos_alias_minimum_packet_rate_rule),
+        )
+        .route(
+            "/v2.0/qos/alias_minimum_packet_rate_rules/{rule_id}",
             get(handlers::qos_trunk::get_qos_alias_minimum_packet_rate_rule)
                 .put(handlers::qos_trunk::update_qos_alias_minimum_packet_rate_rule)
                 .delete(handlers::qos_trunk::delete_qos_alias_minimum_packet_rate_rule),
@@ -458,6 +550,10 @@ pub fn build_router(state: SharedState) -> Router {
             "/v2.0/quotas/{project_id}/details",
             get(handlers::admin_vpn::get_quota_details),
         )
+        .route(
+            "/v2.0/quotas/{project_id}/details.json",
+            get(handlers::admin_vpn::get_quota_details),
+        )
         // Agents, Service Providers, Flavors, Service Profiles
         .route("/v2.0/agents", get(handlers::admin_vpn::list_agents))
         .route(
@@ -479,6 +575,15 @@ pub fn build_router(state: SharedState) -> Router {
             get(handlers::admin_vpn::get_flavor)
                 .put(handlers::admin_vpn::update_flavor)
                 .delete(handlers::admin_vpn::delete_flavor),
+        )
+        .route(
+            "/v2.0/flavors/{id}/service_profiles",
+            post(handlers::admin_vpn::associate_flavor_service_profile),
+        )
+        .route(
+            "/v2.0/flavors/{id}/service_profiles/{profile_id}",
+            get(handlers::admin_vpn::get_flavor_service_profile)
+                .delete(handlers::admin_vpn::disassociate_flavor_service_profile),
         )
         .route(
             "/v2.0/service_profiles",
@@ -676,6 +781,14 @@ pub fn build_router(state: SharedState) -> Router {
             get(handlers::admin_vpn::get_firewall_policy)
                 .put(handlers::admin_vpn::update_firewall_policy)
                 .delete(handlers::admin_vpn::delete_firewall_policy),
+        )
+        .route(
+            "/v2.0/fwaas/firewall_policies/{id}/insert_rule",
+            put(handlers::admin_vpn::insert_firewall_policy_rule),
+        )
+        .route(
+            "/v2.0/fwaas/firewall_policies/{id}/remove_rule",
+            put(handlers::admin_vpn::remove_firewall_policy_rule),
         )
         .route(
             "/v2.0/fwaas/firewall_rules",

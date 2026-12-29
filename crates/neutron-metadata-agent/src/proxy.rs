@@ -213,6 +213,8 @@ pub trait MetadataPortLookup: Send + Sync {
 
 pub struct OvnSbPortLookup {
     sb_client: OvsdbClient,
+    cache: tokio::sync::RwLock<Option<(std::time::Instant, Vec<serde_json::Value>)>>,
+    cache_ttl: Duration,
 }
 
 impl OvnSbPortLookup {
@@ -223,24 +225,18 @@ impl OvnSbPortLookup {
     pub fn with_tls(sb_connections: Vec<String>, sb_tls: Option<OvsdbTlsConfig>) -> Self {
         Self {
             sb_client: OvsdbClient::with_tls(sb_connections, sb_tls),
+            cache: tokio::sync::RwLock::new(None),
+            cache_ttl: Duration::from_secs(3),
         }
     }
-}
 
-#[async_trait]
-impl MetadataPortLookup for OvnSbPortLookup {
-    async fn lookup_instance(
-        &self,
+    fn resolve_from_bindings(
+        bindings: &[serde_json::Value],
         network_id: &str,
         remote_ip: &str,
     ) -> Result<(String, String), MetadataError> {
-        let bindings = self
-            .sb_client
-            .list_sb_port_bindings(OVN_SB_DB)
-            .await
-            .map_err(|e| MetadataError::UpstreamUnavailable(e.to_string()))?;
         let matches =
-            OvsdbClient::filter_port_bindings_by_network_ip(&bindings, network_id, remote_ip, None);
+            OvsdbClient::filter_port_bindings_by_network_ip(bindings, network_id, remote_ip, None);
         match matches.len() {
             0 => Err(MetadataError::PortNotFound {
                 network_id: network_id.to_string(),
@@ -259,8 +255,7 @@ impl MetadataPortLookup for OvnSbPortLookup {
                         network_id: network_id.to_string(),
                         ip: remote_ip.to_string(),
                     })?;
-                let proj_id = ovsdb_map_get(ext, "neutron:project_id")
-                    .unwrap_or_default();
+                let proj_id = ovsdb_map_get(ext, "neutron:project_id").unwrap_or_default();
                 Ok((dev_id.to_string(), proj_id.to_string()))
             }
             n => Err(MetadataError::AmbiguousPort {
@@ -269,6 +264,42 @@ impl MetadataPortLookup for OvnSbPortLookup {
                 count: n,
             }),
         }
+    }
+}
+
+#[async_trait]
+impl MetadataPortLookup for OvnSbPortLookup {
+    async fn lookup_instance(
+        &self,
+        network_id: &str,
+        remote_ip: &str,
+    ) -> Result<(String, String), MetadataError> {
+        {
+            let guard = self.cache.read().await;
+            if let Some((fetched_at, ref cached_bindings)) = *guard
+                && fetched_at.elapsed() < self.cache_ttl
+            {
+                match Self::resolve_from_bindings(cached_bindings, network_id, remote_ip) {
+                    Ok(found) => return Ok(found),
+                    Err(MetadataError::AmbiguousPort { .. }) => {
+                        return Self::resolve_from_bindings(cached_bindings, network_id, remote_ip);
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+
+        let bindings = self
+            .sb_client
+            .list_sb_port_bindings(OVN_SB_DB)
+            .await
+            .map_err(|e| MetadataError::UpstreamUnavailable(e.to_string()))?;
+        let res = Self::resolve_from_bindings(&bindings, network_id, remote_ip);
+        {
+            let mut guard = self.cache.write().await;
+            *guard = Some((std::time::Instant::now(), bindings));
+        }
+        res
     }
 }
 

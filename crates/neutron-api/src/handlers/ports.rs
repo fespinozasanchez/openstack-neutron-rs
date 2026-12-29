@@ -401,6 +401,36 @@ pub async fn create_port(
         )
         .await?;
 
+    if !p.binding_host_id.is_empty() {
+        let seg = net.segments.first();
+        let bind_ctx = crate::ml2::PortBindingContext {
+            port_id: p.id.clone(),
+            network_id: p.network_id.clone(),
+            network_type: seg.map(|s| s.network_type.clone()),
+            segmentation_id: seg.and_then(|s| s.segmentation_id),
+            physical_network: seg.and_then(|s| s.physical_network.clone()),
+            vnic_type: p.binding_vnic_type.clone(),
+            host_id: Some(p.binding_host_id.clone()),
+        };
+        let (vif_type, vif_details) = match st.ml2.bind_port(&bind_ctx) {
+            Some(res) => (res.vif_type, res.vif_details),
+            None => ("binding_failed", json!({})),
+        };
+        if let Ok(updated) = st
+            .db()?
+            .apply_ml2_port_binding(
+                &p.id,
+                &p.binding_host_id,
+                &p.binding_vnic_type,
+                vif_type,
+                &vif_details,
+            )
+            .await
+        {
+            p = updated;
+        }
+    }
+
     if let Some(qos_val) = req.get("qos_policy_id") {
         let qos_id = if qos_val.is_null() { None } else { qos_val.as_str() };
         if let Err(e) = st.db()?.set_port_qos_policy(&p.id, qos_id).await {
@@ -518,6 +548,40 @@ pub async fn update_port(
             aaps.as_deref(),
         )
         .await?;
+
+    if req.get("binding:host_id").is_some() || new_vnic_type.is_some() {
+        if !p.binding_host_id.is_empty() {
+            if let Ok(net) = st.db()?.get_network(&p.network_id).await {
+                let seg = net.segments.first();
+                let bind_ctx = crate::ml2::PortBindingContext {
+                    port_id: p.id.clone(),
+                    network_id: p.network_id.clone(),
+                    network_type: seg.map(|s| s.network_type.clone()),
+                    segmentation_id: seg.and_then(|s| s.segmentation_id),
+                    physical_network: seg.and_then(|s| s.physical_network.clone()),
+                    vnic_type: p.binding_vnic_type.clone(),
+                    host_id: Some(p.binding_host_id.clone()),
+                };
+                let (vif_type, vif_details) = match st.ml2.bind_port(&bind_ctx) {
+                    Some(res) => (res.vif_type, res.vif_details),
+                    None => ("binding_failed", json!({})),
+                };
+                if let Ok(updated) = st
+                    .db()?
+                    .apply_ml2_port_binding(
+                        &p.id,
+                        &p.binding_host_id,
+                        &p.binding_vnic_type,
+                        vif_type,
+                        &vif_details,
+                    )
+                    .await
+                {
+                    p = updated;
+                }
+            }
+        }
+    }
 
     if let Some(fixed_ips_val) = req.get("fixed_ips") {
         let arr = fixed_ips_val

@@ -641,6 +641,83 @@ pub async fn delete_flavor(
     Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
 
+pub async fn associate_flavor_service_profile(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(flavor_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(
+        &st,
+        &headers,
+        "create_flavor_service_profile",
+        &PolicyTarget::default(),
+    )
+    .await?;
+    let sp_id = body
+        .get("service_profile")
+        .and_then(|v| v.get("id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| ApiError::bad_request("Missing service_profile.id"))?;
+    let item = st
+        .db()?
+        .associate_flavor_service_profile(&flavor_id, sp_id)
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        standard_headers(),
+        Json(json!({ "service_profile": item })),
+    ))
+}
+
+pub async fn get_flavor_service_profile(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path((flavor_id, profile_id)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(&st, &headers, "get_flavor", &PolicyTarget::default()).await?;
+    let fl = st.db()?.get_flavor(&flavor_id).await?;
+    let exists = fl
+        .get("service_profiles")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().any(|x| x.as_str() == Some(profile_id.as_str())))
+        .unwrap_or(false);
+    if !exists {
+        return Err(ApiError::not_found(format!(
+            "ServiceProfile {profile_id} on Flavor {flavor_id}"
+        )));
+    }
+    Ok((
+        StatusCode::OK,
+        standard_headers(),
+        Json(json!({
+            "service_profile": {
+                "flavor_id": flavor_id,
+                "service_profile_id": profile_id,
+            }
+        })),
+    ))
+}
+
+pub async fn disassociate_flavor_service_profile(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path((flavor_id, profile_id)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _ = authenticate_and_enforce(
+        &st,
+        &headers,
+        "delete_flavor_service_profile",
+        &PolicyTarget::default(),
+    )
+    .await?;
+    st.db()?
+        .disassociate_flavor_service_profile(&flavor_id, &profile_id)
+        .await?;
+    Ok((StatusCode::NO_CONTENT, standard_headers()))
+}
+
 pub async fn list_service_profiles(
     State(st): State<SharedState>,
     headers: HeaderMap,
@@ -2815,6 +2892,67 @@ pub async fn delete_firewall_policy(
     Ok((StatusCode::NO_CONTENT, standard_headers()))
 }
 
+pub async fn insert_firewall_policy_rule(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(
+        &st,
+        &headers,
+        "insert_rule",
+        &PolicyTarget::default(),
+    )
+    .await?;
+    let existing = st.db()?.get_firewall_policy(&id).await?;
+    if !json_owner_matches(&auth, &existing) {
+        return Err(ApiError::forbidden(
+            "Not allowed to insert rule into firewall policy",
+        ));
+    }
+    let rule_id = body
+        .get("firewall_rule_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| ApiError::bad_request("Missing 'firewall_rule_id'"))?;
+    let insert_before = body.get("insert_before").and_then(Value::as_str);
+    let insert_after = body.get("insert_after").and_then(Value::as_str);
+    let updated = st
+        .db()?
+        .insert_firewall_policy_rule(&id, rule_id, insert_before, insert_after)
+        .await?;
+    Ok((StatusCode::OK, standard_headers(), Json(updated)))
+}
+
+pub async fn remove_firewall_policy_rule(
+    State(st): State<SharedState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<impl IntoResponse, ApiError> {
+    let auth = authenticate_and_enforce(
+        &st,
+        &headers,
+        "remove_rule",
+        &PolicyTarget::default(),
+    )
+    .await?;
+    let existing = st.db()?.get_firewall_policy(&id).await?;
+    if !json_owner_matches(&auth, &existing) {
+        return Err(ApiError::forbidden(
+            "Not allowed to remove rule from firewall policy",
+        ));
+    }
+    let rule_id = body
+        .get("firewall_rule_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| ApiError::bad_request("Missing 'firewall_rule_id'"))?;
+    let updated = st.db()?.remove_firewall_policy_rule(&id, rule_id).await?;
+    Ok((StatusCode::OK, standard_headers(), Json(updated)))
+}
+
 pub async fn list_firewall_rules(
     State(st): State<SharedState>,
     headers: HeaderMap,
@@ -2937,13 +3075,13 @@ fn map_resource_to_table(res: &str) -> Result<&'static str, ApiError> {
         "subnets" => Ok("subnets"),
         "subnetpools" => Ok("subnetpools"),
         "ports" => Ok("ports"),
-        "security-groups" => Ok("securitygroups"),
+        "security-groups" | "security_groups" => Ok("securitygroups"),
         "routers" => Ok("routers"),
         "floatingips" => Ok("floatingips"),
         "policies" => Ok("qos_policies"),
         "trunks" => Ok("trunks"),
-        "network-segment-ranges" => Ok("network_segment_ranges"),
-        "address-groups" => Ok("address_groups"),
+        "network-segment-ranges" | "network_segment_ranges" => Ok("network_segment_ranges"),
+        "address-groups" | "address_groups" => Ok("address_groups"),
         _ => Err(ApiError::not_found(format!("Unknown tag resource {res}"))),
     }
 }

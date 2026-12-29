@@ -68,6 +68,20 @@ pub trait NeutronRpcBackend: Send + Sync {
     // ipsec_driver (VPNaaS)
     async fn get_vpn_services_on_host(&self, host: &str) -> Result<Vec<Value>, String>;
     async fn update_vpn_status(&self, status_list: &[Value]) -> Result<usize, String>;
+    // ML2 tunnel_sync
+    async fn tunnel_sync(
+        &self,
+        tunnel_ip: &str,
+        tunnel_type: &str,
+        _host: Option<&str>,
+    ) -> Result<Value, String> {
+        Ok(json!({
+            "tunnels": [{
+                "ip_address": tunnel_ip,
+                "tunnel_type": tunnel_type,
+            }]
+        }))
+    }
 }
 
 pub struct StoreRpcBackend {
@@ -304,6 +318,20 @@ impl NeutronRpcBackend for StoreRpcBackend {
             .rpc_update_vpn_status(status_list)
             .await
             .map_err(|e| e.to_string())
+    }
+
+    async fn tunnel_sync(
+        &self,
+        tunnel_ip: &str,
+        tunnel_type: &str,
+        host: Option<&str>,
+    ) -> Result<Value, String> {
+        let tunnels = self
+            .store
+            .rpc_tunnel_sync(tunnel_ip, tunnel_type, host)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(json!({ "tunnels": tunnels }))
     }
 }
 
@@ -547,12 +575,11 @@ impl Ml2RpcDispatcher {
                     .get("tunnel_type")
                     .and_then(|v| v.as_str())
                     .unwrap_or("geneve");
-                Ok(json!({
-                    "tunnels": [{
-                        "ip_address": tunnel_ip,
-                        "tunnel_type": tunnel_type,
-                    }]
-                }))
+                let host = args.get("host").and_then(|v| v.as_str());
+                self.backend
+                    .tunnel_sync(tunnel_ip, tunnel_type, host)
+                    .await
+                    .map_err(RpcError::Handler)
             }
             "notify_l2pop_port_wiring" => Ok(json!(null)),
             "get_subnet_info" => {

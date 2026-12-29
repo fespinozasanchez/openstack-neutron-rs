@@ -48,11 +48,11 @@ async fn shutdown_signal() {
 #[derive(Parser, Debug)]
 #[command(name = "neutron-rs", about = "OpenStack Neutron 2026.2 API Server in Rust")]
 struct Args {
-    /// Path to neutron.conf
-    #[arg(long, env = "NEUTRON_CONFIG_FILE")]
-    config: Option<PathBuf>,
+    /// Path(s) to neutron.conf / ml2_conf.ini (repeatable)
+    #[arg(long, alias = "config-file", env = "NEUTRON_CONFIG_FILE")]
+    config: Vec<PathBuf>,
 
-    /// Path to ml2_conf.ini
+    /// Path to ml2_conf.ini (optional secondary config)
     #[arg(long, env = "NEUTRON_ML2_CONFIG_FILE")]
     ml2_config: Option<PathBuf>,
 
@@ -74,9 +74,12 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
-    let mut cfg = if let Some(ref conf) = args.config {
-        NeutronConfig::load_files(conf, args.ml2_config.as_ref())
-            .context("failed to load Neutron configuration")?
+    let mut cfg_paths = args.config.clone();
+    if let Some(m) = args.ml2_config {
+        cfg_paths.push(m);
+    }
+    let mut cfg = if !cfg_paths.is_empty() {
+        NeutronConfig::load_many(&cfg_paths).context("failed to load Neutron configuration")?
     } else {
         let mut c = NeutronConfig::default();
         c.apply_env_overrides();

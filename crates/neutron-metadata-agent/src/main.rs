@@ -25,14 +25,10 @@ use tracing_subscriber::EnvFilter;
 #[derive(Debug, Parser)]
 #[command(name = "neutron-ovn-metadata-agent-rs")]
 struct Cli {
-    #[arg(long, env = "NEUTRON_CONFIG", default_value = "/etc/neutron/neutron.conf")]
-    config: PathBuf,
-    #[arg(
-        long,
-        env = "NEUTRON_METADATA_CONFIG",
-        default_value = "/etc/neutron/neutron_ovn_metadata_agent.ini"
-    )]
-    metadata_config: PathBuf,
+    #[arg(long, alias = "config-file", env = "NEUTRON_CONFIG")]
+    config: Vec<PathBuf>,
+    #[arg(long, env = "NEUTRON_METADATA_CONFIG")]
+    metadata_config: Option<PathBuf>,
     /// Enable dynamic `ovnmeta-<net_id>` netns + HAProxy sidecar reconciliation.
     #[arg(long, env = "NEUTRON_METADATA_RECONCILE", default_value_t = false)]
     reconcile: bool,
@@ -53,7 +49,20 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt().with_env_filter(filter).json().init();
 
     let cli = Cli::parse();
-    let cfg = NeutronConfig::load_files(&cli.config, Some(&cli.metadata_config))?;
+    let mut paths = if cli.config.is_empty() {
+        vec![PathBuf::from("/etc/neutron/neutron.conf")]
+    } else {
+        cli.config
+    };
+    if let Some(m) = cli.metadata_config {
+        paths.push(m);
+    } else if paths.len() == 1 {
+        let def_meta = Path::new("/etc/neutron/neutron_ovn_metadata_agent.ini");
+        if def_meta.exists() {
+            paths.push(def_meta.to_path_buf());
+        }
+    }
+    let cfg = NeutronConfig::load_many(&paths)?;
     let meta = &cfg.metadata_agent;
 
     let shared_secret = meta

@@ -103,9 +103,12 @@ ovn_sb_ca_cert = /etc/ovn/ca.crt
     assert_eq!(cfg.ovn_sb_ca_cert.as_deref(), Some("/etc/ovn/ca.crt"));
 }
 
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn applies_env_overrides_for_upstream_options() {
-    // SAFETY: single-threaded env var mutation scoped to this test's unique keys
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: serialized via ENV_LOCK
     unsafe {
         std::env::set_var("NEUTRON_BASE_MAC", "fa:16:3e:11:22:33");
         std::env::set_var("NEUTRON_PAGINATION_MAX_LIMIT", "200");
@@ -293,6 +296,7 @@ integration_bridge = br-custom
 
 #[test]
 fn applies_all_remaining_env_overrides_and_resolved_host() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let vars = [
         ("NEUTRON_OVN_NB_CONNECTION", "tcp:10.0.0.1:6641, ,tcp:10.0.0.2:6641"),
         ("NEUTRON_OVN_SB_CONNECTION", "tcp:10.0.0.1:6642,,tcp:10.0.0.2:6642"),

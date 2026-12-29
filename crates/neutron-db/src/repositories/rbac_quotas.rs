@@ -538,6 +538,49 @@ impl NeutronStore {
         Ok(())
     }
 
+    pub async fn associate_flavor_service_profile(
+        &self,
+        flavor_id: &str,
+        service_profile_id: &str,
+    ) -> Result<Value, DbError> {
+        let _ = self.get_flavor(flavor_id).await?;
+        let _ = self.get_service_profile(service_profile_id).await?;
+        sqlx::query::<MySql>(
+            "INSERT INTO flavorserviceprofilebindings (service_profile_id, flavor_id) VALUES (?, ?)",
+        )
+        .bind(service_profile_id)
+        .bind(flavor_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_conflict)?;
+        Ok(json!({
+            "id": service_profile_id,
+            "flavor_id": flavor_id,
+            "service_profile_id": service_profile_id,
+        }))
+    }
+
+    pub async fn disassociate_flavor_service_profile(
+        &self,
+        flavor_id: &str,
+        service_profile_id: &str,
+    ) -> Result<(), DbError> {
+        let _ = self.get_flavor(flavor_id).await?;
+        let res = sqlx::query::<MySql>(
+            "DELETE FROM flavorserviceprofilebindings WHERE flavor_id = ? AND service_profile_id = ?",
+        )
+        .bind(flavor_id)
+        .bind(service_profile_id)
+        .execute(&self.pool)
+        .await?;
+        if res.rows_affected() == 0 {
+            return Err(DbError::NotFound(format!(
+                "ServiceProfile {service_profile_id} on Flavor {flavor_id}"
+            )));
+        }
+        Ok(())
+    }
+
     pub async fn list_service_profiles(&self) -> Result<Vec<Value>, DbError> {
         let rows = sqlx::query("SELECT id, description, driver, enabled, metainfo FROM serviceprofiles")
             .fetch_all(&self.pool)

@@ -2330,19 +2330,110 @@ impl NeutronStore {
         .unwrap_or_default();
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
+            let pol_id: String = r.try_get("id")?;
             let pid: String = r.try_get::<Option<String>, _>("project_id")?.unwrap_or_default();
+            let rule_rows = sqlx::query(
+                "SELECT firewall_rule_id FROM firewall_policy_rule_associations_v2
+                 WHERE firewall_policy_id = ? ORDER BY COALESCE(position, 999999), firewall_rule_id",
+            )
+            .bind(&pol_id)
+            .fetch_all(&self.pool)
+            .await
+            .unwrap_or_default();
+            let rule_ids: Vec<String> = rule_rows
+                .into_iter()
+                .filter_map(|rr| rr.try_get::<String, _>("firewall_rule_id").ok())
+                .collect();
             out.push(json!({
-                "id": r.try_get::<String, _>("id")?,
+                "id": pol_id,
                 "tenant_id": pid,
                 "project_id": pid,
                 "name": r.try_get::<Option<String>, _>("name")?.unwrap_or_default(),
                 "description": r.try_get::<Option<String>, _>("description")?.unwrap_or_default(),
                 "shared": r.try_get::<Option<i8>, _>("shared")?.unwrap_or(0) != 0,
                 "audited": r.try_get::<Option<i8>, _>("audited")?.unwrap_or(0) != 0,
-                "firewall_rules": []
+                "firewall_rules": rule_ids
             }));
         }
         Ok(out)
+    }
+
+    pub async fn insert_firewall_policy_rule(
+        &self,
+        policy_id: &str,
+        rule_id: &str,
+        insert_before: Option<&str>,
+        insert_after: Option<&str>,
+    ) -> Result<Value, DbError> {
+        let pol = self.get_firewall_policy(policy_id).await?;
+        let _ = self.get_firewall_rule(rule_id).await?;
+        let mut current: Vec<String> = pol["firewall_rules"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(ToString::to_string))
+                    .filter(|x| x != rule_id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(before) = insert_before.filter(|s| !s.is_empty())
+            && let Some(pos) = current.iter().position(|x| x == before)
+        {
+            current.insert(pos, rule_id.to_string());
+        } else if let Some(after) = insert_after.filter(|s| !s.is_empty())
+            && let Some(pos) = current.iter().position(|x| x == after)
+        {
+            current.insert(pos + 1, rule_id.to_string());
+        } else {
+            current.insert(0, rule_id.to_string());
+        }
+        sqlx::query::<MySql>(
+            "DELETE FROM firewall_policy_rule_associations_v2 WHERE firewall_policy_id = ?",
+        )
+        .bind(policy_id)
+        .execute(&self.pool)
+        .await?;
+        for (idx, rid) in current.iter().enumerate() {
+            sqlx::query::<MySql>(
+                "INSERT INTO firewall_policy_rule_associations_v2 (firewall_policy_id, firewall_rule_id, position)
+                 VALUES (?, ?, ?)",
+            )
+            .bind(policy_id)
+            .bind(rid)
+            .bind((idx + 1) as i32)
+            .execute(&self.pool)
+            .await?;
+        }
+        sqlx::query::<MySql>("UPDATE firewall_policies_v2 SET audited = 0 WHERE id = ?")
+            .bind(policy_id)
+            .execute(&self.pool)
+            .await?;
+        self.get_firewall_policy(policy_id).await
+    }
+
+    pub async fn remove_firewall_policy_rule(
+        &self,
+        policy_id: &str,
+        rule_id: &str,
+    ) -> Result<Value, DbError> {
+        let _ = self.get_firewall_policy(policy_id).await?;
+        let res = sqlx::query::<MySql>(
+            "DELETE FROM firewall_policy_rule_associations_v2 WHERE firewall_policy_id = ? AND firewall_rule_id = ?",
+        )
+        .bind(policy_id)
+        .bind(rule_id)
+        .execute(&self.pool)
+        .await?;
+        if res.rows_affected() == 0 {
+            return Err(DbError::BadRequest(format!(
+                "FirewallRule {rule_id} is not associated with FirewallPolicy {policy_id}"
+            )));
+        }
+        sqlx::query::<MySql>("UPDATE firewall_policies_v2 SET audited = 0 WHERE id = ?")
+            .bind(policy_id)
+            .execute(&self.pool)
+            .await?;
+        self.get_firewall_policy(policy_id).await
     }
 
     pub async fn get_firewall_policy(&self, id: &str) -> Result<Value, DbError> {

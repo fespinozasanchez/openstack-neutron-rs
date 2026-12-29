@@ -501,6 +501,28 @@ impl NeutronStore {
         Ok(())
     }
 
+    /// Persist ML2 MechanismDriver port binding (`vif_type`, `vif_details`).
+    pub async fn apply_ml2_port_binding(
+        &self,
+        port_id: &str,
+        host: &str,
+        vnic_type: &str,
+        vif_type: &str,
+        vif_details: &Value,
+    ) -> Result<PortRecord, DbError> {
+        sqlx::query::<MySql>(
+            "UPDATE ml2_port_bindings SET host = ?, vnic_type = ?, vif_type = ?, vif_details = ? WHERE port_id = ?",
+        )
+        .bind(host)
+        .bind(vnic_type)
+        .bind(vif_type)
+        .bind(vif_details.to_string())
+        .bind(port_id)
+        .execute(&self.pool)
+        .await?;
+        self.get_port(port_id).await
+    }
+
     /// Disassociate any floating IPs referencing `fixed_port_id` (matching Python
     /// Neutron L3 plugin `disassociate_floatingips` called during `delete_port`).
     /// Returns `(router_id, floating_ip_address)` pairs for OVN NAT cleanup.

@@ -14,10 +14,10 @@ use tracing_subscriber::EnvFilter;
 #[derive(Debug, Parser)]
 #[command(name = "neutron-periodic-worker-rs")]
 struct Cli {
-    #[arg(long, env = "NEUTRON_CONFIG", default_value = "/etc/neutron/neutron.conf")]
-    config: PathBuf,
-    #[arg(long, env = "NEUTRON_ML2_CONFIG", default_value = "/etc/neutron/ml2_conf.ini")]
-    ml2_config: PathBuf,
+    #[arg(long, alias = "config-file", env = "NEUTRON_CONFIG")]
+    config: Vec<PathBuf>,
+    #[arg(long, env = "NEUTRON_ML2_CONFIG")]
+    ml2_config: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -29,7 +29,25 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt().with_env_filter(filter).json().init();
 
     let cli = Cli::parse();
-    let cfg = NeutronConfig::load_files(&cli.config, Some(&cli.ml2_config))?;
+    let mut paths = if cli.config.is_empty() {
+        vec![PathBuf::from("/etc/neutron/neutron.conf")]
+    } else {
+        cli.config
+    };
+    if let Some(m) = cli.ml2_config {
+        paths.push(m);
+    } else if paths.len() == 1 {
+        for cand in [
+            "/etc/neutron/plugins/ml2/ml2_conf.ini",
+            "/etc/neutron/ml2_conf.ini",
+        ] {
+            if std::path::Path::new(cand).exists() {
+                paths.push(PathBuf::from(cand));
+                break;
+            }
+        }
+    }
+    let cfg = NeutronConfig::load_many(&paths)?;
 
     let store = Arc::new(
         NeutronStore::connect(&cfg.database_url, cfg.database_ssl_ca.as_deref())
