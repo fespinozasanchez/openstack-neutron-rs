@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
-# Multi-target static musl build -> zero-CVE FROM scratch images for all
-# 4 Neutron workers/agents (UID/GID 42435 = Kolla neutron).
+# Multi-target static musl build -> zero-CVE FROM scratch images for Neutron
+# workers + Alpine iproute2 image for metadata-agent (UID/GID 42435 = Kolla neutron).
 FROM rust:1-bookworm AS builder
 
 WORKDIR /src
@@ -33,7 +33,7 @@ RUN mkdir -p \
       crates/neutron-api/src \
       crates/neutron-workers/src/bin \
       crates/neutron-metadata-agent/src \
-      crates/neutron-cli/src \
+      crates/neutron-cli/src/bin \
     && echo "pub fn _d(){}" > crates/neutron-config/src/lib.rs \
     && echo "pub fn _d(){}" > crates/neutron-policy/src/lib.rs \
     && echo "pub fn _d(){}" > crates/neutron-auth/src/lib.rs \
@@ -48,8 +48,9 @@ RUN mkdir -p \
     && echo "pub fn _d(){}" > crates/neutron-metadata-agent/src/lib.rs \
     && echo "fn main(){}" > crates/neutron-metadata-agent/src/main.rs \
     && echo "fn main(){}" > crates/neutron-cli/src/main.rs \
+    && echo "fn main(){}" > crates/neutron-cli/src/bin/kolla_init.rs \
     && CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release \
-       -p neutron-workers -p neutron-metadata-agent \
+       -p neutron-workers -p neutron-metadata-agent -p neutron-cli \
        --target x86_64-unknown-linux-musl \
     && rm -rf crates/*/src
 
@@ -64,53 +65,89 @@ RUN touch crates/neutron-config/src/lib.rs \
           crates/neutron-workers/src/bin/periodic_worker.rs \
           crates/neutron-metadata-agent/src/lib.rs \
           crates/neutron-metadata-agent/src/main.rs \
+          crates/neutron-cli/src/main.rs \
+          crates/neutron-cli/src/bin/kolla_init.rs \
     && CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release \
-       -p neutron-workers -p neutron-metadata-agent \
+       -p neutron-workers -p neutron-metadata-agent -p neutron-cli \
        --target x86_64-unknown-linux-musl
 
 RUN for name in rpc-server ovn-maintenance periodic-worker metadata-agent; do \
       mkdir -p "/rootfs-$name/usr/local/bin" \
+               "/rootfs-$name/usr/bin" \
+               "/rootfs-$name/bin" \
                "/rootfs-$name/etc/ssl/certs" \
                "/rootfs-$name/etc/neutron/plugins/ml2" \
                "/rootfs-$name/var/lib/neutron/kolla" \
-               "/rootfs-$name/var/log/kolla/neutron"; \
+               "/rootfs-$name/var/log/kolla/neutron" \
+               "/rootfs-$name/tmp"; \
       cp /etc/ssl/certs/ca-certificates.crt "/rootfs-$name/etc/ssl/certs/ca-certificates.crt"; \
-      echo "neutron:x:42435:42435:neutron:/nonexistent:/sbin/nologin" > "/rootfs-$name/etc/passwd"; \
-      echo "neutron:x:42435:" > "/rootfs-$name/etc/group"; \
+      cp /src/target/x86_64-unknown-linux-musl/release/kolla-init "/rootfs-$name/usr/local/bin/kolla_start"; \
+      ln -s /usr/local/bin/kolla_start "/rootfs-$name/usr/local/bin/kolla_set_configs"; \
+      ln -s /usr/local/bin/kolla_start "/rootfs-$name/usr/local/bin/kolla_copy_cacerts"; \
+      ln -s /usr/local/bin/kolla_start "/rootfs-$name/usr/local/bin/healthcheck_curl"; \
+      ln -s /usr/local/bin/kolla_start "/rootfs-$name/usr/local/bin/healthcheck_port"; \
+      ln -s /usr/local/bin/kolla_start "/rootfs-$name/usr/local/bin/healthcheck_listen"; \
+      ln -s /usr/local/bin/kolla_start "/rootfs-$name/usr/bin/sudo"; \
+      ln -s /usr/local/bin/kolla_start "/rootfs-$name/usr/bin/dumb-init"; \
+      ln -s /usr/local/bin/kolla_start "/rootfs-$name/bin/sh"; \
+      ln -s /usr/local/bin/kolla_start "/rootfs-$name/bin/bash"; \
+      printf "root:x:0:0:root:/root:/bin/sh\nkolla:x:42400:42400:kolla:/nonexistent:/sbin/nologin\nfluentd:x:42447:42447:fluentd:/nonexistent:/sbin/nologin\nneutron:x:42435:42435:neutron:/var/lib/neutron:/sbin/nologin\n" > "/rootfs-$name/etc/passwd"; \
+      printf "root:x:0:\nkolla:x:42400:neutron,fluentd\nfluentd:x:42447:\nneutron:x:42435:\n" > "/rootfs-$name/etc/group"; \
+      chmod 1777 "/rootfs-$name/tmp"; \
       chown -R 42435:42435 "/rootfs-$name/etc/neutron" "/rootfs-$name/var/lib/neutron" "/rootfs-$name/var/log/kolla/neutron"; \
     done \
     && cp /src/target/x86_64-unknown-linux-musl/release/neutron-rpc-server-rs /rootfs-rpc-server/usr/local/bin/ \
+    && ln -s /usr/local/bin/neutron-rpc-server-rs /rootfs-rpc-server/usr/local/bin/neutron-rpc-server \
     && cp /src/target/x86_64-unknown-linux-musl/release/neutron-ovn-maintenance-worker-rs /rootfs-ovn-maintenance/usr/local/bin/ \
+    && ln -s /usr/local/bin/neutron-ovn-maintenance-worker-rs /rootfs-ovn-maintenance/usr/local/bin/neutron-ovn-maintenance-worker \
     && cp /src/target/x86_64-unknown-linux-musl/release/neutron-periodic-worker-rs /rootfs-periodic-worker/usr/local/bin/ \
+    && ln -s /usr/local/bin/neutron-periodic-worker-rs /rootfs-periodic-worker/usr/local/bin/neutron-periodic-workers \
     && cp /src/target/x86_64-unknown-linux-musl/release/neutron-ovn-metadata-agent-rs /rootfs-metadata-agent/usr/local/bin/
 
 FROM scratch AS rpc-server
+ENV PATH="/usr/local/bin:/usr/bin:/bin"
 COPY --from=builder /rootfs-rpc-server /
-USER 42435:42435
-ENTRYPOINT ["/usr/local/bin/neutron-rpc-server-rs"]
-CMD ["--config", "/etc/neutron/neutron.conf", "--ml2-config", "/etc/neutron/ml2_conf.ini"]
+USER 0:0
+ENTRYPOINT ["/usr/local/bin/kolla_start"]
+CMD ["/usr/local/bin/neutron-rpc-server-rs", "--config", "/etc/neutron/neutron.conf", "--ml2-config", "/etc/neutron/ml2_conf.ini"]
 
 FROM scratch AS ovn-maintenance
+ENV PATH="/usr/local/bin:/usr/bin:/bin"
 COPY --from=builder /rootfs-ovn-maintenance /
-USER 42435:42435
-ENTRYPOINT ["/usr/local/bin/neutron-ovn-maintenance-worker-rs"]
-CMD ["--config", "/etc/neutron/neutron.conf", "--ml2-config", "/etc/neutron/ml2_conf.ini"]
+USER 0:0
+ENTRYPOINT ["/usr/local/bin/kolla_start"]
+CMD ["/usr/local/bin/neutron-ovn-maintenance-worker-rs", "--config", "/etc/neutron/neutron.conf", "--ml2-config", "/etc/neutron/ml2_conf.ini"]
 
 FROM scratch AS periodic-worker
+ENV PATH="/usr/local/bin:/usr/bin:/bin"
 COPY --from=builder /rootfs-periodic-worker /
-USER 42435:42435
-ENTRYPOINT ["/usr/local/bin/neutron-periodic-worker-rs"]
-CMD ["--config", "/etc/neutron/neutron.conf", "--ml2-config", "/etc/neutron/ml2_conf.ini"]
+USER 0:0
+ENTRYPOINT ["/usr/local/bin/kolla_start"]
+CMD ["/usr/local/bin/neutron-periodic-worker-rs", "--config", "/etc/neutron/neutron.conf", "--ml2-config", "/etc/neutron/ml2_conf.ini"]
 
 FROM alpine:3.21 AS metadata-agent
+ENV PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 RUN apk add --no-cache iproute2 ca-certificates \
+    && addgroup -g 42400 -S kolla \
+    && addgroup -g 42447 -S fluentd \
     && addgroup -g 42435 -S neutron \
+    && adduser -u 42400 -G kolla -S -H -s /sbin/nologin kolla \
+    && adduser -u 42447 -G fluentd -S -H -s /sbin/nologin fluentd \
     && adduser -u 42435 -G neutron -S -H -s /sbin/nologin neutron \
-    && mkdir -p /etc/neutron /var/lib/neutron/kolla /var/log/kolla/neutron \
+    && mkdir -p /etc/neutron /var/lib/neutron/kolla /var/log/kolla/neutron /usr/local/bin \
     && chown -R 42435:42435 /etc/neutron /var/lib/neutron /var/log/kolla/neutron
 COPY --from=builder /rootfs-metadata-agent/usr/local/bin/neutron-ovn-metadata-agent-rs /usr/local/bin/neutron-ovn-metadata-agent-rs
-ENTRYPOINT ["/usr/local/bin/neutron-ovn-metadata-agent-rs"]
-CMD ["--config", "/etc/neutron/neutron.conf", "--metadata-config", "/etc/neutron/neutron_ovn_metadata_agent.ini"]
+COPY --from=builder /rootfs-metadata-agent/usr/local/bin/kolla_start /usr/local/bin/kolla_start
+RUN ln -sf /usr/local/bin/neutron-ovn-metadata-agent-rs /usr/local/bin/neutron-ovn-metadata-agent \
+    && ln -sf /usr/local/bin/kolla_start /usr/local/bin/kolla_set_configs \
+    && ln -sf /usr/local/bin/kolla_start /usr/local/bin/kolla_copy_cacerts \
+    && ln -sf /usr/local/bin/kolla_start /usr/local/bin/healthcheck_curl \
+    && ln -sf /usr/local/bin/kolla_start /usr/local/bin/healthcheck_port \
+    && ln -sf /usr/local/bin/kolla_start /usr/local/bin/healthcheck_listen \
+    && ln -sf /usr/local/bin/kolla_start /usr/bin/sudo \
+    && ln -sf /usr/local/bin/kolla_start /usr/bin/dumb-init
+ENTRYPOINT ["/usr/local/bin/kolla_start"]
+CMD ["/usr/local/bin/neutron-ovn-metadata-agent-rs", "--config", "/etc/neutron/neutron.conf", "--metadata-config", "/etc/neutron/neutron_ovn_metadata_agent.ini"]
 
 FROM alpine:3.21 AS haproxy
 RUN apk add --no-cache haproxy \

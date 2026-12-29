@@ -29,6 +29,7 @@ http = "1.2"
 hmac = "0.12"
 ipnet = "2.11"
 lapin = { version = "2", default-features = false, features = ["rustls"] }
+libc = "0.2"
 futures-lite = "2"
 moka = { version = "0.12", features = ["future"] }
 rand = "0.8"

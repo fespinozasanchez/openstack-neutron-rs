@@ -1775,9 +1775,14 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "libc",
  "neutron-config",
  "neutron-db",
  "neutron-ovn",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 
