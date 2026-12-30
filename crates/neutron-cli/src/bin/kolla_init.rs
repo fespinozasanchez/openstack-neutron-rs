@@ -1185,6 +1185,34 @@ fn map_kolla_command(raw_cmd: &str) -> (String, Vec<String>, bool, Option<String
 
 fn run_kolla_start(args: &[String]) -> ! {
     let cfg_path = config_json_path();
+    if let Some(first_arg) = args.first() {
+        let first_base = Path::new(first_arg)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(first_arg.as_str());
+        match first_base {
+            "sh" | "bash" => exit(run_shell(&args[1..])),
+            "sudo" => exit(run_single_command(args)),
+            "kolla_set_configs" => exit(run_set_configs(args[1..].iter().any(|a| a == "--check"))),
+            "kolla_copy_cacerts" => {
+                run_copy_cacerts();
+                exit(0);
+            }
+            "healthcheck_curl" => exit(run_healthcheck_curl(&args[1..])),
+            "healthcheck_port" => exit(run_healthcheck_port(&args[1..])),
+            "healthcheck_listen" => exit(run_healthcheck_listen(&args[1..])),
+            b if b.ends_with("-manage") || b.ends_with("-status") => {
+                if cfg_path.exists() && unsafe { libc::geteuid() } == 0 {
+                    let rc = run_set_configs(false);
+                    if rc != 0 {
+                        exit(rc);
+                    }
+                }
+                exit(run_single_command(args));
+            }
+            _ => {}
+        }
+    }
     if cfg_path.exists() {
         if unsafe { libc::geteuid() } == 0 {
             let rc = run_set_configs(false);

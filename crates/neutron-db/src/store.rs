@@ -307,6 +307,14 @@ impl NeutronStore {
                 PRIMARY KEY (id),
                 UNIQUE KEY uniq_ml2_tunnel_endpoints0ip_ts (ip_address, tunnel_type)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3",
+            "CREATE TABLE IF NOT EXISTS alembic_version (
+                version_num VARCHAR(32) NOT NULL,
+                PRIMARY KEY (version_num)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3",
+            "CREATE TABLE IF NOT EXISTS alembic_version_vpnaas (
+                version_num VARCHAR(32) NOT NULL,
+                PRIMARY KEY (version_num)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3",
         ];
         for ddl in extra_ddls {
             sqlx::query(ddl).execute(&mut *conn).await?;
