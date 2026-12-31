@@ -99,11 +99,21 @@ async fn main() -> Result<()> {
     );
 
     let db = if !cfg.database_url.is_empty() {
-        Some(
-            NeutronStore::connect(&cfg.database_url, cfg.database_ssl_ca.as_deref())
-                .await
-                .context("failed to connect to Neutron MariaDB")?,
-        )
+        let store = NeutronStore::connect(&cfg.database_url, cfg.database_ssl_ca.as_deref())
+            .await
+            .context("failed to connect to Neutron MariaDB")?;
+        let ml2_cfg = neutron_db::Ml2AllocationConfig {
+            type_drivers: &cfg.type_drivers,
+            flat_networks: &cfg.flat_networks,
+            network_vlan_ranges: &cfg.network_vlan_ranges,
+            geneve_vni_ranges: &cfg.geneve_vni_ranges,
+            vxlan_vni_ranges: &cfg.vxlan_vni_ranges,
+            gre_tunnel_id_ranges: &cfg.gre_tunnel_id_ranges,
+        };
+        if let Err(e) = store.sync_ml2_allocations(&ml2_cfg).await {
+            warn!(error = %e, "ML2 allocation table sync deferred until db-sync completes");
+        }
+        Some(store)
     } else {
         warn!("No database_url configured; running in stateless mode");
         None

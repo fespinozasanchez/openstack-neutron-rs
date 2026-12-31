@@ -53,8 +53,37 @@ fn load_cfg_from_paths(paths: &[PathBuf]) -> Result<NeutronConfig> {
         c.apply_env_overrides();
         Ok(c)
     } else {
-        Ok(NeutronConfig::load_many(paths)?)
+        let mut list = paths.to_vec();
+        if !list
+            .iter()
+            .any(|p| p.to_string_lossy().contains("ml2_conf.ini"))
+        {
+            for cand in [
+                "/etc/neutron/plugins/ml2/ml2_conf.ini",
+                "/etc/neutron/ml2_conf.ini",
+            ] {
+                if Path::new(cand).exists() {
+                    list.push(PathBuf::from(cand));
+                    break;
+                }
+            }
+        }
+        Ok(NeutronConfig::load_many(&list)?)
     }
+}
+
+async fn sync_db_and_ml2(db: &NeutronStore, cfg: &NeutronConfig) -> Result<()> {
+    db.db_sync().await?;
+    let ml2_cfg = neutron_db::Ml2AllocationConfig {
+        type_drivers: &cfg.type_drivers,
+        flat_networks: &cfg.flat_networks,
+        network_vlan_ranges: &cfg.network_vlan_ranges,
+        geneve_vni_ranges: &cfg.geneve_vni_ranges,
+        vxlan_vni_ranges: &cfg.vxlan_vni_ranges,
+        gre_tunnel_id_ranges: &cfg.gre_tunnel_id_ranges,
+    };
+    db.sync_ml2_allocations(&ml2_cfg).await?;
+    Ok(())
 }
 
 async fn run_neutron_db_manage_compat(raw_args: &[String]) -> Result<i32> {
@@ -122,7 +151,7 @@ async fn run_neutron_db_manage_compat(raw_args: &[String]) -> Result<i32> {
         }
         _ => {
             let db = NeutronStore::connect(&cfg.database_url, cfg.database_ssl_ca.as_deref()).await?;
-            db.db_sync().await?;
+            sync_db_and_ml2(&db, &cfg).await?;
             println!("Running upgrade for neutron ... OK (5c85685d616d / c7f8d9e0f1a2 / efd47baa4a68)");
             Ok(0)
         }
@@ -157,7 +186,7 @@ async fn main() -> Result<()> {
     match cli.cmd {
         Cmd::DbSync => {
             let db = NeutronStore::connect(&cfg.database_url, cfg.database_ssl_ca.as_deref()).await?;
-            db.db_sync().await?;
+            sync_db_and_ml2(&db, &cfg).await?;
             println!("Neutron 2026.2 schema synchronized (5c85685d616d / c7f8d9e0f1a2 / efd47baa4a68)");
         }
         Cmd::DbVersion => {

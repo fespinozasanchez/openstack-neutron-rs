@@ -229,6 +229,99 @@ pub fn validate_segment_request(
 }
 
 impl NeutronStore {
+    /// 1:1 port of `neutron/plugins/ml2/drivers/type_tunnel.py:_sync_allocations` and
+    /// `type_vlan.py:_sync_vlan_allocations`: populates `ml2_geneve_allocations`,
+    /// `ml2_vxlan_allocations`, `ml2_gre_allocations`, and `ml2_vlan_allocations`
+    /// from configured ML2 ranges and prunes unallocated IDs outside configured ranges.
+    pub async fn sync_ml2_allocations(
+        &self,
+        ml2: &Ml2AllocationConfig<'_>,
+    ) -> Result<(), DbError> {
+        const MAX_PRESEED_PER_DRIVER: usize = 65_536;
+        const CHUNK_SIZE: usize = 500;
+
+        for (driver_name, table, col, raw_ranges) in [
+            ("geneve", "ml2_geneve_allocations", "geneve_vni", ml2.geneve_vni_ranges),
+            ("vxlan", "ml2_vxlan_allocations", "vxlan_vni", ml2.vxlan_vni_ranges),
+            ("gre", "ml2_gre_allocations", "gre_id", ml2.gre_tunnel_id_ranges),
+        ] {
+            if !ml2.type_drivers.is_empty()
+                && !ml2
+                    .type_drivers
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(driver_name))
+            {
+                continue;
+            }
+            let Ok(ranges) = parse_id_ranges(raw_ranges) else {
+                continue;
+            };
+            if ranges.is_empty() {
+                continue;
+            }
+
+            // Prune unallocated IDs outside configured ranges
+            let mut keep_clauses = Vec::with_capacity(ranges.len());
+            for (min, max) in &ranges {
+                keep_clauses.push(format!("({col} BETWEEN {min} AND {max})"));
+            }
+            let prune_sql = format!(
+                "DELETE FROM {table} WHERE allocated = 0 AND NOT ({})",
+                keep_clauses.join(" OR ")
+            );
+            let _ = sqlx::query::<MySql>(&prune_sql).execute(&self.pool).await;
+
+            // Collect IDs to pre-seed (up to MAX_PRESEED_PER_DRIVER; larger ranges allocate lazily)
+            let mut ids_to_seed = Vec::new();
+            for (min, max) in &ranges {
+                for id in *min..=*max {
+                    ids_to_seed.push(id);
+                    if ids_to_seed.len() >= MAX_PRESEED_PER_DRIVER {
+                        break;
+                    }
+                }
+                if ids_to_seed.len() >= MAX_PRESEED_PER_DRIVER {
+                    break;
+                }
+            }
+            for chunk in ids_to_seed.chunks(CHUNK_SIZE) {
+                let values: Vec<String> = chunk.iter().map(|id| format!("({id}, 0)")).collect();
+                let ins_sql = format!(
+                    "INSERT IGNORE INTO {table} ({col}, allocated) VALUES {}",
+                    values.join(",")
+                );
+                sqlx::query::<MySql>(&ins_sql).execute(&self.pool).await?;
+            }
+        }
+
+        if ml2.type_drivers.is_empty()
+            || ml2.type_drivers.iter().any(|d| d.eq_ignore_ascii_case("vlan"))
+        {
+            if let Ok(vlan_ranges) = parse_vlan_ranges(ml2.network_vlan_ranges) {
+                for (phys, bounds_opt) in vlan_ranges {
+                    let Some((min, max)) = bounds_opt else {
+                        continue;
+                    };
+                    let ids: Vec<i32> = (min..=max).collect();
+                    for chunk in ids.chunks(CHUNK_SIZE) {
+                        let placeholders: Vec<&str> = chunk.iter().map(|_| "(?, ?, 0)").collect();
+                        let ins_sql = format!(
+                            "INSERT IGNORE INTO ml2_vlan_allocations (physical_network, vlan_id, allocated) VALUES {}",
+                            placeholders.join(",")
+                        );
+                        let mut q = sqlx::query::<MySql>(&ins_sql);
+                        for vid in chunk {
+                            q = q.bind(&phys).bind(*vid);
+                        }
+                        q.execute(&self.pool).await?;
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     pub async fn list_rbac_shared_network_ids_for_project(
         &self,
         project_id: &str,
@@ -569,6 +662,34 @@ impl NeutronStore {
                         if upd.rows_affected() > 0 {
                             return Ok(Some(vid));
                         }
+                    } else {
+                        let used_rows = sqlx::query(
+                            "SELECT vlan_id FROM ml2_vlan_allocations
+                             WHERE physical_network = ? AND allocated = 1 AND vlan_id BETWEEN ? AND ?",
+                        )
+                        .bind(phys)
+                        .bind(min)
+                        .bind(max)
+                        .fetch_all(&self.pool)
+                        .await?;
+                        let used: HashSet<i32> = used_rows
+                            .into_iter()
+                            .filter_map(|r| r.try_get::<i32, _>("vlan_id").ok())
+                            .collect();
+                        for cand in min..=max {
+                            if !used.contains(&cand)
+                                && sqlx::query::<MySql>(
+                                    "INSERT INTO ml2_vlan_allocations (physical_network, vlan_id, allocated) VALUES (?, ?, 1)",
+                                )
+                                .bind(phys)
+                                .bind(cand)
+                                .execute(&self.pool)
+                                .await
+                                .is_ok()
+                            {
+                                return Ok(Some(cand));
+                            }
+                        }
                     }
                 }
                 Err(DbError::NoNetworkAvailable(format!(
@@ -684,6 +805,32 @@ impl NeutronStore {
                         .await?;
                     if upd.rows_affected() > 0 {
                         return Ok(Some(tid));
+                    }
+                } else {
+                    let used_sql = format!(
+                        "SELECT {column} FROM {table} WHERE allocated = 1 AND {column} BETWEEN ? AND ?"
+                    );
+                    let used_rows = sqlx::query(&used_sql)
+                        .bind(min)
+                        .bind(max)
+                        .fetch_all(&self.pool)
+                        .await?;
+                    let used: HashSet<i32> = used_rows
+                        .into_iter()
+                        .filter_map(|r| r.try_get::<i32, _>(column).ok())
+                        .collect();
+                    let ins_sql =
+                        format!("INSERT INTO {table} ({column}, allocated) VALUES (?, 1)");
+                    for cand in min..=max {
+                        if !used.contains(&cand)
+                            && sqlx::query::<MySql>(&ins_sql)
+                                .bind(cand)
+                                .execute(&self.pool)
+                                .await
+                                .is_ok()
+                        {
+                            return Ok(Some(cand));
+                        }
                     }
                 }
             }
