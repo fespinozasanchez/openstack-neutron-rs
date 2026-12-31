@@ -153,6 +153,8 @@ pub async fn create_network(
         .or_else(|| req["tenant_id"].as_str())
         .filter(|s| auth.is_admin && !s.is_empty())
         .unwrap_or(auth.project_id()?);
+    // 1:1 with `securitygroups_db.py:1171-1179` (`@registry.receives(resources.NETWORK, [events.BEFORE_CREATE])`).
+    crate::handlers::security_groups::ensure_project_default_sg_synced(&st, pid).await;
     let name = req["name"].as_str().unwrap_or("");
     let desc = req["description"].as_str().unwrap_or("");
     let admin_up = req["admin_state_up"].as_bool().unwrap_or(true);

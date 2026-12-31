@@ -110,6 +110,25 @@ impl NeutronStore {
         let sg = self
             .create_security_group(project_id, "default", "Default security group", true)
             .await?;
+        // 1:1 with `securitygroups_db.py:_create_rules_from_template(default_sg=True)`:
+        // Default security group also receives IPv4 + IPv6 ingress rules allowing intra-group traffic (`PARENT_SG`).
+        for eth in ["IPv4", "IPv6"] {
+            let _ = self
+                .create_security_group_rule(
+                    project_id,
+                    &sg.id,
+                    "ingress",
+                    eth,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(&sg.id),
+                    None,
+                    "",
+                )
+                .await;
+        }
         let _ = sqlx::query::<MySql>(
             "INSERT IGNORE INTO default_security_group (project_id, security_group_id) VALUES (?, ?)",
         )
@@ -117,7 +136,8 @@ impl NeutronStore {
         .bind(&sg.id)
         .execute(&self.pool)
         .await;
-        Ok((sg, true))
+        let hydrated = self.get_security_group(&sg.id).await?;
+        Ok((hydrated, true))
     }
 
     pub async fn create_security_group(

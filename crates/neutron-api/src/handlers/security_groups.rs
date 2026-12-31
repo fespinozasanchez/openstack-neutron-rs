@@ -15,6 +15,46 @@ use neutron_policy::PolicyTarget;
 use serde_json::{Value, json};
 use tracing::error;
 
+pub(crate) async fn ensure_project_default_sg_synced(st: &SharedState, project_id: &str) {
+    if project_id.is_empty() {
+        return;
+    }
+    let Ok(db) = st.db() else {
+        return;
+    };
+    if let Ok((def_sg, created)) = db.ensure_default_security_group_with_flag(project_id).await
+        && created
+        && st.ml2.is_ovn_enabled()
+    {
+        if let Err(e) = st.ovn.sync_sg_create(&def_sg.id, &def_sg.name).await {
+            error!(sg_id = %def_sg.id, error = %e, "OVN sync_sg_create for default SG failed");
+        } else {
+            for r in &def_sg.rules {
+                if let Err(e) = st
+                    .ovn
+                    .sync_sg_rule_create(&OvnSgRuleSpec {
+                        rule_id: r.id.clone(),
+                        sg_id: r.security_group_id.clone(),
+                        direction: r.direction.clone(),
+                        ethertype: r.ethertype.clone(),
+                        protocol: r.protocol.clone(),
+                        port_range_min: r.port_range_min,
+                        port_range_max: r.port_range_max,
+                        remote_ip_prefix: r.remote_ip_prefix.clone(),
+                        remote_group_id: r.remote_group_id.clone(),
+                        remote_address_group_id: r.remote_address_group_id.clone(),
+                        stateful: def_sg.stateful,
+                    })
+                    .await
+                {
+                    error!(sg_id = %def_sg.id, rule_id = %r.id, error = %e, "OVN sync_sg_rule_create for default SG failed");
+                }
+            }
+            st.metrics.inc_ovn();
+        }
+    }
+}
+
 pub async fn list_security_groups(
     State(st): State<SharedState>,
     headers: HeaderMap,
@@ -22,6 +62,15 @@ pub async fn list_security_groups(
 ) -> Result<impl IntoResponse, ApiError> {
     let auth = authenticate_and_enforce(&st, &headers, "get_security_group", &PolicyTarget::default()).await?;
     let pid = auth.identity.project_id.as_deref();
+    // 1:1 with `neutron/db/securitygroups_db.py:175-189` (`get_security_groups` -> `_ensure_default_security_group`).
+    let filter_pid = params
+        .iter()
+        .find(|(k, v)| (k == "project_id" || k == "tenant_id") && !v.is_empty())
+        .map(|(_, v)| v.as_str())
+        .filter(|target| auth.is_admin || Some(*target) == pid);
+    if let Some(target_pid) = filter_pid.or(pid) {
+        ensure_project_default_sg_synced(&st, target_pid).await;
+    }
     let db = st.db()?;
     let shared_for_project = if let Some(p) = pid {
         db.list_rbac_shared_sg_ids_for_project(p).await?
@@ -93,11 +142,19 @@ pub async fn create_security_group(
         .or_else(|| req["tenant_id"].as_str())
         .filter(|s| auth.is_admin && !s.is_empty())
         .unwrap_or(auth.project_id()?);
+    let sg_name = req["name"].as_str().unwrap_or("");
+    if sg_name.eq_ignore_ascii_case("default") {
+        return Err(ApiError::conflict(
+            "Security group with name 'default' cannot be created manually.",
+        ));
+    }
+    // 1:1 with `neutron/db/securitygroups_db.py:116`: ensure default SG exists before creating non-default SG.
+    ensure_project_default_sg_synced(&st, pid).await;
     let g = st
         .db()?
         .create_security_group(
             pid,
-            req["name"].as_str().unwrap_or(""),
+            sg_name,
             req["description"].as_str().unwrap_or(""),
             req["stateful"].as_bool().unwrap_or(true),
         )
@@ -204,6 +261,15 @@ pub async fn list_security_group_rules(
 ) -> Result<impl IntoResponse, ApiError> {
     let auth = authenticate_and_enforce(&st, &headers, "get_security_group_rule", &PolicyTarget::default()).await?;
     let pid = auth.identity.project_id.as_deref();
+    // 1:1 with `neutron/db/securitygroups_db.py:1054-1066` (`get_security_group_rules` -> `_ensure_default_security_group`).
+    let filter_pid = params
+        .iter()
+        .find(|(k, v)| (k == "project_id" || k == "tenant_id") && !v.is_empty())
+        .map(|(_, v)| v.as_str())
+        .filter(|target| auth.is_admin || Some(*target) == pid);
+    if let Some(target_pid) = filter_pid.or(pid) {
+        ensure_project_default_sg_synced(&st, target_pid).await;
+    }
     let rules: Vec<Value> = st
         .db()?
         .list_security_group_rules()
